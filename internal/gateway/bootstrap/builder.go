@@ -149,9 +149,12 @@ func WireFilterDependencies(pipe *filter.Pipeline, cfg *config.Config, deps Filt
 			hitlFilter.SetOnResolved(cb)
 		}
 	}
-	if deps.GuardHITL != nil {
-		if dlpFilter, ok := pipe.GetFilter("dlp").(*dlp.DLPFilter); ok && dlpFilter != nil {
+	if dlpFilter, ok := pipe.GetFilter("dlp").(*dlp.DLPFilter); ok && dlpFilter != nil {
+		if deps.GuardHITL != nil {
 			dlpFilter.SetHITLDispatcher(deps.GuardHITL)
+		}
+		if deps.SettingsCache != nil {
+			dlpFilter.SetSettingsCache(deps.SettingsCache)
 		}
 	}
 

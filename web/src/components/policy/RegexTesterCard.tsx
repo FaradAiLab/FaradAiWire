@@ -1,5 +1,6 @@
-import React, { useState, useMemo } from 'react'
-import { DlpRule } from '../../types'
+import React, { useState, useMemo, useEffect } from 'react'
+import { DlpRule, PolicySimulateResponse } from '../../types'
+import { api } from '../../api'
 import { Badge } from '../ui/Badge'
 import { Button } from '../ui/Button'
 import {
@@ -12,6 +13,8 @@ import {
   Copy,
   Check,
   Terminal,
+  Loader2,
+  UserCheck,
 } from 'lucide-react'
 
 export interface RegexTesterCardProps {
@@ -43,6 +46,19 @@ const PRESET_SAMPLES = [
   },
 ]
 
+const actionBadgeVariant = (action: string): 'rose' | 'indigo' | 'amber' | 'cyan' => {
+  switch (action) {
+    case 'block':
+      return 'rose'
+    case 'hitl':
+      return 'indigo'
+    case 'mask':
+      return 'amber'
+    default:
+      return 'cyan'
+  }
+}
+
 export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
   rules,
   activeRule,
@@ -50,77 +66,91 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
 }) => {
   const [testInput, setTestInput] = useState(PRESET_SAMPLES[1].text)
   const [isCopiedRegex, setIsCopiedRegex] = useState(false)
+  const [simState, setSimState] = useState<{ key: string; data: PolicySimulateResponse } | null>(null)
+  const [isSimulating, setIsSimulating] = useState(false)
+  const [simError, setSimError] = useState<string | null>(null)
 
-  // Copy active rule regex
+  const currentKey = `${activeRule?.id ?? ''}\0${testInput}`
+
   const handleCopyRegex = (regex: string) => {
     navigator.clipboard.writeText(regex)
     setIsCopiedRegex(true)
     setTimeout(() => setIsCopiedRegex(false), 1500)
   }
 
-  // Test input against all rules or specific active rule
-  const evaluation = useMemo(() => {
-    if (!testInput) return { matches: [], maskedText: '', blocked: false }
+  useEffect(() => {
+    setSimError(null)
 
-    const targetRules = activeRule ? [activeRule] : rules
-    const matches: Array<{ rule: DlpRule; matchText: string; index: number }> = []
-    let masked = testInput
-    let isBlocked = false
-
-    for (const rule of targetRules) {
-      try {
-        const re = new RegExp(rule.regex, 'g')
-        let m: RegExpExecArray | null
-        while ((m = re.exec(testInput)) !== null) {
-          matches.push({
-            rule,
-            matchText: m[0],
-            index: m.index,
-          })
-          if (rule.default_action === 'block') {
-            isBlocked = true
-          }
-        }
-
-        // Simulate mask
-        if (rule.default_action === 'mask') {
-          masked = masked.replace(re, `[MASKED:${rule.id}]`)
-        }
-      } catch {
-        // ignore invalid regex
-      }
+    if (!testInput) {
+      setSimState(null)
+      setIsSimulating(false)
+      return
     }
 
-    return { matches, maskedText: masked, blocked: isBlocked }
-  }, [testInput, rules, activeRule])
+    const requestKey = `${activeRule?.id ?? ''}\0${testInput}`
+    const controller = new AbortController()
+    setIsSimulating(true)
 
-  // In-payload highlighted segment preview
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.simulatePolicies(
+          {
+            payload: testInput,
+            rule_ids: activeRule ? [activeRule.id] : undefined,
+          },
+          controller.signal
+        )
+        if (!controller.signal.aborted) {
+          setSimState({ key: requestKey, data: res })
+          setIsSimulating(false)
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return
+        setSimState(null)
+        setSimError(err instanceof Error ? err.message : 'Simulation failed')
+        setIsSimulating(false)
+      }
+    }, 150)
+
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [testInput, activeRule?.id, rules])
+
+  const simResult = simState?.key === currentKey ? simState.data : null
+  const matches = simResult?.matches ?? []
+
+  // In-payload highlighted segment preview (using exact UTF-16 offsets from Go RE2)
   const highlightedPayload = useMemo(() => {
-    if (!testInput || evaluation.matches.length === 0) return null
+    if (!testInput || matches.length === 0) return null
 
-    // Sort unique match segments by start index
-    const sorted = [...evaluation.matches].sort((a, b) => a.index - b.index)
+    const spanMatches = matches
+      .filter((m) => m.index >= 0 && m.end > m.index && m.end <= testInput.length)
+      .sort((a, b) => a.index - b.index)
+
+    if (spanMatches.length === 0) return null
+
     const elements: React.ReactNode[] = []
     let cursor = 0
 
-    sorted.forEach((m, idx) => {
+    spanMatches.forEach((m, idx) => {
       if (m.index > cursor) {
         elements.push(
           <span key={`txt-${idx}`}>{testInput.substring(cursor, m.index)}</span>
         )
       }
-      const matchEnd = m.index + m.matchText.length
-      if (matchEnd > cursor) {
+      if (m.end > cursor) {
         elements.push(
           <mark
             key={`mark-${idx}`}
             className="bg-amber-300 dark:bg-amber-400/30 text-amber-950 dark:text-amber-200 border-b-2 border-amber-600 dark:border-amber-400 font-bold px-1 rounded-sm"
-            title={`Matched by rule: ${m.rule.name} (${m.rule.id})`}
+            title={`Matched by rule: ${m.rule_name} (${m.rule_id})`}
           >
-            {testInput.substring(Math.max(cursor, m.index), matchEnd)}
+            {testInput.substring(Math.max(cursor, m.index), m.end)}
           </mark>
         )
-        cursor = matchEnd
+        cursor = m.end
       }
     })
 
@@ -129,7 +159,9 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
     }
 
     return elements
-  }, [testInput, evaluation.matches])
+  }, [testInput, matches])
+
+  const verdict = simResult?.verdict
 
   return (
     <div className="bg-surface border border-subtle rounded-2xl p-5 space-y-4 shadow-xs">
@@ -140,7 +172,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
             <Sparkles className="w-4 h-4" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-sm font-bold text-primary font-mono tracking-tight">
                 Live DLP Diagnostics Sandbox
               </h3>
@@ -150,12 +182,18 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-gray-100 dark:bg-white/5 text-muted border border-subtle uppercase">
-                  Catalog Sweep ({rules.length} Rules)
+                  Catalog Sweep ({!isSimulating && simResult ? simResult.rules_evaluated : rules.length} Rules)
                 </span>
+              )}
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                Go RE2
+              </span>
+              {isSimulating && (
+                <Loader2 className="w-3.5 h-3.5 text-cyan-500 animate-spin" />
               )}
             </div>
             <p className="text-xs text-muted font-mono mt-0.5">
-              Instant regex payload collision testing & enforcement simulation.
+              Server-side Go RE2 regex payload collision testing &amp; enforcement simulation.
             </p>
           </div>
         </div>
@@ -187,16 +225,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
               <Badge variant="indigo" size="sm">
                 {activeRule.category}
               </Badge>
-              <Badge
-                variant={
-                  activeRule.default_action === 'block'
-                    ? 'rose'
-                    : activeRule.default_action === 'mask'
-                    ? 'amber'
-                    : 'cyan'
-                }
-                size="sm"
-              >
+              <Badge variant={actionBadgeVariant(activeRule.default_action)} size="sm">
                 DEFAULT: {activeRule.default_action}
               </Badge>
               {activeRule.severity && (
@@ -299,7 +328,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
               <Sparkles className="w-3.5 h-3.5 text-cyan-500" />
               In-Payload Collision Highlight
             </span>
-            <span>{evaluation.matches.length} collision(s) detected</span>
+            <span>{matches.length} collision(s) detected</span>
           </div>
           <div className="text-xs font-mono p-2.5 rounded-lg bg-surface border border-subtle break-all whitespace-pre-wrap leading-relaxed select-text">
             {highlightedPayload}
@@ -316,41 +345,38 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
               <Play className="w-3.5 h-3.5 text-cyan-400" /> Matches Found
             </span>
             <span className="text-xs font-mono text-cyan-400 font-bold px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-800/50">
-              {evaluation.matches.length}
+              {matches.length}
             </span>
           </div>
 
-          {evaluation.matches.length === 0 ? (
+          {matches.length === 0 ? (
             <p className="text-xs text-slate-400 font-mono py-4 text-center">
-              No DLP pattern collisions detected. Payload is clean.
+              {!testInput
+                ? 'Enter a payload above to evaluate.'
+                : simError
+                ? 'Simulation unavailable due to error.'
+                : isSimulating || !simResult
+                ? 'Evaluating with Go RE2...'
+                : 'No DLP pattern collisions detected. Payload is clean.'}
             </p>
           ) : (
             <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-              {evaluation.matches.map((m, idx) => (
+              {matches.map((m, idx) => (
                 <div
-                  key={idx}
+                  key={`${m.rule_id}-${m.index}-${idx}`}
                   className="flex items-center justify-between text-xs font-mono bg-slate-800/80 p-2 rounded-lg border border-slate-700/60"
                 >
                   <div className="truncate mr-2">
-                    <span className="font-bold text-cyan-300">{m.rule.name}</span>
+                    <span className="font-bold text-cyan-300">{m.rule_name}</span>
                     <span className="text-[11px] text-amber-300 ml-1.5 font-mono">
-                      "{m.matchText}"
+                      "{m.match_text}"
                     </span>
                     <span className="text-[10px] text-slate-400 ml-1">
-                      [@index {m.index}]
+                      {m.index >= 0 ? `[@index ${m.index}]` : '[URL-decoded]'}
                     </span>
                   </div>
-                  <Badge
-                    variant={
-                      m.rule.default_action === 'block'
-                        ? 'rose'
-                        : m.rule.default_action === 'mask'
-                        ? 'amber'
-                        : 'cyan'
-                    }
-                    size="sm"
-                  >
-                    {m.rule.default_action}
+                  <Badge variant={actionBadgeVariant(m.action)} size="sm">
+                    {m.action}
                   </Badge>
                 </div>
               ))}
@@ -364,13 +390,33 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
             <span className="text-xs font-mono font-bold text-slate-200 flex items-center gap-1.5">
               <ShieldAlert className="w-3.5 h-3.5 text-amber-400" /> Simulated Runtime Output
             </span>
-            {evaluation.blocked ? (
+            {!testInput ? (
+              <Badge variant="neutral" size="sm">
+                IDLE
+              </Badge>
+            ) : simError ? (
+              <Badge variant="rose" size="sm">
+                ERROR
+              </Badge>
+            ) : isSimulating || !simResult ? (
+              <Badge variant="neutral" size="sm">
+                EVALUATING
+              </Badge>
+            ) : verdict === 'block' ? (
               <Badge variant="rose" size="sm">
                 BLOCKED (403)
               </Badge>
-            ) : evaluation.matches.length > 0 ? (
+            ) : verdict === 'hitl' ? (
+              <Badge variant="indigo" size="sm">
+                HITL REQUIRED
+              </Badge>
+            ) : verdict === 'mask' ? (
               <Badge variant="amber" size="sm">
-                SANITIZED
+                MASKED
+              </Badge>
+            ) : verdict === 'audit' ? (
+              <Badge variant="cyan" size="sm">
+                AUDITED
               </Badge>
             ) : (
               <Badge variant="emerald" size="sm">
@@ -379,22 +425,52 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
             )}
           </div>
 
-          {evaluation.blocked ? (
+          {!testInput ? (
+            <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 text-xs font-mono text-slate-500">
+              Waiting for input...
+            </div>
+          ) : simError ? (
+            <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs font-mono flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block">Simulation Failed</span>
+                <span className="text-[11px] text-rose-200/90">{simError}</span>
+              </div>
+            </div>
+          ) : isSimulating || !simResult ? (
+            <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 text-xs font-mono text-slate-400 flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+              <span>Evaluating with Go RE2...</span>
+            </div>
+          ) : verdict === 'block' ? (
             <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs font-mono flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
               <div>
                 <span className="font-bold block">Request Blocked by Policy</span>
                 <span className="text-[11px] text-rose-200/90">
-                  Sensitive credential or restricted compliance pattern detected in payload.
+                  Matched blocking rule: <code className="font-semibold">{simResult.blocking_rule}</code>
+                </span>
+              </div>
+            </div>
+          ) : verdict === 'hitl' ? (
+            <div className="p-2.5 rounded-lg bg-indigo-950/60 border border-indigo-500/40 text-indigo-200 text-xs font-mono flex items-start gap-2">
+              <UserCheck className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block">Human-in-the-Loop Approval Required</span>
+                <span className="text-[11px] text-indigo-200/90">
+                  Escalated by rule: <code className="font-semibold">{simResult.hitl_rule}</code>
                 </span>
               </div>
             </div>
           ) : (
             <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 text-xs font-mono text-emerald-400 break-all max-h-36 overflow-y-auto leading-relaxed">
               <div className="flex items-center gap-1.5 text-[10px] text-slate-400 uppercase font-mono pb-1 border-b border-slate-800/60 mb-1">
-                <Terminal className="w-3 h-3" /> Transmitted Egress Payload
+                <Terminal className="w-3 h-3" />
+                {verdict === 'audit'
+                  ? 'Audited Payload (Monitor Only — Unmodified)'
+                  : 'Transmitted Egress Payload'}
               </div>
-              {evaluation.maskedText || <span className="text-slate-500">Waiting for input...</span>}
+              {simResult.masked_text}
             </div>
           )}
         </div>

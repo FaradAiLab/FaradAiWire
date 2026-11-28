@@ -7,10 +7,12 @@ import (
 	"regexp"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
+	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
@@ -30,6 +32,7 @@ type HITLApprover = hitltypes.HITLApprover
 type DLPFilter struct {
 	provider       RuleProvider
 	hitlDispatcher HITLApprover
+	settingsCache  *settings.Cache
 	mu             sync.RWMutex
 }
 
@@ -38,6 +41,25 @@ func (d *DLPFilter) SetHITLDispatcher(dispatcher HITLApprover) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.hitlDispatcher = dispatcher
+}
+
+// SetSettingsCache binds the dynamic atomic operational settings cache to DLPFilter.
+func (d *DLPFilter) SetSettingsCache(c *settings.Cache) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.settingsCache = c
+}
+
+func (d *DLPFilter) getHITLTimeout() time.Duration {
+	d.mu.RLock()
+	c := d.settingsCache
+	d.mu.RUnlock()
+	if c != nil {
+		if s := c.Get(); s != nil && s.Guard.HITLTimeoutSec > 0 {
+			return time.Duration(s.Guard.HITLTimeoutSec) * time.Second
+		}
+	}
+	return 60 * time.Second
 }
 
 // HITLDispatcher returns the currently configured HITL dispatcher.
@@ -129,18 +151,6 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 	}
 
 	if result.RequiresHITL {
-		d.mu.RLock()
-		dispatcher := d.hitlDispatcher
-		d.mu.RUnlock()
-
-		if dispatcher == nil {
-			return nil, mcp.NewError(
-				mcp.ErrHITLDenied,
-				fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': safety dispatcher unavailable", toolName),
-				nil,
-			)
-		}
-
 		var callParams struct {
 			Name      string                 `json:"name"`
 			Arguments map[string]interface{} `json:"arguments"`
@@ -150,37 +160,12 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 			callParams.Name = toolName
 		}
 
-		hitlCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		defer cancel()
-
-		cwe := "CWE-UNKNOWN"
-		if result.HITLRuleDetail != nil && result.HITLRuleDetail.CWE != "" {
-			cwe = result.HITLRuleDetail.CWE
-		} else if result.HITLRule != "" {
-			cwe = result.HITLRule
+		targetLabel := fmt.Sprintf("tool '%s'", callParams.Name)
+		if mcpErr := d.requestHITLApproval(ctx, callParams.Name, targetLabel, callParams.Arguments, result); mcpErr != nil {
+			return nil, mcpErr
 		}
-
-		hitlReq := &hitltypes.HITLRequest{
-			ToolName:       callParams.Name,
-			Arguments:      callParams.Arguments,
-			RiskScore:      1.0,
-			ThreatDomain:   "DLP_POLICY",
-			CWE:            cwe,
-			DecisionEngine: "DLP_HITL_GATE",
-		}
-		approved, err := dispatcher.RequestApproval(hitlCtx, hitlReq)
-		types.SetHITLResolution(ctx, approved, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
-		if err != nil || !approved {
-			msg := fmt.Sprintf("Human-in-the-loop approval denied for tool '%s'", callParams.Name)
-			if err != nil {
-				msg = fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': %s", callParams.Name, err.Error())
-			}
-			return nil, mcp.NewError(mcp.ErrHITLDenied, msg, nil)
-		}
-
-		// The Human Supremacy Principle:
-		// Mark human approval in the context so downstream AI Guard filters cannot veto.
-		types.SetHumanApproved(ctx, true)
+		// Apply remaining audit and mask rules now that human approval has been granted.
+		result = applyAuditAndMask(string(req.Params), nil, rules.Patterns)
 	}
 
 	if result.Audited {
@@ -215,13 +200,36 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 		return resp, nil
 	}
 
-	result := Sanitize(string(resp.Result), rules.Patterns)
+	rawResult := string(resp.Result)
+	result := Sanitize(rawResult, rules.Patterns)
 	if result.Blocked {
 		return nil, mcp.NewError(
 			mcp.ErrDLPViolation,
 			fmt.Sprintf("DLP Policy Block: Sensitive data detected in response (Pattern: %s)", result.BlockingRule),
 			nil,
 		)
+	}
+
+	if result.RequiresHITL {
+		hitlToolName := toolName
+		targetLabel := "response"
+		if hitlToolName == "" {
+			hitlToolName = "response"
+		} else {
+			targetLabel = fmt.Sprintf("tool '%s' response", hitlToolName)
+		}
+		args := map[string]interface{}{
+			"direction":          "response",
+			"rule":               result.HITLRule,
+			"response_preview":   truncateUTF8(rawResult, 512),
+			"response_truncated": len(rawResult) > 512,
+			"response_bytes":     len(rawResult),
+		}
+		if mcpErr := d.requestHITLApproval(ctx, hitlToolName, targetLabel, args, result); mcpErr != nil {
+			return nil, mcpErr
+		}
+		// Apply remaining audit and mask rules now that human approval has been granted.
+		result = applyAuditAndMask(rawResult, nil, rules.Patterns)
 	}
 
 	if result.Audited {
@@ -238,6 +246,86 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 	}
 
 	return resp, nil
+}
+
+func (d *DLPFilter) requestHITLApproval(
+	ctx context.Context,
+	toolName string,
+	targetLabel string,
+	arguments map[string]interface{},
+	res SanitizeResult,
+) *mcp.Error {
+	d.mu.RLock()
+	dispatcher := d.hitlDispatcher
+	d.mu.RUnlock()
+
+	if dispatcher == nil {
+		return mcp.NewError(
+			mcp.ErrHITLDenied,
+			fmt.Sprintf("Human-in-the-loop approval denied for %s: safety dispatcher unavailable", targetLabel),
+			nil,
+		)
+	}
+
+	hitlCtx, cancel := context.WithTimeout(ctx, d.getHITLTimeout())
+	defer cancel()
+
+	cwe := "CWE-UNKNOWN"
+	if res.HITLRuleDetail != nil && res.HITLRuleDetail.CWE != "" {
+		cwe = res.HITLRuleDetail.CWE
+	} else if res.HITLRule != "" {
+		cwe = res.HITLRule
+	}
+
+	hitlReq := &hitltypes.HITLRequest{
+		ToolName:       toolName,
+		Arguments:      arguments,
+		RiskScore:      1.0,
+		ThreatDomain:   "DLP_POLICY",
+		CWE:            cwe,
+		DecisionEngine: "DLP_HITL_GATE",
+	}
+	approved, err := dispatcher.RequestApproval(hitlCtx, hitlReq)
+	if err != nil {
+		types.SetHITLResolution(ctx, false, "", "")
+		return mcp.NewError(
+			mcp.ErrHITLDenied,
+			fmt.Sprintf("Human-in-the-loop approval denied for %s: %s", targetLabel, err.Error()),
+			nil,
+		)
+	}
+	types.SetHITLResolution(ctx, approved, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
+	if !approved {
+		return mcp.NewError(
+			mcp.ErrHITLDenied,
+			fmt.Sprintf("Human-in-the-loop approval denied for %s", targetLabel),
+			nil,
+		)
+	}
+
+	// Mark human approval for request-path Human Supremacy and audit provenance;
+	// GuardFilter.FilterResponse does not honor IsHumanApproved so unseen response bytes stay protected.
+	types.SetHumanApproved(ctx, true)
+	return nil
+}
+
+// truncateUTF8 truncates s so the returned UTF-8 string never exceeds maxBytes.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	cut := maxBytes - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 func compileBaselinePatterns(patterns []config.DLPPattern) ([]CompiledPattern, error) {

@@ -496,6 +496,7 @@ func (a *AdminServer) Handler() http.Handler {
 	registerExactMethods(apiMux, "/admin/policy-packs/recommend", a.handlePolicyRecommend, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/policy-packs/preview", a.handlePolicyPreview, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/policies/preview", a.handlePolicyPreview, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/policies/simulate", a.handlePolicySimulate, http.MethodPost)
 	apiMux.HandleFunc("GET /admin/policy-packs/{id}", a.handleGetPolicyPack)
 	apiMux.HandleFunc("PUT /admin/policy-packs/{id}", a.handleUpdatePolicyPack)
 	apiMux.HandleFunc("DELETE /admin/policy-packs/{id}", a.handleDeletePolicyPack)

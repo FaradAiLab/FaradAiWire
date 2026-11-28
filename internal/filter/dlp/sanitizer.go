@@ -25,10 +25,10 @@ type SanitizeResult struct {
 	Audited        bool
 }
 
-// canonicalizePayload generates normalized variants of input to defeat single and double
+// CanonicalizePayload generates normalized variants of input to defeat single and double
 // percent-encoding evasion (RFC 3986).
 // High-performance fast path: if '%' is not present in input, returns []string{input} with zero decoding overhead.
-func canonicalizePayload(input string) []string {
+func CanonicalizePayload(input string) []string {
 	if strings.IndexByte(input, '%') == -1 {
 		return []string{input}
 	}
@@ -119,7 +119,7 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 		return SanitizeResult{Output: input}
 	}
 
-	targets := canonicalizePayload(input)
+	targets := CanonicalizePayload(input)
 
 	// Pass 1: Block rules take absolute precedence across all canonicalized variants
 	for _, target := range targets {
@@ -147,6 +147,18 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 				}
 			}
 		}
+	}
+
+	return applyAuditAndMask(input, targets, patterns)
+}
+
+// applyAuditAndMask evaluates non-blocking Pass 2 (Audit) and Pass 3 (Mask) rules against input.
+func applyAuditAndMask(input string, targets []string, patterns []CompiledPattern) SanitizeResult {
+	if len(patterns) == 0 || input == "" {
+		return SanitizeResult{Output: input}
+	}
+	if len(targets) == 0 {
+		targets = CanonicalizePayload(input)
 	}
 
 	// Pass 2: Audit rules (monitor only, zero payload modification)

@@ -547,5 +547,43 @@ export interface RecommendationRequest {
   attached_packs?: string[]
 }
 
+export interface PolicySimulateRequest {
+  payload: string
+  rule_ids?: string[]
+  pack_ids?: string[]
+}
+
+export interface PolicySimulateMatch {
+  rule_id: string
+  rule_name: string
+  category: string
+  action: DlpAction
+  severity?: string
+  cwe?: string
+  match_text: string
+  index: number
+  end: number
+  canonicalized?: boolean
+}
+
+export type PolicySimulateVerdict = 'allow' | 'audit' | 'mask' | 'hitl' | 'block'
+
+export interface PolicySimulateResponse {
+  status: string
+  engine: string
+  verdict: PolicySimulateVerdict
+  blocked: boolean
+  blocking_rule?: string
+  requires_hitl: boolean
+  hitl_rule?: string
+  audited: boolean
+  audited_rules?: string[]
+  modified: boolean
+  masked_rules?: string[]
+  masked_text: string
+  matches: PolicySimulateMatch[]
+  rules_evaluated: number
+}
+
 export type ThemeMode = 'system' | 'light' | 'dark'
 

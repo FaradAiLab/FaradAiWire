@@ -3,14 +3,20 @@ package dlp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
+	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -645,6 +651,235 @@ func TestDLPFilter_ActionHITL(t *testing.T) {
 			t.Errorf("expected Human Supremacy flag to remain false after rejection")
 		}
 	})
+
+	t.Run("DispatcherApproved_StillAppliesMaskAndAudit", func(t *testing.T) {
+		comboFilter, err := NewDLPFilter(true, nil, []config.DLPPattern{
+			{Name: "destructive_rm", Regex: `rm\s+-rf`, Action: "hitl"},
+			{Name: "audit_tmp", Regex: `/tmp/test`, Action: "audit"},
+			{Name: "api_secret", Regex: `sk-[a-zA-Z0-9]{12}`, Action: "mask"},
+		})
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		approver := &mockHITLApprover{
+			approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+				return true, nil
+			},
+		}
+		comboFilter.SetHITLDispatcher(approver)
+
+		auditMeta := &types.AuditMetadata{}
+		ctx := types.WithAuditMetadata(context.Background(), auditMeta)
+		comboReq := &mcp.Request{
+			JSONRPC: "2.0",
+			Method:  "tools/call",
+			Params:  json.RawMessage(`{"name":"run_bash","arguments":{"command":"rm -rf /tmp/test","token":"sk-abc123def456"}}`),
+		}
+
+		filtered, mcpErr := comboFilter.FilterRequest(ctx, comboReq)
+		if mcpErr != nil {
+			t.Fatalf("expected approved request to pass, got error: %v", mcpErr)
+		}
+		if !types.IsHumanApproved(ctx) {
+			t.Errorf("expected Human Supremacy flag to be true")
+		}
+		if len(auditMeta.AuditedRules) != 1 || auditMeta.AuditedRules[0] != "audit_tmp" {
+			t.Errorf("expected audited rule 'audit_tmp', got %v", auditMeta.AuditedRules)
+		}
+		if !strings.Contains(string(filtered.Params), "[REDACTED:API_SECRET]") || strings.Contains(string(filtered.Params), "sk-abc123def456") {
+			t.Errorf("expected mask rule to redact token after HITL approval, got %s", string(filtered.Params))
+		}
+	})
+}
+
+func TestDLPFilter_FilterResponse_ActionHITL(t *testing.T) {
+	patterns := []config.DLPPattern{
+		{Name: "sensitive_export", Regex: `CONFIDENTIAL_DUMP`, Action: "hitl"},
+		{Name: "audit_marker", Regex: `ROW_COUNT=\d+`, Action: "audit"},
+		{Name: "card_number", Regex: `\b\d{4}-\d{4}-\d{4}-\d{4}\b`, Action: "mask"},
+	}
+
+	makeResp := func() *mcp.Response {
+		return &mcp.Response{
+			JSONRPC: "2.0",
+			ID:      1,
+			Result:  json.RawMessage(`{"text":"CONFIDENTIAL_DUMP ROW_COUNT=42 card=4532-1234-5678-9012"}`),
+		}
+	}
+
+	t.Run("DispatcherUnavailable_FailsClosed", func(t *testing.T) {
+		f, err := NewDLPFilter(true, nil, patterns)
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		ctx := context.WithValue(context.Background(), types.ToolNameContextKey, "fetch_report")
+		_, mcpErr := f.FilterResponse(ctx, makeResp())
+		if mcpErr == nil {
+			t.Fatal("expected error when dispatcher is unavailable on response HITL, got nil")
+		}
+		if mcpErr.Code != mcp.ErrHITLDenied {
+			t.Errorf("expected ErrHITLDenied (%d), got %d", mcp.ErrHITLDenied, mcpErr.Code)
+		}
+	})
+
+	t.Run("DispatcherDenied_ReturnsErrHITLDenied", func(t *testing.T) {
+		f, err := NewDLPFilter(true, nil, patterns)
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		f.SetHITLDispatcher(&mockHITLApprover{
+			approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+				return false, nil
+			},
+		})
+		auditMeta := &types.AuditMetadata{}
+		ctx := types.WithAuditMetadata(context.Background(), auditMeta)
+		ctx = context.WithValue(ctx, types.ToolNameContextKey, "fetch_report")
+		_, mcpErr := f.FilterResponse(ctx, makeResp())
+		if mcpErr == nil {
+			t.Fatal("expected error when response HITL is denied, got nil")
+		}
+		if mcpErr.Code != mcp.ErrHITLDenied {
+			t.Errorf("expected ErrHITLDenied (%d), got %d", mcp.ErrHITLDenied, mcpErr.Code)
+		}
+		if types.IsHumanApproved(ctx) || auditMeta.HumanApproved {
+			t.Errorf("expected Human Supremacy flag to remain false after denial")
+		}
+	})
+
+	t.Run("DispatcherErrorEvenIfApprovedTrue_FailsClosedWithoutProvenance", func(t *testing.T) {
+		f, err := NewDLPFilter(true, nil, patterns)
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		f.SetHITLDispatcher(&mockHITLApprover{
+			approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+				req.ApprovedBy = "op1"
+				req.ApprovalChannel = "ws"
+				return true, errors.New("approval timeout")
+			},
+		})
+		auditMeta := &types.AuditMetadata{}
+		ctx := types.WithAuditMetadata(context.Background(), auditMeta)
+		ctx = context.WithValue(ctx, types.ToolNameContextKey, "fetch_report")
+		_, mcpErr := f.FilterResponse(ctx, makeResp())
+		if mcpErr == nil || mcpErr.Code != mcp.ErrHITLDenied {
+			t.Fatalf("expected ErrHITLDenied on (true, err), got %+v", mcpErr)
+		}
+		if types.IsHumanApproved(ctx) || auditMeta.HumanApproved {
+			t.Errorf("expected HumanApproved to stay false when RequestApproval returns error")
+		}
+		if auditMeta.ApprovedBy != "" || auditMeta.ApprovalChannel != "" {
+			t.Errorf("expected ApprovedBy/ApprovalChannel to remain empty on error, got %q / %q", auditMeta.ApprovedBy, auditMeta.ApprovalChannel)
+		}
+	})
+
+	t.Run("DispatcherApproved_AllowsAndAppliesRemainingMaskAndAudit", func(t *testing.T) {
+		f, err := NewDLPFilter(true, nil, patterns)
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		var capturedReq *hitltypes.HITLRequest
+		f.SetHITLDispatcher(&mockHITLApprover{
+			approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+				req.ApprovedBy = "alice"
+				req.ApprovalChannel = "web"
+				capturedReq = req
+				return true, nil
+			},
+		})
+
+		auditMeta := &types.AuditMetadata{}
+		ctx := types.WithAuditMetadata(context.Background(), auditMeta)
+		ctx = context.WithValue(ctx, types.ToolNameContextKey, "fetch_report")
+
+		filteredResp, mcpErr := f.FilterResponse(ctx, makeResp())
+		if mcpErr != nil {
+			t.Fatalf("expected approved response HITL to succeed, got error: %v", mcpErr)
+		}
+		if capturedReq == nil || capturedReq.ToolName != "fetch_report" {
+			t.Fatalf("expected captured HITL request for fetch_report, got %+v", capturedReq)
+		}
+		if capturedReq.Arguments["direction"] != "response" {
+			t.Errorf("expected HITL direction='response', got %v", capturedReq.Arguments["direction"])
+		}
+		if capturedReq.Arguments["response_truncated"] != false {
+			t.Errorf("expected response_truncated=false for short payload, got %v", capturedReq.Arguments["response_truncated"])
+		}
+		if !auditMeta.HumanApproved || auditMeta.ApprovedBy != "alice" || auditMeta.ApprovalChannel != "web" {
+			t.Errorf("expected HITL provenance recorded, got meta=%+v", auditMeta)
+		}
+		if len(auditMeta.AuditedRules) != 1 || auditMeta.AuditedRules[0] != "audit_marker" {
+			t.Errorf("expected audited rule 'audit_marker', got %v", auditMeta.AuditedRules)
+		}
+		out := string(filteredResp.Result)
+		if !strings.Contains(out, "[REDACTED:CARD_NUMBER]") || strings.Contains(out, "4532-1234-5678-9012") {
+			t.Errorf("expected card number to be masked after HITL approval, got %s", out)
+		}
+	})
+
+	t.Run("TruncateUTF8_RespectsByteLimitAndRuneBoundaries", func(t *testing.T) {
+		f, err := NewDLPFilter(true, nil, patterns)
+		if err != nil {
+			t.Fatalf("NewDLPFilter failed: %v", err)
+		}
+		var capturedReq *hitltypes.HITLRequest
+		f.SetHITLDispatcher(&mockHITLApprover{
+			approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+				capturedReq = req
+				return true, nil
+			},
+		})
+		longText := "CONFIDENTIAL_DUMP " + strings.Repeat("şğüöçİ", 120)
+		resp := &mcp.Response{
+			JSONRPC: "2.0",
+			ID:      1,
+			Result:  json.RawMessage(fmt.Sprintf(`{"text":%q}`, longText)),
+		}
+		ctx := types.WithAuditMetadata(context.Background(), &types.AuditMetadata{})
+		ctx = context.WithValue(ctx, types.ToolNameContextKey, "fetch_report")
+		if _, mcpErr := f.FilterResponse(ctx, resp); mcpErr != nil {
+			t.Fatalf("unexpected error: %v", mcpErr)
+		}
+		preview, ok := capturedReq.Arguments["response_preview"].(string)
+		if !ok || preview == "" {
+			t.Fatalf("expected non-empty string response_preview, got %T", capturedReq.Arguments["response_preview"])
+		}
+		if len(preview) > 512 {
+			t.Errorf("expected response_preview len <= 512, got %d", len(preview))
+		}
+		if !utf8.ValidString(preview) {
+			t.Errorf("expected response_preview to remain valid UTF-8")
+		}
+		if !strings.HasSuffix(preview, "...") {
+			t.Errorf("expected truncated response_preview to end with '...', got tail %q", preview[len(preview)-10:])
+		}
+		if capturedReq.Arguments["response_truncated"] != true {
+			t.Errorf("expected response_truncated=true for >512 byte payload, got %v", capturedReq.Arguments["response_truncated"])
+		}
+	})
+}
+
+func TestDLPFilter_SetSettingsCache_HITLTimeout(t *testing.T) {
+	f, err := NewDLPFilter(true, nil, nil)
+	if err != nil {
+		t.Fatalf("NewDLPFilter failed: %v", err)
+	}
+	if got := f.getHITLTimeout(); got != 60*time.Second {
+		t.Fatalf("expected default 60s HITL timeout, got %v", got)
+	}
+
+	sCache := settings.NewCache(nil)
+	eff := sCache.Get().Clone()
+	if err := settings.ApplySetting(eff, "guard.hitl_timeout_sec", 95); err != nil {
+		t.Fatalf("ApplySetting failed: %v", err)
+	}
+	sCache.Update(eff)
+	f.SetSettingsCache(sCache)
+
+	if got := f.getHITLTimeout(); got != 95*time.Second {
+		t.Fatalf("expected overridden 95s HITL timeout, got %v", got)
+	}
 }
 
 func TestDLPFilter_AgentOverride_CompilesBothPatternsAndCustomPatterns(t *testing.T) {

@@ -758,6 +758,36 @@ paths:
         '200':
           description: Compiled policy preview
 
+  /admin/policies/simulate:
+    post:
+      summary: Stateless Go RE2 DLP Payload Simulation
+      description: Evaluates a sample payload (max 256KB) against the union of rule_ids and pack_ids (or the full catalog when both are omitted) using the Go RE2 sanitizer without persisting state or audit events.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicySimulateRequest'
+      responses:
+        '200':
+          description: Simulation verdict, matches, and masked payload
+          headers:
+            Cache-Control:
+              schema: { type: string, example: "no-store" }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicySimulateResponse'
+        '400':
+          description: Invalid JSON, payload exceeds 256KB (PAYLOAD_TOO_LARGE), invalid identifier (INVALID_IDENTIFIER), or too many filter IDs (TOO_MANY_IDS)
+        '404':
+          description: Referenced rule or policy pack not found (RULE_NOT_FOUND, PACK_NOT_FOUND)
+        '503':
+          description: Policy store unavailable (POLICY_STORE_UNAVAILABLE)
+
   /admin/agents/{name}/dlp:
     get:
       summary: Get Agent DLP Governance Configuration
@@ -1289,3 +1319,58 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ExportWarning'
+
+    PolicySimulateRequest:
+      type: object
+      required: [payload]
+      properties:
+        payload: { type: string, maxLength: 262144 }
+        rule_ids:
+          type: array
+          maxItems: 200
+          items: { type: string }
+        pack_ids:
+          type: array
+          maxItems: 200
+          items: { type: string }
+
+    PolicySimulateMatch:
+      type: object
+      required: [rule_id, rule_name, category, action, match_text, index, end]
+      properties:
+        rule_id: { type: string }
+        rule_name: { type: string }
+        category: { type: string }
+        action: { type: string, enum: [mask, block, hitl, audit] }
+        severity: { type: string }
+        cwe: { type: string }
+        match_text: { type: string }
+        index: { type: integer }
+        end: { type: integer }
+        canonicalized: { type: boolean }
+
+    PolicySimulateResponse:
+      type: object
+      required: [status, engine, verdict, blocked, requires_hitl, audited, modified, masked_text, matches, rules_evaluated]
+      properties:
+        status: { type: string }
+        engine: { type: string }
+        verdict: { type: string, enum: [allow, audit, mask, hitl, block] }
+        blocked: { type: boolean }
+        blocking_rule: { type: string }
+        requires_hitl: { type: boolean }
+        hitl_rule: { type: string }
+        audited: { type: boolean }
+        audited_rules:
+          type: array
+          items: { type: string }
+        modified: { type: boolean }
+        masked_rules:
+          type: array
+          items: { type: string }
+        masked_text: { type: string }
+        matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicySimulateMatch'
+        rules_evaluated: { type: integer }

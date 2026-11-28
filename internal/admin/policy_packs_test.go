@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
@@ -608,4 +610,372 @@ func TestPolicyPreviewEndpoint_EdgeCases(t *testing.T) {
 	if recAlias.Code != http.StatusOK {
 		t.Errorf("expected 200 for alias /admin/policy-packs/preview, got %d", recAlias.Code)
 	}
+}
+
+func TestPolicySimulateEndpoint(t *testing.T) {
+	server, store, _, _ := setupTestAdminServerWithPolicy(t)
+	handler := server.Handler()
+
+	// Create a custom HITL rule to verify non-blocking HITL verdict simulation
+	hitlRule := &policy.DlpPatternRule{
+		ID:            "rule:custom-hitl-rm",
+		Name:          "Custom HITL RM",
+		Description:   "Require approval for rm -rf",
+		Category:      "security",
+		Regex:         `(?i)rm\s+-rf`,
+		DefaultAction: policy.ActionHITL,
+		CWE:           "CWE-78",
+		Severity:      "CRITICAL",
+	}
+	if err := store.CreateRule(context.Background(), hitlRule); err != nil {
+		t.Fatalf("CreateRule failed: %v", err)
+	}
+
+	t.Run("GoRE2_CaseInsensitiveInlineFlag_And_BlockVerdict", func(t *testing.T) {
+		payload := PolicySimulateRequest{
+			Payload: "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			RuleIDs: []string{"rule:cloud-aws-secret"},
+		}
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("expected Cache-Control: no-store, got %q", cc)
+		}
+
+		var resp PolicySimulateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Engine != "go-re2" {
+			t.Errorf("expected engine go-re2, got %q", resp.Engine)
+		}
+		if resp.Verdict != "block" || !resp.Blocked || resp.BlockingRule == "" {
+			t.Errorf("expected block verdict for (?i) AWS secret rule, got %+v", resp)
+		}
+		if len(resp.Matches) == 0 {
+			t.Fatalf("expected at least 1 match from (?i) Go RE2 rule, got 0")
+		}
+	})
+
+	t.Run("TurkishUTF16Offsets_And_Masking", func(t *testing.T) {
+		sample := "Müşteri Mehmet Yılmaz TC Kimlik No: 28472910384 ve telefon: 0532 555 1234"
+		payload := PolicySimulateRequest{
+			Payload: sample,
+			PackIDs: []string{"pack:tr-kvkk"},
+		}
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp PolicySimulateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Verdict != "mask" || !resp.Modified {
+			t.Fatalf("expected mask verdict, got %+v", resp)
+		}
+		if strings.Contains(resp.MaskedText, "28472910384") || !strings.Contains(resp.MaskedText, "[REDACTED:") {
+			t.Errorf("expected TCKN to be masked with semantic placeholder, got %q", resp.MaskedText)
+		}
+
+		// Verify UTF-16 indices slice the exact JS code-unit range for "28472910384"
+		sampleU16 := utf16.Encode([]rune(sample))
+		var foundTCKN bool
+		for _, m := range resp.Matches {
+			if m.RuleID == "rule:tr-tckn" {
+				foundTCKN = true
+				if m.Index < 0 || m.End > len(sampleU16) || m.End <= m.Index {
+					t.Fatalf("invalid UTF-16 range [%d,%d) for len %d", m.Index, m.End, len(sampleU16))
+				}
+				sliced := string(utf16.Decode(sampleU16[m.Index:m.End]))
+				if sliced != "28472910384" {
+					t.Errorf("UTF-16 slice mismatch: got %q, want %q", sliced, "28472910384")
+				}
+			}
+		}
+		if !foundTCKN {
+			t.Errorf("expected rule:tr-tckn match in pack:tr-kvkk simulation")
+		}
+	})
+
+	t.Run("HITLVerdict_And_FullCatalogSweep", func(t *testing.T) {
+		payload := PolicySimulateRequest{
+			Payload: "please run RM -RF /tmp/demo",
+		}
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var resp PolicySimulateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Verdict != "hitl" || !resp.RequiresHITL || resp.HITLRule != "Custom HITL RM" {
+			t.Errorf("expected hitl verdict for Custom HITL RM, got %+v", resp)
+		}
+		if resp.RulesEvaluated == 0 {
+			t.Errorf("expected RulesEvaluated > 0 on full catalog sweep")
+		}
+	})
+
+	t.Run("EdgeCases", func(t *testing.T) {
+		// Malformed JSON -> 400
+		reqBad := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader([]byte(`{bad`)))
+		recBad := httptest.NewRecorder()
+		handler.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for malformed JSON, got %d", recBad.Code)
+		}
+
+		// Invalid identifier -> 400
+		badIDBody, _ := json.Marshal(PolicySimulateRequest{Payload: "abc", RuleIDs: []string{"../etc/passwd"}})
+		reqID := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(badIDBody))
+		recID := httptest.NewRecorder()
+		handler.ServeHTTP(recID, reqID)
+		if recID.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for invalid identifier, got %d", recID.Code)
+		}
+
+		// Nonexistent rule -> 404
+		missingBody, _ := json.Marshal(PolicySimulateRequest{Payload: "abc", RuleIDs: []string{"rule:does-not-exist"}})
+		reqMissing := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(missingBody))
+		recMissing := httptest.NewRecorder()
+		handler.ServeHTTP(recMissing, reqMissing)
+		if recMissing.Code != http.StatusNotFound {
+			t.Errorf("expected 404 for nonexistent rule, got %d", recMissing.Code)
+		}
+
+		// GET -> 405
+		reqGet := httptest.NewRequest(http.MethodGet, "/admin/policies/simulate", nil)
+		recGet := httptest.NewRecorder()
+		handler.ServeHTTP(recGet, reqGet)
+		if recGet.Code != http.StatusMethodNotAllowed {
+			t.Errorf("expected 405 for GET, got %d", recGet.Code)
+		}
+
+		// Nonexistent pack -> 404 PACK_NOT_FOUND
+		missingPackBody, _ := json.Marshal(PolicySimulateRequest{Payload: "abc", PackIDs: []string{"pack:does-not-exist"}})
+		reqMissingPack := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(missingPackBody))
+		recMissingPack := httptest.NewRecorder()
+		handler.ServeHTTP(recMissingPack, reqMissingPack)
+		if recMissingPack.Code != http.StatusNotFound {
+			t.Errorf("expected 404 for nonexistent pack, got %d", recMissingPack.Code)
+		}
+
+		// Payload > 256KB -> 400 PAYLOAD_TOO_LARGE
+		oversizedBody, _ := json.Marshal(PolicySimulateRequest{Payload: strings.Repeat("a", maxSimulatePayloadBytes+1)})
+		reqOversized := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(oversizedBody))
+		recOversized := httptest.NewRecorder()
+		handler.ServeHTTP(recOversized, reqOversized)
+		if recOversized.Code != http.StatusBadRequest || !strings.Contains(recOversized.Body.String(), "PAYLOAD_TOO_LARGE") {
+			t.Errorf("expected 400 PAYLOAD_TOO_LARGE, got %d: %s", recOversized.Code, recOversized.Body.String())
+		}
+
+		// > 200 rule_ids -> 400 TOO_MANY_IDS
+		tooManyIDs := make([]string, maxSimulateFilterIDs+1)
+		for i := range tooManyIDs {
+			tooManyIDs[i] = "rule:cloud-aws-secret"
+		}
+		tooManyBody, _ := json.Marshal(PolicySimulateRequest{Payload: "abc", RuleIDs: tooManyIDs})
+		reqTooMany := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(tooManyBody))
+		recTooMany := httptest.NewRecorder()
+		handler.ServeHTTP(recTooMany, reqTooMany)
+		if recTooMany.Code != http.StatusBadRequest || !strings.Contains(recTooMany.Body.String(), "TOO_MANY_IDS") {
+			t.Errorf("expected 400 TOO_MANY_IDS, got %d: %s", recTooMany.Code, recTooMany.Body.String())
+		}
+	})
+
+	t.Run("RuleIDsAndPackIDs_UnionAndMissingPack404", func(t *testing.T) {
+		body, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "TC 28472910384 and rm -rf /tmp/x",
+			RuleIDs: []string{"rule:custom-hitl-rm"},
+			PackIDs: []string{"pack:tr-kvkk"},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for union, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp PolicySimulateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		var sawHITL, sawTCKN bool
+		for _, m := range resp.Matches {
+			if m.RuleID == "rule:custom-hitl-rm" {
+				sawHITL = true
+			}
+			if m.RuleID == "rule:tr-tckn" {
+				sawTCKN = true
+			}
+		}
+		if !sawHITL || !sawTCKN {
+			t.Errorf("expected union matches from both rule_ids and pack_ids, got %+v", resp.Matches)
+		}
+
+		// Missing pack in union must fail 404 rather than silently dropping pack_ids
+		badUnion, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "test",
+			RuleIDs: []string{"rule:custom-hitl-rm"},
+			PackIDs: []string{"pack:missing-in-union"},
+		})
+		reqBad := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(badUnion))
+		recBad := httptest.NewRecorder()
+		handler.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusNotFound {
+			t.Errorf("expected 404 when pack_ids contains missing pack alongside rule_ids, got %d", recBad.Code)
+		}
+	})
+
+	t.Run("URLCanonicalizedMatch_SurfacesAllRulesWithoutEnumViolation", func(t *testing.T) {
+		auditEncoded := &policy.DlpPatternRule{
+			ID:            "rule:custom-audit-etc",
+			Name:          "Custom Audit Etc",
+			Description:   "Audit /etc/passwd",
+			Category:      "security",
+			Regex:         `/etc/passwd`,
+			DefaultAction: policy.ActionAudit,
+		}
+		if err := store.CreateRule(context.Background(), auditEncoded); err != nil {
+			t.Fatalf("CreateRule audit failed: %v", err)
+		}
+
+		body, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "%2fetc%2fpasswd%20rm%20-rf",
+			RuleIDs: []string{"rule:custom-hitl-rm", "rule:custom-audit-etc"},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp PolicySimulateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if len(resp.Matches) != 2 {
+			t.Fatalf("expected both canonicalized matches (HITL + Audit), got %d: %+v", len(resp.Matches), resp.Matches)
+		}
+		for _, m := range resp.Matches {
+			if !m.Canonicalized || m.Index != -1 || m.End != -1 {
+				t.Errorf("expected canonicalized match with index=-1, end=-1, got %+v", m)
+			}
+			if m.RuleID == "" || m.Action == "" {
+				t.Errorf("expected non-empty RuleID and Action, got %+v", m)
+			}
+		}
+	})
+
+	t.Run("ZeroLengthRegexSkipped_And_AuditAndAllowVerdicts", func(t *testing.T) {
+		zeroLen := &policy.DlpPatternRule{
+			ID:            "rule:custom-zero-len",
+			Name:          "Custom Zero Length",
+			Description:   "Matches empty string",
+			Category:      "security",
+			Regex:         `^`,
+			DefaultAction: policy.ActionAudit,
+		}
+		if err := store.CreateRule(context.Background(), zeroLen); err != nil {
+			t.Fatalf("CreateRule zero-len failed: %v", err)
+		}
+
+		// Audit-only match -> verdict: "audit", unmodified masked_text
+		auditBody, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "read /etc/passwd safely",
+			RuleIDs: []string{"rule:custom-zero-len", "rule:custom-audit-etc"},
+		})
+		reqAudit := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(auditBody))
+		recAudit := httptest.NewRecorder()
+		handler.ServeHTTP(recAudit, reqAudit)
+		if recAudit.Code != http.StatusOK {
+			t.Fatalf("expected 200 for audit simulation, got %d: %s", recAudit.Code, recAudit.Body.String())
+		}
+		var respAudit PolicySimulateResponse
+		if err := json.Unmarshal(recAudit.Body.Bytes(), &respAudit); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if respAudit.Verdict != "audit" || !respAudit.Audited || respAudit.Modified || respAudit.MaskedText != "read /etc/passwd safely" {
+			t.Errorf("expected unmodified audit verdict, got %+v", respAudit)
+		}
+		for _, m := range respAudit.Matches {
+			if m.RuleID == "rule:custom-zero-len" {
+				t.Errorf("expected zero-length regex match to be skipped, got %+v", m)
+			}
+		}
+
+		// Zero-length regex on percent-encoded input must NOT emit bogus canonicalized match
+		zeroEncBody, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "hello%20world",
+			RuleIDs: []string{"rule:custom-zero-len"},
+		})
+		reqZeroEnc := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(zeroEncBody))
+		recZeroEnc := httptest.NewRecorder()
+		handler.ServeHTTP(recZeroEnc, reqZeroEnc)
+		if recZeroEnc.Code != http.StatusOK {
+			t.Fatalf("expected 200 for zero-len percent-encoded test, got %d", recZeroEnc.Code)
+		}
+		var respZeroEnc PolicySimulateResponse
+		if err := json.Unmarshal(recZeroEnc.Body.Bytes(), &respZeroEnc); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if len(respZeroEnc.Matches) != 0 {
+			t.Errorf("expected 0 matches for zero-len regex on percent-encoded text, got %+v", respZeroEnc.Matches)
+		}
+
+		// Percent-encoded-only input against ActionMask rule must mirror dlp.Sanitize (allow + 0 matches)
+		maskEncBody, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "%32%38%34%37%32%39%31%30%33%38%34",
+			RuleIDs: []string{"rule:tr-tckn"},
+		})
+		reqMaskEnc := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(maskEncBody))
+		recMaskEnc := httptest.NewRecorder()
+		handler.ServeHTTP(recMaskEnc, reqMaskEnc)
+		if recMaskEnc.Code != http.StatusOK {
+			t.Fatalf("expected 200 for mask percent-encoded test, got %d", recMaskEnc.Code)
+		}
+		var respMaskEnc PolicySimulateResponse
+		if err := json.Unmarshal(recMaskEnc.Body.Bytes(), &respMaskEnc); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if respMaskEnc.Verdict != "allow" || len(respMaskEnc.Matches) != 0 {
+			t.Errorf("expected allow verdict with 0 matches for percent-encoded mask rule, got %+v", respMaskEnc)
+		}
+
+		// Clean payload -> verdict: "allow", empty matches
+		allowBody, _ := json.Marshal(PolicySimulateRequest{
+			Payload: "hello clean world",
+			RuleIDs: []string{"rule:custom-audit-etc"},
+		})
+		reqAllow := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(allowBody))
+		recAllow := httptest.NewRecorder()
+		handler.ServeHTTP(recAllow, reqAllow)
+		if recAllow.Code != http.StatusOK {
+			t.Fatalf("expected 200 for allow simulation, got %d: %s", recAllow.Code, recAllow.Body.String())
+		}
+		var respAllow PolicySimulateResponse
+		if err := json.Unmarshal(recAllow.Body.Bytes(), &respAllow); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if respAllow.Verdict != "allow" || len(respAllow.Matches) != 0 {
+			t.Errorf("expected allow verdict with 0 matches, got %+v", respAllow)
+		}
+	})
 }

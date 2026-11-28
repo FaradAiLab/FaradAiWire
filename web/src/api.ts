@@ -19,6 +19,8 @@ import {
   CompiledAgentPolicy,
   SmartRecommendation,
   RecommendationRequest,
+  PolicySimulateRequest,
+  PolicySimulateResponse,
   ToolSchemaRecord,
   HostResources,
   SettingsResponse,
@@ -620,6 +622,12 @@ export const api = {
     request<{ status: string; agent_name: string; compiled: CompiledAgentPolicy }>('/admin/policies/preview', {
       method: 'POST',
       body: JSON.stringify(config),
+      signal,
+    }),
+  simulatePolicies: (req: PolicySimulateRequest, signal?: AbortSignal) =>
+    request<PolicySimulateResponse>('/admin/policies/simulate', {
+      method: 'POST',
+      body: JSON.stringify(req),
       signal,
     }),
 }
