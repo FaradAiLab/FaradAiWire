@@ -13,12 +13,6 @@ cask "faradaiwire" do
       url "https://github.com/FaradAiLab/FaradAiWire/releases/download/v#{version}/faradaiwire_#{version}_darwin_amd64.tar.gz"
       sha256 "{{DARWIN_AMD64_SHA}}"
     end
-
-    postflight do
-      system_command "/usr/bin/xattr",
-                     args:         ["-dr", "com.apple.quarantine", "#{staged_path}/faradaiwire"],
-                     must_succeed: false
-    end
   end
 
   on_linux do
@@ -38,6 +32,14 @@ cask "faradaiwire" do
   homepage "https://github.com/FaradAiLab/FaradAiWire"
 
   binary "faradaiwire"
+
+  postflight_steps do
+    on_macos do
+      run "/usr/bin/xattr",
+          args:         ["-dr", "com.apple.quarantine", "{{staged_path}}/faradaiwire"],
+          must_succeed: false
+    end
+  end
 
   zap trash: "~/.faradaiwire"
 end

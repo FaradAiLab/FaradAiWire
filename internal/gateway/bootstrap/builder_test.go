@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -200,6 +201,82 @@ func TestBuilder_Build_BootstrapsAdminKeyAndDefaultProfile(t *testing.T) {
 	if defaultCfg, err := deps.AgentRepo.GetAgentConfig("default"); err != nil || defaultCfg == nil {
 		t.Fatalf("expected default Security Profile to be seeded in container mode, err=%v", err)
 	}
+}
+
+func TestBuilder_Build_SeedsDefaultProfileInStandaloneModeWhenEmpty(t *testing.T) {
+	t.Run("empty standalone agents dir seeds default profile", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", tempDir)
+
+		enabled := false
+		cfg := &config.Config{
+			Mode:         "sse",
+			ListenPort:   19493,
+			AdminPort:    19498,
+			AgentsDir:    filepath.Join(tempDir, "agents"),
+			ProtocolsDir: filepath.Join(tempDir, "protocols"),
+			Telemetry: config.TelemetryConfig{
+				Enabled: &enabled,
+				DBPath:  ":memory:",
+			},
+		}
+
+		deps, err := Build(cfg, nil)
+		if err != nil {
+			t.Fatalf("Build failed: %v", err)
+		}
+		defer deps.Cleanup()
+
+		defaultCfg, err := deps.AgentRepo.GetAgentConfig("default")
+		if err != nil || defaultCfg == nil {
+			t.Fatalf("expected default Security Profile to be seeded in standalone mode, err=%v", err)
+		}
+		if defaultCfg.RoutingMode != "aggregated" {
+			t.Fatalf("expected default profile routing_mode=aggregated, got %q", defaultCfg.RoutingMode)
+		}
+		if len(defaultCfg.Protocols) != 0 {
+			t.Fatalf("expected empty protocols on default profile, got %+v", defaultCfg.Protocols)
+		}
+	})
+
+	t.Run("existing profile prevents seeding default profile", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", tempDir)
+
+		agentsDir := filepath.Join(tempDir, "agents")
+		preRepo := agent.NewFSRepository(agentsDir)
+		if err := preRepo.SaveAgentConfig("custom-agent", &agent.RouteConfig{
+			AgentID:     "custom-agent",
+			AgentName:   "custom-agent",
+			RoutingMode: "aggregated",
+			Protocols:   []agent.ProtocolConfig{},
+		}); err != nil {
+			t.Fatalf("seed custom-agent: %v", err)
+		}
+
+		enabled := false
+		cfg := &config.Config{
+			Mode:         "sse",
+			ListenPort:   19494,
+			AdminPort:    19499,
+			AgentsDir:    agentsDir,
+			ProtocolsDir: filepath.Join(tempDir, "protocols"),
+			Telemetry: config.TelemetryConfig{
+				Enabled: &enabled,
+				DBPath:  ":memory:",
+			},
+		}
+
+		deps, err := Build(cfg, nil)
+		if err != nil {
+			t.Fatalf("Build failed: %v", err)
+		}
+		defer deps.Cleanup()
+
+		if _, err := deps.AgentRepo.GetAgentConfig("default"); !errors.Is(err, agent.ErrAgentNotFound) {
+			t.Fatalf("expected default profile not to be seeded when agents already exist, got err=%v", err)
+		}
+	})
 }
 
 func TestBuilder_Build_ToolDispatcherBlocksCloudMetadataSSRF(t *testing.T) {

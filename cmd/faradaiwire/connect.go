@@ -319,6 +319,26 @@ func resolveActiveToken(profile, host string) (string, error) {
 	return "", nil
 }
 
+func extractGatewayErrorDetail(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var payload struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &payload) == nil {
+		if msg := strings.Join(strings.Fields(payload.Message), " "); msg != "" {
+			return msg
+		}
+		if errStr := strings.Join(strings.Fields(payload.Error), " "); errStr != "" {
+			return errStr
+		}
+	}
+	return strings.Join(strings.Fields(string(trimmed)), " ")
+}
+
 func runBridge(ctx context.Context, profile, host string, port int, token string, in io.Reader, out io.Writer) error {
 	if in == nil {
 		in = os.Stdin
@@ -359,6 +379,10 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if detail := extractGatewayErrorDetail(rawBody); detail != "" {
+			return fmt.Errorf("gateway returned HTTP %d on %s: %s", resp.StatusCode, sseURL, detail)
+		}
 		return fmt.Errorf("gateway returned HTTP %d on %s", resp.StatusCode, sseURL)
 	}
 

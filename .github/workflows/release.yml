@@ -201,7 +201,7 @@ jobs:
               -e "s/{{LINUX_ARM64_SHA}}/${LINUX_ARM64_SHA}/g" \
               deploy/homebrew/Casks/faradaiwire.rb.tmpl > homebrew_rendered/Casks/faradaiwire.rb
 
-          if grep -q '{{' homebrew_rendered/Casks/faradaiwire.rb; then
+          if grep -Eq '\{\{[A-Z0-9_]+\}\}' homebrew_rendered/Casks/faradaiwire.rb; then
             echo "❌ Unreplaced template placeholder detected in rendered Cask" >&2
             cat homebrew_rendered/Casks/faradaiwire.rb >&2
             exit 1

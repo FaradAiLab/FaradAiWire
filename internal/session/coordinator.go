@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -352,7 +353,16 @@ func (c *InboundCoordinator) ExecuteMessage(
 				targetAgent = bridge.AgentName
 			}
 			toolsList, aggErr := aggregator.CompileToolsList(r.Context(), targetAgent)
-			if aggErr == nil && len(toolsList) > 0 {
+			shouldSynthesize := aggErr == nil && len(toolsList) > 0
+			if !shouldSynthesize && targetAgent != "" && agentRepo != nil {
+				agentCfg, cfgErr := agentRepo.GetAgentConfig(targetAgent)
+				if cfgErr == nil && agentCfg != nil && agentCfg.IsAggregated() &&
+					(aggErr == nil || (errors.Is(aggErr, agent.ErrManifestNotFound) && len(agentCfg.Protocols) == 0)) {
+					toolsList = []map[string]interface{}{}
+					shouldSynthesize = true
+				}
+			}
+			if shouldSynthesize {
 				resultBytes, _ := json.Marshal(map[string]interface{}{
 					"tools": toolsList,
 				})

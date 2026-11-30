@@ -505,3 +505,30 @@ func TestResolveDefaultConnectPort(t *testing.T) {
 		t.Fatalf("expected config.yaml connect port 19555, got %d", got)
 	}
 }
+
+func TestRunBridge_IncludesGatewayErrorBodyOnNon200(t *testing.T) {
+	t.Parallel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sse/antigravity" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"Routing Error","message":"AGENT_NOT_FOUND: agent config not found: Agent 'antigravity' config not found"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	err := runBridge(context.Background(), "antigravity", h, port, "tok", strings.NewReader(""), &bytes.Buffer{})
+	if err == nil {
+		t.Fatal("expected non-200 HTTP error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 404") || !strings.Contains(err.Error(), "AGENT_NOT_FOUND") {
+		t.Fatalf("expected error containing HTTP 404 and AGENT_NOT_FOUND, got: %v", err)
+	}
+}

@@ -441,14 +441,21 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		deps.ProtocolStore = protocolStore
 	}
 
-	// 8b. Seed a default Security Profile in Containerized Security Gateway mode when empty
-	if !cfg.IsStdioAllowed() {
+	// 8b. Seed a single default Security Profile on first startup when no profiles exist yet.
+	// Avoid mutating the real user home directory during unit tests that omit AgentsDir/FARADAI_WIRE_HOME.
+	allowSeedDefault := !(testing.Testing() && strings.TrimSpace(cfg.AgentsDir) == "" && strings.TrimSpace(os.Getenv("FARADAI_WIRE_HOME")) == "")
+	if allowSeedDefault {
 		if existingAgents, listErr := agentRepo.ListAgentSnapshots(); listErr == nil && len(existingAgents) == 0 {
+			desc := "Default agent security profile"
+			if !cfg.IsStdioAllowed() {
+				desc = "Default containerized agent security profile"
+			}
 			defaultProfile := &agent.RouteConfig{
 				AgentID:     "default",
 				AgentName:   "default",
-				Description: "Default containerized agent security profile",
+				Description: desc,
 				RoutingMode: "aggregated",
+				Protocols:   []agent.ProtocolConfig{},
 			}
 			if saveErr := agentRepo.SaveAgentConfig("default", defaultProfile); saveErr != nil {
 				slog.Warn("Failed to seed default Security Profile", slog.String("error", saveErr.Error()))

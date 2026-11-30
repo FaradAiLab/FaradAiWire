@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -513,5 +515,44 @@ func TestInboundCoordinator_ExecutedLocallyBlock_CleansCorrelationStore(t *testi
 	}
 	if _, stillPending := cStore.GetAndRemove(NewCorrelationKey("cl-local-blk", "local-blk-1")); stillPending {
 		t.Fatalf("expected correlation entry removed when local execution response is blocked")
+	}
+}
+
+func TestInboundCoordinator_ToolsListEmptyAggregatedProfile(t *testing.T) {
+	agentsDir := t.TempDir()
+	profileName := "empty-agg-profile"
+	currentDir := filepath.Join(agentsDir, profileName, "current")
+	if err := os.MkdirAll(currentDir, 0700); err != nil {
+		t.Fatalf("mkdir profile dir: %v", err)
+	}
+	cfgBytes := []byte(`{"agent_id":"empty-agg-profile","agent_name":"empty-agg-profile","routing_mode":"aggregated","protocols":[]}`)
+	if err := os.WriteFile(filepath.Join(currentDir, "config.json"), cfgBytes, 0600); err != nil {
+		t.Fatalf("write profile config.json: %v", err)
+	}
+
+	repo := agent.NewFSRepository(agentsDir)
+	agg := agent.NewManifestAggregator(repo)
+	cStore := NewMemoryCorrelationStore()
+	p := filter.NewPipeline(nil)
+	coord := NewInboundCoordinator(p, repo, nil, agg, nil, cStore, nil, "http://default-target")
+
+	reqBody := []byte(`{"jsonrpc":"2.0","method":"tools/list","id":"empty-list-1"}`)
+	r := httptest.NewRequest(http.MethodPost, "/message?sessionId=cl-empty-1", bytes.NewBuffer(reqBody))
+	parsedReq, _, _, err := mcp.ParseMessage(reqBody)
+	if err != nil {
+		t.Fatalf("ParseMessage: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	coord.ExecuteMessage(rec, r, context.Background(), "cl-empty-1", profileName, reqBody, parsedReq, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for empty aggregated profile tools/list, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	if !strings.Contains(bodyStr, `"tools":[]`) {
+		t.Fatalf("expected non-null empty tools array in response, got: %s", bodyStr)
+	}
+	if _, stillPending := cStore.GetAndRemove(NewCorrelationKey("cl-empty-1", "empty-list-1")); stillPending {
+		t.Fatalf("expected correlation entry cleaned up after empty tools/list response")
 	}
 }
