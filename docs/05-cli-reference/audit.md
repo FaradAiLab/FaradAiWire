@@ -97,21 +97,22 @@ faradaiwire skill-audit ./skills/git-helper --json
 ```json
 {
   "root_path": "./skills/git-helper",
-  "scanned_files": 12,
-  "language_distribution": {
+  "scanned_files_count": 12,
+  "files_by_language": {
     "Markdown": 8,
     "Python": 4
   },
   "issues": [],
-  "categories_passed": [
-    "shell_execution",
-    "credential_harvesting",
-    "destructive_commands",
-    "network_backdoor",
-    "dangerous_eval",
-    "privilege_escalation",
-    "opaque_binary"
-  ]
+  "passed_categories": {
+    "SHELL_EXECUTION": true,
+    "CREDENTIAL_HARVESTING": true,
+    "DESTRUCTIVE_COMMANDS": true,
+    "NETWORK_BACKDOOR": true,
+    "DANGEROUS_EVAL": true,
+    "PRIVILEGE_ESCALATION": true,
+    "OPAQUE_BINARY": true
+  },
+  "failed_categories": {}
 }
 ```
 

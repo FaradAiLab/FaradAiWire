@@ -25,7 +25,7 @@ var (
 	ErrLoopbackBlocked      = fmt.Errorf("%w: connection to loopback address is prohibited", ErrSSRFBlocked)
 	ErrMetadataIPBlocked    = fmt.Errorf("%w: connection to cloud metadata service is prohibited", ErrSSRFBlocked)
 	ErrLinkLocalBlocked     = fmt.Errorf("%w: connection to link-local address is prohibited", ErrSSRFBlocked)
-	ErrUnspecifiedIPBlocked = fmt.Errorf("%w: connection to unspecified address (0.0.0.0 / ::) is prohibited", ErrSSRFBlocked)
+	ErrUnspecifiedIPBlocked = fmt.Errorf("%w: connection to unspecified address (0.0.0.0 / ::) is prohibited; use 127.0.0.1 or localhost instead", ErrSSRFBlocked)
 	ErrNoSafeIPFound        = fmt.Errorf("%w: no safe public IP resolved for destination host", ErrSSRFBlocked)
 	ErrEmptyHost            = fmt.Errorf("%w: destination host is empty", ErrSSRFBlocked)
 )
@@ -164,21 +164,30 @@ func IsSafeIP(ip net.IP, opts SafeTransportOptions) error {
 		return fmt.Errorf("%w (%s)", ErrLinkLocalBlocked, ip.String())
 	}
 
+	// Unspecified interfaces (0.0.0.0 / ::), multicast, limited broadcast (255.255.255.255),
+	// and operator-configured custom CIDR blocks are always enforced when SSRF protection is enabled.
+	if ip.IsUnspecified() {
+		return fmt.Errorf("%w (%s)", ErrUnspecifiedIPBlocked, ip.String())
+	}
+	if ip.IsMulticast() {
+		return fmt.Errorf("%w: multicast IP (%s)", ErrSSRFBlocked, ip.String())
+	}
+	if ip.Equal(net.IPv4bcast) {
+		return fmt.Errorf("%w: broadcast IP (%s)", ErrSSRFBlocked, ip.String())
+	}
+	for _, ipNet := range opts.CustomBlockedCIDRs {
+		if ipNet != nil && ipNet.Contains(ip) {
+			return fmt.Errorf("%w: IP %s matched custom restricted subnet %s", ErrSSRFBlocked, ip.String(), ipNet.String())
+		}
+	}
+
 	if !opts.BlockPrivateIPs {
 		return nil
 	}
 
-	// 2. Loopback & Unspecified interfaces
+	// 2. Loopback interfaces
 	if ip.IsLoopback() {
 		return fmt.Errorf("%w (%s)", ErrLoopbackBlocked, ip.String())
-	}
-	if ip.IsUnspecified() {
-		return fmt.Errorf("%w (%s)", ErrUnspecifiedIPBlocked, ip.String())
-	}
-
-	// 3. Multicast ranges
-	if ip.IsMulticast() {
-		return fmt.Errorf("%w: multicast IP (%s)", ErrSSRFBlocked, ip.String())
 	}
 
 	// 4. RFC 1918 & IPv6 ULA Private IP ranges
@@ -186,20 +195,13 @@ func IsSafeIP(ip net.IP, opts SafeTransportOptions) error {
 		return fmt.Errorf("%w (%s)", ErrPrivateIPBlocked, ip.String())
 	}
 
-	// 6. Explicit Subnet / CIDR checks (covering CGNAT, Documentation, Broadcast, etc.)
+	// 6. Explicit Subnet / CIDR checks (covering CGNAT, Documentation, etc.)
 	for _, ipNet := range defaultBlockedCIDRs {
 		if ipNet.Contains(ip) {
 			if strings.HasPrefix(ipNet.String(), "169.254") || strings.HasPrefix(ipNet.String(), "fd00:ec2::254") {
 				return fmt.Errorf("%w (%s)", ErrMetadataIPBlocked, ip.String())
 			}
 			return fmt.Errorf("%w: IP %s matched restricted subnet %s", ErrSSRFBlocked, ip.String(), ipNet.String())
-		}
-	}
-
-	// 7. Custom operator CIDR blocks
-	for _, ipNet := range opts.CustomBlockedCIDRs {
-		if ipNet != nil && ipNet.Contains(ip) {
-			return fmt.Errorf("%w: IP %s matched custom restricted subnet %s", ErrSSRFBlocked, ip.String(), ipNet.String())
 		}
 	}
 

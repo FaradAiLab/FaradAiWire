@@ -144,7 +144,7 @@ func (s *SSEProxy) Handler() http.Handler {
 	mux.HandleFunc("/mcp/", s.handleMessage)
 
 	var h http.Handler = mux
-	if s.secCfg.RateLimiting.Enabled != nil && *s.secCfg.RateLimiting.Enabled {
+	if s.secCfg.RateLimiting.Enabled == nil || *s.secCfg.RateLimiting.Enabled {
 		rate := s.secCfg.RateLimiting.Rate
 		if rate <= 0 {
 			rate = 50.0
@@ -155,6 +155,9 @@ func (s *SSEProxy) Handler() http.Handler {
 		}
 		h = middleware.HTTPRateLimitWithOptions(rate, burst, middleware.RateLimitOptions{
 			Port: "proxy",
+			SkipRequest: func(r *http.Request) bool {
+				return r.URL.Path == "/health" && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+			},
 		})(h)
 	}
 

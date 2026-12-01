@@ -49,7 +49,7 @@ filters:
         regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'
         action: "mask"
       - name: "email"
-        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b'
+        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-zA-Z]{2,}\b'
         action: "mask"
       - name: "tc_kimlik"
         regex: '\b\d{11}\b'
@@ -67,10 +67,10 @@ filters:
   # Interrupt destructive tool calls for human verification
   hitl:
     enabled: true
-    destructive_tools: ["write_to_db", "delete_record", "send_email", "para_transferi"]
+    destructive_tools: ["write_to_db", "delete_records", "execute_sql", "send_email"]
     approval_mode: "cli"        # "cli" (terminal prompt) or "webhook"
     webhook_url: ""             # POST URL for webhook approval
-    timeout_seconds: 300
+    timeout_seconds: 60
 
   # Loop Protection to block infinite reasoning loops on tools
   loop_protection:

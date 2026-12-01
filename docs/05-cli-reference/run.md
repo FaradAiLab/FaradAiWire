@@ -31,12 +31,9 @@ faradaiwire run [flags]
 
 ## Single-Instance Guard
 
-To prevent multiple rogue processes from corrupting DuckDB database files or clashing on network ports, FaradAiWire acquires an exclusive advisory file lock on startup:
-- Location: `~/.faradaiwire/.faradaiwire.lock` (or local working directory).
-- If another instance is already running, the new process exits immediately with an error:
-  ```text
-  Error: FaradAiWire instance already running (lock held by PID 14201)
-  ```
+To prevent multiple instances from corrupting DuckDB database files or clashing on network ports, FaradAiWire acquires an exclusive advisory file lock on startup:
+- Location: `$FARADAI_WIRE_HOME/.faradaiwire.lock` (defaults to `~/.faradaiwire/.faradaiwire.lock`).
+- If another instance is already running, the new process exits immediately with a non-zero error indicating the conflicting PID.
 - *To bypass in CI/test runners, set `FARADAI_WIRE_DISABLE_PROCESS_LOCK=true`.*
 
 ---
@@ -46,7 +43,7 @@ To prevent multiple rogue processes from corrupting DuckDB database files or cla
 FaradAiWire captures `SIGINT` (Ctrl+C) and `SIGTERM` signals:
 1. Stops accepting new inbound TCP connections on Ports 19410 and 19415.
 2. Allows in-flight tool requests up to 10 seconds to complete.
-3. Flushes in-memory audit buffers to `logs/faradai_audit.jsonl`.
+3. Flushes in-memory audit buffers to `~/.faradaiwire/logs/faradai_audit.jsonl` (or configured `audit_log.path`).
 4. Closes the embedded DuckDB database connection cleanly to prevent database corruption.
 5. Releases the process file lock and exits with code `0`.
 

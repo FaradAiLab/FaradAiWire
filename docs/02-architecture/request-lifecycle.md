@@ -48,9 +48,9 @@ sequenceDiagram
 
 1. **Physical Listener:** The frame is received on Port 19410 via `POST /message`, `POST /mcp`, or streamed over `GET /sse`.
 2. **Bearer Token Validation:** The HTTP `Authorization` header is verified against the gateway's authorized keys. If missing or invalid, the connection is rejected immediately with HTTP 401 Unauthorized.
-3. **JSON-RPC 2.0 Syntax Validation:** The body is parsed using Go's streaming decoder into a canonical `pkg/mcp.Message`:
+3. **JSON-RPC 2.0 Syntax Validation:** The body is parsed using Go's streaming decoder into `pkg/mcp.Request` (and `pkg/mcp.Response`):
    - Validates that `"jsonrpc": "2.0"` is present.
-   - Ensures `"id"` is a non-empty string or integer.
+   - Ensures `"id"` is present for requests (`nil` / omitted indicates a notification).
    - Validates `"method"` (e.g. `tools/call`, `tools/list`, `initialize`).
 
 ---
@@ -106,8 +106,8 @@ The upstream tool's output is inspected before reaching the AI agent:
 ## Phase 7: Non-Blocking Telemetry & Verdict Recording
 
 Before completing the HTTP response:
-1. A **Telemetry Verdict** (`ALLOWED`, `MASKED`, `BLOCKED`, `CRITICAL`) is generated.
+1. A **Telemetry Verdict** (`ALLOWED`, `AUDIT`, `MASKED`, `BLOCKED`, `CRITICAL`, `ERROR`, or initial `PENDING`) is generated.
 2. The verdict, duration, rule IDs, and metadata are pushed to an asynchronous ring buffer channel.
-3. Dedicated worker goroutines commit the entry to `logs/faradai_audit.jsonl` and the embedded DuckDB database (`~/.faradaiwire/telemetry.duckdb`).
+3. Dedicated worker goroutines commit the entry to `~/.faradaiwire/logs/faradai_audit.jsonl` and the embedded DuckDB database (`~/.faradaiwire/wire.duckdb`).
 4. The client receives the sanitized JSON-RPC response with zero observable logging latency.
 

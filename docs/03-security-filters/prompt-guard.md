@@ -104,11 +104,19 @@ Runtime settings (Settings in the Web Console, stored in the operational setting
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| Guard threshold score | `0.50` | Minimum malicious probability that counts as a threat. Lower is stricter. |
-| Guard HITL timeout | `60` seconds | Wait time for operator approval. Follows `filters.hitl.timeout_seconds` when set. |
+| `guard.threshold_score` | `0.50` | Minimum malicious probability (`0.05`–`0.95`) that counts as a threat. Lower is stricter. |
+| `guard.timeout_ms` | `1000` ms | Warm inference latency SLA (`100`–`10000` ms). |
+| `guard.cold_timeout_ms` | `3000` ms | Cold-start inference SLA (`500`–`30000` ms, must be `>= guard.timeout_ms`). |
+| `guard.hitl_timeout_sec` | `60` s | Wait time (`10`–`600` s) for operator approval when `guarded_hitl` escalates. Dynamically overrides `filters.hitl.timeout_seconds`. |
+| `guard.discovery.*` | `auto` / loopback | Live discovery mode (`auto`, `ollama`, `docker`, `custom`) and endpoint URLs (`ollama_url`, `docker_url`, `custom_url`). |
+| `guard.desktop_alerts_*` | enabled (`60` s cooldown) | Native macOS desktop alert toggles (`guard.desktop_alerts_enabled`, `guard.alert_on_guard_offline`, `guard.alert_on_hitl_pending`, `guard.alert_on_block`, `guard.alert_on_audit`, `guard.alert_cooldown_sec`). |
 
 > [!NOTE]
-> The `confidence_threshold` and `timeout_ms` keys that appear in older documentation are not read by the guard. Use the threshold score setting above.
+> The `confidence_threshold` and `timeout_ms` YAML keys under `filters.guard` that appeared in early drafts are not read; configure `guard.threshold_score`, `guard.timeout_ms`, and `guard.cold_timeout_ms` through [Runtime Settings](/docs/wire/04-configuration/runtime-settings/).
+
+### Supported Guard Catalog Models
+
+Manage local neural guard models via `faradaiwire guard list|install|activate|status` or the Admin Console **AI Guard** tab (`laya-mlx`, `qwen3guard`, `granite-guardian`, `liquid-d1`, `pplx-decider-flash`, `mica-v0.5`).
 
 ### Per-agent overrides
 
@@ -150,4 +158,4 @@ An agent can set a tool governance mode per tool (`autonomous`, `guarded_block`,
 - **Too many false positives.** Raise the threshold score, add safe tools to `fast_path_tools`, or set the tool to `autonomous` for that agent.
 - **A dangerous tool is not blocked.** Add it to `critical_blocks`, or set `guarded_block` for that tool.
 - **Approval prompts time out.** Increase the HITL timeout (`filters.hitl.timeout_seconds`).
-- **Start a local engine.** Ollama: `ollama pull hf.co/faradailab/guard-qwen3guard`. Docker sidecar (FaradAiGuard): `docker run -d -p 8088:8088 ghcr.io/faradailab/farad-ai-guard:qwen3guard`.
+- **Start a local engine.** MLX (Apple Silicon): `faradaiwire guard install laya-mlx && faradaiwire guard activate laya-mlx`. Ollama: `ollama pull hf.co/faradailab/guard-qwen3guard`. Docker sidecar (FaradAiGuard): `docker run -d -p 8088:8088 ghcr.io/faradailab/farad-ai-guard:qwen3guard`.

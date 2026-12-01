@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -258,6 +259,78 @@ func TestCLI_DoctorCommand(t *testing.T) {
 	if !strings.Contains(out, "AI Guard") {
 		t.Errorf("expected AI Guard check in doctor output")
 	}
+}
+
+func TestCLI_DoctorHardening_And_ConfigExampleHygiene(t *testing.T) {
+	t.Run("doctor offline never creates wire.duckdb and works with read-only config dir", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", homeDir)
+
+		roDir := filepath.Join(t.TempDir(), "ro-cfg")
+		if err := os.MkdirAll(roDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(roDir, "config.yaml")
+		cfgYAML := "listen_port: 19481\nadmin_port: 19482\nfilters:\n  guard:\n    enabled: true\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(roDir, 0755) }()
+
+		var buf strings.Builder
+		code := executeDoctor(cfgPath, &buf)
+		out := buf.String()
+		if code != 0 {
+			t.Fatalf("expected exit 0 on read-only config mount when FARADAI_WIRE_HOME is writable, got %d; output:\n%s", code, out)
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, "wire.duckdb")); !os.IsNotExist(err) {
+			t.Errorf("expected doctor NOT to create wire.duckdb as a side effect, stat err=%v", err)
+		}
+		if strings.Contains(out, "guard activate") {
+			t.Errorf("doctor output must not recommend non-existent 'guard activate':\n%s", out)
+		}
+		if strings.Contains(out, "Stdio MCP") {
+			t.Errorf("doctor output must not misreport 'via Stdio MCP':\n%s", out)
+		}
+	})
+
+	t.Run("config.example.yaml matches lowercase emails and has clean defaults", func(t *testing.T) {
+		exPath := filepath.Join("..", "..", "config.example.yaml")
+		rawBytes, err := os.ReadFile(exPath)
+		if err != nil {
+			t.Fatalf("read config.example.yaml: %v", err)
+		}
+		raw := string(rawBytes)
+		if strings.Contains(raw, "para_transferi") {
+			t.Errorf("config.example.yaml still contains localized 'para_transferi'")
+		}
+		cfg, err := config.NewYAMLConfigProvider(exPath).Load()
+		if err != nil {
+			t.Fatalf("Load config.example.yaml: %v", err)
+		}
+		if cfg.Filters.HITL.TimeoutSeconds != 60 {
+			t.Errorf("expected config.example.yaml hitl.timeout_seconds=60, got %d", cfg.Filters.HITL.TimeoutSeconds)
+		}
+		var emailPat string
+		for _, p := range cfg.Filters.DLP.Patterns {
+			if p.Name == "email" {
+				emailPat = p.Regex
+			}
+		}
+		if emailPat == "" {
+			t.Fatal("missing email DLP pattern in config.example.yaml")
+		}
+		re, err := regexp.Compile(emailPat)
+		if err != nil {
+			t.Fatalf("compile email regex %q: %v", emailPat, err)
+		}
+		if !re.MatchString("alice@example.com") {
+			t.Errorf("email regex %q failed to match lowercase email 'alice@example.com'", emailPat)
+		}
+	})
 }
 
 func TestCLI_AuditCommand(t *testing.T) {

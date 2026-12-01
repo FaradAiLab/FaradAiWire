@@ -133,12 +133,13 @@ FaradAiWire can be configured via `config.yaml` or overridden through environmen
 | :--- | :--- | :--- |
 | `AGENT_API_KEY` | *(None)* | Optional client-side MCP Ingress Bearer token override for `faradaiwire connect` (scrubbed from child MCP subprocesses). |
 | `ADMIN_API_KEY` | *(None)* | Optional client-side Admin Bearer token for remote HTTPS CLI commands (`faradaiwire adopt`, `faradaiwire export`, `faradaiwire guard`). Server Admin auth uses `keys/api_keys.json` exclusively (`faradaiwire token [--rotate]`). |
-| `GATEWAY_ID` | `faradaiwire-gw-local-01` | Unique node identifier recorded in audit telemetry. |
+| `GATEWAY_ID` | *(Empty)* | Optional unique node identifier recorded in audit telemetry when set. |
 | `FARADAI_WIRE_HOST` | `127.0.0.1` | Network interface to bind the proxy ingress listener (`0.0.0.0` for containers). |
 | `FARADAI_WIRE_ADMIN_HOST` | `127.0.0.1` | Network interface to bind the Admin Console listener (defaults to strict loopback). |
 | `FARADAI_WIRE_HOME` | `~/.faradaiwire` | Data directory for runtime state, keys, and DuckDB analytics. |
 | `FARADAI_WIRE_ALLOW_LOCAL_TARGETS` | `false` | Set to `true` to allow upstream MCP targets on loopback/private IPs. |
-| `FARADAI_WIRE_ENV` | `production` | Set to `development` for verbose debug logs and relaxed local SSRF checks. |
+| `FARADAI_WIRE_ALLOW_STDIO` | `true` | Set to `false` in containers to disable local stdio subprocesses and relax local SSRF checks for Docker networking. |
+| `FARADAI_WIRE_ENV` | `production` | Set to `development` to allow local SSRF targets (for verbose logs set `FARADAI_WIRE_LOG_LEVEL=debug`). |
 | `FARADAI_WIRE_DISABLE_PROCESS_LOCK` | `false` | Set to `true` only in CI/testing to bypass flock single-instance guard. |
 
 ---

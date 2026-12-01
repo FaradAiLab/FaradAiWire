@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,6 +109,24 @@ func NewInstaller(cfg InstallerConfig) *Installer {
 		progress:  make(map[string]*InstallProgress),
 		cancelFns: make(map[string]context.CancelFunc),
 	}
+}
+
+// SetOllamaURL thread-safely updates the Ollama base URL used for subsequent model pulls.
+func (in *Installer) SetOllamaURL(rawURL string) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		trimmed = "http://127.0.0.1:11434"
+	}
+	in.mu.Lock()
+	in.ollamaURL = trimmed
+	in.mu.Unlock()
+}
+
+// OllamaURL thread-safely returns the configured Ollama base URL.
+func (in *Installer) OllamaURL() string {
+	in.mu.RLock()
+	defer in.mu.RUnlock()
+	return in.ollamaURL
 }
 
 // DiscoverToolchain reports native pure-Go AI Guard provider readiness.
@@ -220,7 +239,8 @@ func (in *Installer) installInternal(ctx context.Context, modelID string) error 
 				UpdatedAt: time.Now(),
 			})
 
-			if pullErr := guardprobe.Pull(ctx, in.ollamaURL, m.OllamaSource, func(prog guardprobe.PullProgress) {
+			ollamaURL := in.OllamaURL()
+			if pullErr := guardprobe.Pull(ctx, ollamaURL, m.OllamaSource, func(prog guardprobe.PullProgress) {
 				pct := 0.3 + (prog.Percent/100.0)*0.6
 				if pct > 0.95 {
 					pct = 0.95

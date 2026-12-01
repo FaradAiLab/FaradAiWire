@@ -2,6 +2,21 @@
 
 All notable changes to FaradAiWire are documented in this file.
 
+## [v0.1.8] - 2026-12-01
+
+### Added
+- **Stateless Policy Simulator (`POST /admin/policies/simulate`):** Live Go RE2 + RFC 3986 URL-canonicalization diagnostics sandbox in the Web Console (`Live DLP Diagnostics Sandbox`) for zero-side-effect testing of compliance rules and Policy Packs.
+- **Direct Native MCP Export (`faradaiwire export` & `POST /admin/agents/{name}/export`):** Export any Security Profile's attached Tool Sources directly to Claude Code, Claude Desktop, Cursor, Windsurf, Cline, Roo Code, Antigravity, or generic JSON using `[KEY_NAME]` placeholders and explicit lossy-export diagnostics.
+- **Dynamic Settings & Timeout Invariants:** Live `guard.hitl_timeout_sec` propagation across HITL, DLP (`hitl` on request and response paths), AI Guard, and webhook waits, plus strict `guard.cold_timeout_ms >= guard.timeout_ms` validation.
+- **Documentation & OpenAPI 3.1 Parity:** Added Web Console guides (`docs/08-web-console/`), missing CLI pages (`adopt`, `connect`, `token`, `version`), complete 24-key Runtime Settings documentation, and updated `api/openapi.yaml` (`0.1.8`) with `BearerAuth` + `faw_admin_session` cookie schemes.
+
+### Changed & Fixed
+- **Canonical Path Routing & Bearer-Only Ingress:** Enforced URL path-based Security Profile routing (`/sse/{profile}`, `/mcp/{profile}`), removed `?profile=`/`?agent=` query routing, and removed legacy ingress `X-API-Key` support in favor of `Authorization: Bearer`.
+- **Fail-Closed SSRF & Forwarder Error Mapping:** Added `-32010` (`ErrSSRFBlocked`), normalized `file://`/private-IP/unspecified (`0.0.0.0`) rejections, mapped upstream outages cleanly to `-32603` (`"Upstream MCP server unreachable"`), capped non-JSON 5xx bodies, scrubbed query credentials from error logs, and kept `transport.DefaultSafeOptions()` fail-closed (`block_private_ips: true`).
+- **Rate Limiting & Brute-Force Lockout (`F3` / `F8`):** `security.rate_limiting.enabled` now defaults to `true` whenever omitted (`nil -> true`, exempting `GET`/`HEAD /health`); Admin `429 TOO_MANY_ATTEMPTS` lockouts emit `Retry-After` (`>= 1`s, exposed via CORS) and drive an accessible `AuthGateModal` countdown timer.
+- **Security Headers & WebSocket Origin Hardening:** Hardened CSP/frame headers on Web Console responses and strict Origin validation on `/ws` upgrades.
+- **CLI & Migration Reliability:** `faradaiwire audit verify` and admin telemetry fallback resolve `~/.faradaiwire/logs/faradai_audit.jsonl` cleanly without missing-dir errors; `mcp_tools.json` array migration preserves tool metadata; `faradaiwire doctor` never creates `wire.duckdb` as a side effect and `adopt` honors custom `--agents-dir` DB placement.
+
 ## [v0.1.7] - 2026-11-24
 
 ### Added
@@ -35,6 +50,13 @@ All notable changes to FaradAiWire are documented in this file.
 
 ### Changed
 - Release pipeline migrated from Homebrew formula to cask; improved daemon spawning; increased stdio probe timeout.
+
+---
+
+## [v0.1.4] - 2026-11-15
+
+### Added
+- Initial MCP protocol probing infrastructure with streaming SSE support and real-time subprocess stderr diagnostic capture.
 
 ---
 

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
+	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -162,6 +164,23 @@ func (d *SessionToolDispatcher) DispatchTool(ctx context.Context, agentName, too
 			}
 			if proto != nil {
 				reconnected, recErr := d.mgr.GetOrDialUpstream(ctx, bridge, *proto, headers)
+				var dialErr error
+				if errors.Is(recErr, transport.ErrSSRFBlocked) {
+					dialErr = recErr
+				} else if reconnected != nil && errors.Is(reconnected.LastDialError(), transport.ErrSSRFBlocked) {
+					dialErr = reconnected.LastDialError()
+				}
+				if dialErr != nil {
+					var reqID interface{}
+					if req != nil {
+						reqID = req.ID
+					}
+					errResp := mcp.NewErrorResponse(reqID, mcp.ErrSSRFBlocked, fmt.Sprintf("Outbound request blocked by SSRF egress policy: %v", redactURLError(dialErr)), nil)
+					return &ToolExecutionResult{
+						ExecutedLocally: true,
+						Response:        errResp,
+					}, nil
+				}
 				if recErr == nil && reconnected != nil && reconnected.IsHealthy() {
 					upSess = reconnected
 					if !upSess.IsStdio() {
@@ -211,7 +230,13 @@ func (d *SessionToolDispatcher) DispatchTool(ctx context.Context, agentName, too
 		resp, execErr := upSess.CallToolHTTP(ctx, d.getHTTPClient(), upstreamReq)
 		metrics.Default().ObserveUpstreamDuration("http", time.Since(upStart))
 		if execErr != nil {
-			errResp := mcp.NewErrorResponse(req.ID, mcp.ErrInternalError, fmt.Sprintf("Streamable HTTP tool execution failed: %v", execErr), nil)
+			errCode := mcp.ErrInternalError
+			errMsg := fmt.Sprintf("Streamable HTTP tool execution failed: %v", execErr)
+			if errors.Is(execErr, transport.ErrSSRFBlocked) {
+				errCode = mcp.ErrSSRFBlocked
+				errMsg = fmt.Sprintf("Outbound request blocked by SSRF egress policy: %v", execErr)
+			}
+			errResp := mcp.NewErrorResponse(req.ID, errCode, errMsg, nil)
 			return &ToolExecutionResult{
 				ExecutedLocally: true,
 				Response:        errResp,

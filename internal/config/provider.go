@@ -230,6 +230,11 @@ func (c *Config) GetAdminPort() int {
 	return DefaultAdminPort
 }
 
+// ExpandHomePath expands a leading "~", "~/", or "~\" segment using os.UserHomeDir().
+func ExpandHomePath(p string) string {
+	return expandHomePath(p)
+}
+
 // expandHomePath expands a leading "~", "~/", or "~\" segment using os.UserHomeDir().
 func expandHomePath(p string) string {
 	trimmed := strings.TrimSpace(p)
@@ -756,6 +761,10 @@ func (c *Config) GetHTTPRateLimitConfig() HTTPRateLimitConfig {
 	cfg := c.Security.RateLimiting
 	cfg.Enabled = cloneBoolPtr(c.Security.RateLimiting.Enabled)
 	c.mu.RUnlock()
+	if cfg.Enabled == nil {
+		enabled := true
+		cfg.Enabled = &enabled
+	}
 	if cfg.Rate <= 0 {
 		cfg.Rate = 50.0 // 50 req/sec default ingress
 	}

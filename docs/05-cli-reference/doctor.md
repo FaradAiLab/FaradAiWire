@@ -1,11 +1,11 @@
 ---
 title: "faradaiwire doctor"
-description: "Inspect host health, port availability, configuration validity, and discover local AI Guard inference engines."
+description: "Inspect configuration validity, port bindings, data-directory writability, and AI Guard health."
 ---
 
 # `faradaiwire doctor` 🩺
 
-The `doctor` command executes an exhaustive diagnostic audit of your local host environment, verifying prerequisite ports, disk permissions, DuckDB database integrity, and discovering local AI Guard inference engines.
+The `doctor` command audits your local host environment by checking YAML configuration loading, ingress/admin port availability, `$FARADAI_WIRE_HOME` write permissions, the AI Guard model catalog, and local/configured AI Guard inference endpoints—without creating `wire.duckdb` as a side effect.
 
 ---
 
@@ -21,44 +21,29 @@ faradaiwire doctor [--config <path>]
 
 | Check Category | Validation Logic |
 | :--- | :--- |
-| **Configuration** | Locates `config.yaml`, parses YAML syntax, and validates regex compilation. |
-| **Port Conflicts** | Probes Ports 19410 and 19415 to ensure listeners can bind without `EADDRINUSE`. |
-| **Disk Permissions** | Verifies write access to `~/.faradaiwire`, `logs/`, and `./schemas/`. |
-| **Telemetry Engine** | Opens and verifies read/write integrity of the embedded DuckDB database file. |
-| **AI Guard Discovery** | Probes Ollama (`http://127.0.0.1:11434`) and Docker (`http://127.0.0.1:8088`), testing model readiness and latency. |
+| **Configuration** | Discovers or loads `config.yaml` via `--config`, parsing YAML and validating DLP regex rules. |
+| **Ingress Port (`19410`)** | Probes the configured ingress host/port (normalizing `0.0.0.0`/`::` to loopback) to report `Available` or `In use / active`. |
+| **Admin Port (`19415`)** | Probes the configured admin host/port to report `Available` or `In use / active`. |
+| **Storage (`$FARADAI_WIRE_HOME`)** | Tests write permissions against `config.DefaultFaradAiWireDir()` (`$FARADAI_WIRE_HOME` / `~/.faradaiwire`), supporting read-only mounted config files (`:ro`). |
+| **AI Guard Catalog & Endpoint** | When Admin `:19415` is active, queries `GET /admin/guards/models` over HTTP/HTTPS using the `--config`-scoped Admin token; when offline, reads existing `wire.duckdb` (skipping cleanly if uninitialized) and probes configured custom/Docker (`:8088`)/Ollama (`:11434`) endpoints. |
 
 ---
 
 ## Sample Output
 
 ```text
-FaradAiWire Health & Diagnostic Report
-============================================================
-[✓] Configuration: Discovered at /Users/username/.faradaiwire/config.yaml (Syntax Valid)
-[✓] Ingress Port: 19410 is available for binding
-[✓] Admin Port: 19415 is available for binding
-[✓] File Permissions: Write access confirmed for logs/ and schemas/
-[✓] Telemetry: DuckDB database is clean and accessible
-[✓] AI Guard Provider: Ollama reachable at http://127.0.0.1:11434 (latency: 4.2ms)
-    ↳ Model 'guard-qwen3guard' is READY for deep-path inspection
-============================================================
-Status: ALL CHECKS PASSED. Ready to launch.
+FaradAiWire Diagnostic Report (Doctor)
+==========================================
+[✓] Configuration: /Users/username/.faradaiwire/config.yaml
+[✓] Ingress Port :19410: Available
+[✓] Admin Port   :19415: Available
+[✓] Storage      : Writable at /Users/username/.faradaiwire
+------------------------------------------
+[✓] AI Guard     : ACTIVE (Qwen3Guard-0.6B via http://127.0.0.1:11434)
+    ↳ Model       : qwen3guard (mlx, 79.6% Benchmark Accuracy)
+    ↳ Best For    : Developer laptops with 8GB-16GB RAM; lightweight, latency-sensitive protection for coding and development agents.
+==========================================
 ```
 
----
-
-## Troubleshooting Common Doctor Warnings
-
-### 1. Ingress Port 19410 in Use:
-```text
-[✗] Ingress Port 19410 is currently bound by another process (PID: 34102)
-```
-*Resolution:* Terminate the conflicting process with `kill -9 34102`, or run FaradAiWire with a custom port: `faradaiwire run --port 19420`.
-
-### 2. AI Guard Engine Not Found:
-```text
-[!] AI Guard Discovery: No local inference engines detected at :11434 (Ollama) or :8088 (Docker)
-    ↳ FaradAiWire will operate using sub-millisecond static heuristics & regex only.
-```
-*Resolution:* This is not a fatal error; FaradAiWire operates securely using fast-path regex and schema validation. To enable AI Guard deep-path inspection, launch Ollama (`ollama run hf.co/faradailab/guard-qwen3guard`).
-
+> [!NOTE]
+> An already active gateway port (`In use / active`) or an offline/uninitialized AI Guard catalog exits with code `0` so `doctor` works cleanly against live daemons and fresh installations. Configuration parse failures or unwritable data directories exit with code `1`.

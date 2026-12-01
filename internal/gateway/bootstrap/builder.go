@@ -49,8 +49,9 @@ type Dependencies struct {
 	AuditLog        *logger.FileAuditLogger
 	TelemetryEngine *duckdbTelemetry.Engine
 	EventBroker     *broker.EventBroker
-	CombinedLogger  filter.AuditLogger
-	GuardCatalog    guard.CatalogStore
+	CombinedLogger      filter.AuditLogger
+	SecurityAuditLogger filter.SecurityAuditLogger
+	GuardCatalog        guard.CatalogStore
 	PolicyStore     policy.Store
 	SchemaStore     schema.Store
 	SettingsStore   settings.Store
@@ -520,13 +521,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		}
 	} else {
 		httpCfg := guard.DefaultHTTPProviderConfig()
-		if cfg.Filters.Guard.Discovery.CustomURL != "" {
-			httpCfg.BaseURL = cfg.Filters.Guard.Discovery.CustomURL
-		} else if cfg.Filters.Guard.Discovery.Mode == "docker" {
-			httpCfg.BaseURL = cfg.Filters.Guard.Discovery.GetEffectiveDockerURL()
-		} else {
-			httpCfg.BaseURL = cfg.Filters.Guard.Discovery.GetEffectiveOllamaURL()
-		}
+		httpCfg.BaseURL, httpCfg.UseOllamaAPI = ResolveGuardDiscoveryEndpoint(cfg.Filters.Guard.Discovery)
 		httpProv := guard.NewHTTPProvider(httpCfg)
 		if deps.SettingsCache != nil {
 			httpProv.SetSettingsCache(deps.SettingsCache)
@@ -546,6 +541,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	if len(securitySinks) > 0 {
 		combinedSecLogger = filter.NewMultiSecurityAuditLogger(securitySinks...)
 	}
+	deps.SecurityAuditLogger = combinedSecLogger
 
 	// 11. Dual-Channel HITL Safety Dispatcher (GUARD-005)
 	hitlCfg := guard.DefaultHITLDispatcherConfig()
@@ -618,9 +614,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	} else {
 		listenHost := cfg.GetListenHost()
 		secCfg := cfg.Security
-		if secCfg.RateLimiting.Enabled == nil {
-			secCfg.RateLimiting = cfg.GetHTTPRateLimitConfig()
-		}
+		secCfg.RateLimiting = cfg.GetHTTPRateLimitConfig()
 		sseP := proxy.NewSSEProxyWithCoordinator(listenPort, cfg.SSE.TargetURL, coordinator, secCfg)
 		sseP.SetHost(listenHost)
 		sseP.SetKeyValidator(keyStore)
@@ -727,6 +721,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 			SchemaStore:          deps.SchemaStore,
 			SettingsStore:        deps.SettingsStore,
 			SettingsCache:        deps.SettingsCache,
+			DesktopNotifier:      deps.DesktopNotifier,
 			AuditLoggers:         auditLoggers,
 			SecurityAuditLoggers: securityAuditLoggers,
 			Pipeline:             pipe,
@@ -771,4 +766,16 @@ func (d *Dependencies) Cleanup() {
 	if d.DBManager != nil {
 		_ = d.DBManager.Close()
 	}
+}
+
+// ResolveGuardDiscoveryEndpoint resolves the effective inference BaseURL and UseOllamaAPI flag
+// from DiscoveryConfig.
+func ResolveGuardDiscoveryEndpoint(d config.DiscoveryConfig) (baseURL string, useOllamaAPI bool) {
+	if custom := strings.TrimSpace(d.CustomURL); custom != "" {
+		return custom, strings.EqualFold(strings.TrimSpace(d.Mode), "ollama")
+	}
+	if strings.EqualFold(strings.TrimSpace(d.Mode), "docker") {
+		return d.GetEffectiveDockerURL(), false
+	}
+	return d.GetEffectiveOllamaURL(), strings.EqualFold(strings.TrimSpace(d.Mode), "ollama")
 }

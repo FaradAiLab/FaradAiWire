@@ -1,0 +1,41 @@
+---
+title: "Web Console Overview"
+description: "Navigate the embedded Admin Web Console, live telemetry stream, HITL modal, AI Guard leaderboard, and Tool Sources."
+---
+
+# Web Console Overview 🖥️
+
+FaradAiWire embeds its React + Tailwind Web Console directly into the binary on the **Admin Port (`19415`)** at `http://127.0.0.1:19415/admin/dashboard`.
+
+---
+
+## Access, Themes & Authentication
+
+- **Loopback vs. Remote Access:** Bound to `127.0.0.1:19415` by default for zero-friction local inspection. When bound to a non-loopback address (`--admin-host 0.0.0.0`), `AuthGateModal` requires an `Admin` key (`faradaiwire token`), exchanging it via `POST /admin/auth/session` for an `HttpOnly` `faw_admin_session` cookie. Repeated failed logins trigger HTTP `429 TOO_MANY_ATTEMPTS` with an accessible live `Retry-After` lockout countdown.
+- **3-State Theme Toggle:** Switch between **System**, **Light**, and **Dark** themes in the header (persisted in `localStorage` under `faradaiwire_theme`).
+- **Hash Deep-Linking:** Share or bookmark direct views via `#overview`, `#protocols` (`#tools`), `#agents`, `#guardrails`, `#policy-packs`, `#guards`, `#audit`, and `#audit/security`.
+
+---
+
+## Primary Navigation Tabs
+
+1. **Overview (`#overview`):** Real-time analytics (`1h`, `24h`, `7d`), decision breakdown (`ALLOWED`, `MASKED`, `BLOCKED`, `AUDIT`), block rate, latency percentiles (p50/p95/p99), top triggered rules/tools, and host telemetry / readiness indicators.
+2. **Tool Sources (`#protocols`):** Manage global upstream MCP definitions (Stdio subprocesses when enabled, Remote SSE, and Streamable HTTP):
+   - Browse the **20-preset catalog** (`GET /admin/protocols/presets`, hidden automatically in `allow_stdio=false` Docker mode).
+   - Run real-time **SSE / Streamable HTTP probes** with SSRF validation (`POST /admin/protocols/probe`) and review discovered tools.
+   - Maintain a Layer-1 tool source whitelist and encrypted-permission credential bindings (`Headers`, `AuthToken`, or sanitized `Env`).
+3. **Profiles (`#agents`):** Author and monitor **Security Profiles**, bind MCP **Tool Sources**, launch the **Profile Studio** drawer, compare **Revision Rollback** snapshots, and run **Direct Native Export**. See [Profile Studio](/docs/wire/08-web-console/profile-studio/).
+4. **Security Guardrails (`#guardrails`):**
+   - **DLP & Policy Packs (`#policy-packs`):** Inspect the **10 built-in Policy Packs** (**47 canonical rules**), custom regex rules, and the **Live DLP Diagnostics Sandbox**. See [Policy Packs & Simulator](/docs/wire/08-web-console/policy-packs/).
+   - **AI Guard (`#guards`):** Manage local/sidecar AI Guard models (`laya-mlx`, `qwen3guard`, `granite-guardian`, `liquid-d1`, `pplx-decider-flash`, `mica-v0.5`), view the **FAB Benchmark Leaderboard & Hardware Matrix**, monitor host RAM/CPU compatibility via `/admin/host/resources`, configure discovery (`auto`/`ollama`/`docker`/`custom`), and tune `default_action` / `critical_tools`.
+5. **Audit Logs (`#audit`, `#audit/security`):**
+   - **Invocations:** Live SSE stream (`GET /admin/audit-logs/events`, auto-pauses when the browser tab is hidden) paired with an expandable **Audit Inspector** offering four tabs: **Payloads**, **Diff** (unmasked vs redacted side-by-side comparison when local retention is active), **JSON**, and **Raw**.
+   - **Security Events:** Dedicated view of control-plane events (`security_audit_logs` — logins, lockouts, API key CRUD, native exports, HITL resolutions).
+   - **Integrity & Exports:** One-click **Verify Integrity** (`GET /admin/audit/verify`) and bounded **CSV / JSONL export** (`GET /admin/audit-logs/export`).
+
+---
+
+## Real-Time HITL Modal & Settings Drawer
+
+- **WebSocket HITL Prompts (`/ws`):** Whenever a destructive tool call (`filters.hitl`), DLP `hitl` rule, or `guarded_hitl` AI Guard verdict escalates, the console opens an interactive **Human-in-the-Loop** modal synced with `guard.hitl_timeout_sec` (default `60s`), recording operator approval/denial and `web_console` provenance.
+- **Settings Modal:** Manage scoped ingress **API Keys** (`role: "Agent"` `faw_live_...`), toggle **Security Filters** (`filters.*`), and tune all **24 Operational Settings** (including restart badges for restart-bound keys and reset actions).

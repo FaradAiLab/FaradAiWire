@@ -586,6 +586,12 @@ func TestConfig_NilAndPointerSafety(t *testing.T) {
 	if *cfg.Security.RateLimiting.Enabled {
 		t.Error("mutating GetHTTPRateLimitConfig().Enabled must not mutate original Config")
 	}
+
+	omittedCfg := &config.Config{}
+	omittedRL := omittedCfg.GetHTTPRateLimitConfig()
+	if omittedRL.Enabled == nil || !*omittedRL.Enabled {
+		t.Fatalf("expected omitted Security.RateLimiting.Enabled to default to true, got %v", omittedRL.Enabled)
+	}
 }
 
 func TestEnsureDefaultRuntimeConfig_NoInvalidAdminAuthKey(t *testing.T) {

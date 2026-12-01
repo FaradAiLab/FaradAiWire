@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
@@ -29,6 +31,18 @@ type droppedEventsCounter interface {
 	DroppedEvents() uint64
 }
 
+// resolveConfiguredAuditLogPath resolves the effective audit JSONL path when audit logging is enabled,
+// preserving test isolation when running under `go test` without an explicit path or FARADAI_WIRE_HOME.
+func resolveConfiguredAuditLogPath(cfg *config.Config) string {
+	if cfg == nil || !cfg.AuditLog.Enabled {
+		return ""
+	}
+	if cfg.AuditLog.Path == "" && strings.TrimSpace(os.Getenv("FARADAI_WIRE_HOME")) == "" && testing.Testing() {
+		return ""
+	}
+	return cfg.GetAuditLogPath()
+}
+
 func (a *AdminServer) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	hmacKey := duckdb.ResolveAuditHMACKey()
 	overallValid := true
@@ -47,8 +61,8 @@ func (a *AdminServer) handleAuditVerify(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var jsonlReport *logger.JSONLVerifyReport
-	if cfg := a.Config(); cfg != nil && cfg.AuditLog.Enabled && cfg.AuditLog.Path != "" {
-		rep, err := logger.VerifyAuditJSONL(cfg.GetAuditLogPath(), hmacKey)
+	if auditLogPath := resolveConfiguredAuditLogPath(a.Config()); auditLogPath != "" {
+		rep, err := logger.VerifyAuditJSONL(auditLogPath, hmacKey)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "VERIFY_JSONL_FAILED", "Failed to verify JSONL audit integrity: "+err.Error())
 			return

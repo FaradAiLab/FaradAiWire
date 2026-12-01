@@ -39,8 +39,8 @@ Many traditional API proxies multiplex administrative routes (`/admin`, `/metric
 | :--- | :--- | :--- |
 | **Primary Consumer** | AI Agents (Claude Code, Cursor, SDKs) | Developers, Security Engineers, Browsers |
 | **Default Binding** | `127.0.0.1:19410` | `127.0.0.1:19415` (Strict Loopback) |
-| **Authentication** | Fail-Closed (`Agent` key via `Authorization: Bearer` / `X-API-Key`; `Admin` keys rejected with `403 INGRESS_ROLE_REQUIRED`) | Loopback Standalone or `Admin` key in `keys/api_keys.json` (`faradaiwire token [--rotate]`; `Agent` keys rejected with `403 ADMIN_ROLE_REQUIRED`) |
-| **Primary Endpoints** | `/sse`, `/message`, `/mcp` | `/admin/dashboard`, `/admin/status`, REST APIs |
+| **Authentication** | Fail-Closed (`Agent` key via `Authorization: Bearer` only; `Admin` keys rejected with `403 INGRESS_ROLE_REQUIRED`) | Loopback Standalone or `Admin` key in `keys/api_keys.json` (`faradaiwire token [--rotate]`; `Agent` keys rejected with `403 ADMIN_ROLE_REQUIRED`) |
+| **Primary Endpoints** | `/health`, `/sse`, `/sse/{profile}`, `/message`, `/mcp`, `/mcp/{profile}` (plus Direct `/{profile}/{tool_source}`) | `/admin/dashboard`, `/admin/status`, `/admin/readyz`, `/admin/metrics`, `/ws`, REST APIs |
 | **Payload Protocols** | JSON-RPC 2.0 over SSE & HTTP POST | HTML/React UI, JSON REST responses |
 | **Security Pipeline** | Full Inspection Pipeline (Prefill, DLP, AI Guard) | Direct Administrative Handlers |
 | **Public Exposure Safe?** | Yes (behind reverse proxy with Bearer Auth) | **NO** (Must stay on internal/loopback network) |
@@ -55,7 +55,7 @@ The Proxy Ingress listener handles high-volume JSON-RPC 2.0 streaming.
   - `GET /sse`: Establishes persistent Server-Sent Events stream for agent clients.
   - `POST /message`: Ingests JSON-RPC 2.0 frames (`tools/call`, `tools/list`).
   - `POST /mcp`: Direct single-frame proxying endpoint.
-- **Timeout & Deadlines:** Enforces strict read/write timeouts to prevent slowloris attacks from compromised agent plugins.
+- **Timeout & Deadlines:** Enforces strict `ReadHeaderTimeout` against slowloris attacks while setting `WriteTimeout: 0` on the ingress server so long-lived Server-Sent Events streams are never prematurely torn down.
 
 ---
 
@@ -90,7 +90,8 @@ faradaiwire run --port 19410 --admin-port 19415
 ### Environment Overrides:
 ```bash
 export FARADAI_WIRE_HOST="127.0.0.1"
-export LISTEN_PORT=19410
-export ADMIN_PORT=19415
+export FARADAI_WIRE_PORT=19410
+export FARADAI_WIRE_ADMIN_HOST="127.0.0.1"
+export FARADAI_WIRE_ADMIN_PORT=19415
 ```
 

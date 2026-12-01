@@ -17,9 +17,7 @@ import (
 
 // checkPortStatus checks if a local TCP port is already bound or available.
 func checkPortStatus(host string, port int) (inUse bool, err error) {
-	if host == "" {
-		host = "127.0.0.1"
-	}
+	host = normalizeGatewayHost(host)
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, dialErr := net.DialTimeout("tcp", target, 60*time.Millisecond)
 	if dialErr == nil {
@@ -81,13 +79,7 @@ func executeDoctor(configPath string, out io.Writer) int {
 	}
 
 	// 3. Storage & Directory Permissions
-	storageDir := filepath.Dir(cfg.ConfigPath)
-	if storageDir == "" || storageDir == "." {
-		storageDir = os.Getenv("FARADAI_WIRE_HOME")
-		if storageDir == "" {
-			storageDir = "."
-		}
-	}
+	storageDir := config.DefaultFaradAiWireDir()
 	if err := checkStorageWritable(storageDir); err != nil {
 		fmt.Fprintf(out, "[✗] Storage      : Directory not writable (%s: %v)\n", storageDir, err)
 		allOK = false
@@ -111,14 +103,36 @@ func executeDoctor(configPath string, out io.Writer) int {
 		cfg.Filters.Guard.Discovery.GetEffectiveOllamaURL(),
 	)
 
-	// Check local DuckDB Model Catalog (GUARD-001 / DEC-01)
-	dbPath := ""
-	if cfg != nil {
-		dbPath = cfg.GetTelemetryDBPath()
+	adminHostVal := resolveAdminEndpointHost(cfg)
+	adminSchemeVal := adminScheme(cfg)
+
+	var models []*guard.Model
+	var catErr error
+	var catUnavailable bool
+	if inUseAdmin {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		models, catErr = fetchModelsFromGatewayForConfig(httpCtx, cfg, adminSchemeVal, adminHostVal, adminPort)
+		httpCancel()
+		if catErr != nil {
+			catUnavailable = true
+		}
 	} else {
-		dbPath = filepath.Join(storageDir, "wire.duckdb")
+		dbPath := cfg.GetTelemetryDBPath()
+		if _, statErr := os.Stat(dbPath); statErr != nil {
+			if !os.IsNotExist(statErr) {
+				catErr = statErr
+				catUnavailable = true
+			}
+		} else {
+			duckCtx, duckCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			models, catErr = fetchModelsFromDuckDB(duckCtx, dbPath)
+			duckCancel()
+			if catErr != nil {
+				catUnavailable = true
+			}
+		}
 	}
-	models, _ := fetchModelsFromDuckDB(context.Background(), dbPath)
+
 	var activeGuardModel *guard.Model
 	var installedModels []*guard.Model
 	for _, m := range models {
@@ -132,12 +146,22 @@ func executeDoctor(configPath string, out io.Writer) int {
 
 	fmt.Fprintln(out, "------------------------------------------")
 	if activeGuardModel != nil {
-		fmt.Fprintf(out, "[✓] AI Guard     : ACTIVE (Local Guard: %s via Stdio MCP)\n", activeGuardModel.Name)
+		runtimeLabel := activeGuardModel.RuntimeType
+		if activeGuardModel.EndpointURL != "" {
+			runtimeLabel = activeGuardModel.EndpointURL
+		} else if probeRes.ConfiguredActive && probeRes.ConfiguredURL != "" {
+			runtimeLabel = probeRes.ConfiguredURL
+		} else if runtimeLabel == "" {
+			runtimeLabel = "HTTP Guard"
+		}
+		fmt.Fprintf(out, "[✓] AI Guard     : ACTIVE (%s via %s)\n", activeGuardModel.Name, runtimeLabel)
 		fmt.Fprintf(out, "    ↳ Model       : %s (%s, %.1f%% Benchmark Accuracy)\n", activeGuardModel.ID, activeGuardModel.Family, activeGuardModel.BenchmarkAccuracy*100)
 		fmt.Fprintf(out, "    ↳ Best For    : %s\n", activeGuardModel.RecommendedFor)
 		if probeRes.ConfiguredActive {
 			fmt.Fprintf(out, "    ↳ External    : %s (%dms)\n", probeRes.ConfiguredURL, probeRes.LatencyMs)
 		}
+	} else if catUnavailable {
+		fmt.Fprintf(out, "[!] AI Guard     : Catalog unavailable (%v)\n", catErr)
 	} else if probeRes.ConfiguredActive {
 		fmt.Fprintf(out, "[✓] AI Guard     : ACTIVE (connected to %s)\n", probeRes.ConfiguredURL)
 		if probeRes.ModelName != "" {
@@ -147,7 +171,7 @@ func executeDoctor(configPath string, out io.Writer) int {
 	} else if len(installedModels) > 0 {
 		fmt.Fprintf(out, "[!] AI Guard     : Standby (%d local model(s) installed, but none active)\n", len(installedModels))
 		fmt.Fprintf(out, "    ↳ Installed   : %s\n", installedModels[0].Name)
-		fmt.Fprintf(out, "    ↳ To activate : Run 'faradaiwire guard activate %s' or activate in Web Console\n", installedModels[0].ID)
+		fmt.Fprintf(out, "    ↳ To activate : Activate via Web Console (%s://%s) or inspect with 'faradaiwire guard list'\n", adminSchemeVal, net.JoinHostPort(adminHostVal, strconv.Itoa(adminPort)))
 	} else if probeRes.Detected {
 		fmt.Fprintf(out, "[!] AI Guard     : Standby (Detected local %s at %s, but not active in config)\n", probeRes.DetectedProvider, probeRes.DetectedURL)
 		if probeRes.ModelName != "" {
@@ -165,7 +189,7 @@ func executeDoctor(configPath string, out io.Writer) int {
 		fmt.Fprintln(out, "        $ docker run -d -p 8088:8088 ghcr.io/faradailab/farad-ai-guard:qwen3guard")
 		fmt.Fprintln(out, "        Auto-detected on :8088 with zero configuration.")
 		fmt.Fprintln(out, "      • Option C (Admin Web Console):")
-		fmt.Fprintf(out, "        Visit http://%s -> Overview -> Live Probe Guard\n", net.JoinHostPort(cfg.GetAdminHost(), strconv.Itoa(adminPort)))
+		fmt.Fprintf(out, "        Visit %s://%s -> Overview -> Live Probe Guard\n", adminSchemeVal, net.JoinHostPort(adminHostVal, strconv.Itoa(adminPort)))
 	}
 	fmt.Fprintln(out, "==========================================")
 

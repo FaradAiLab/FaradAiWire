@@ -12,15 +12,15 @@ FaradAiWire provides comprehensive, tamper-evident audit logging for every MCP t
 ## Telemetry Storage Architecture
 
 Telemetry is recorded across two synchronized local stores:
-1. **Structured JSONL File (`logs/faradai_audit.jsonl`):** Append-only newline-delimited JSON stream for SIEM ingestion, `jq` parsing, or `tail -f`.
-2. **Embedded DuckDB Database (`~/.faradaiwire/telemetry.duckdb`):** High-performance analytical columnar database for microsecond SQL queries and Web Console reporting.
+1. **Structured JSONL File (`~/.faradaiwire/logs/faradai_audit.jsonl`):** Append-only newline-delimited JSON stream (`JSONLAuditLine` envelopes chained after an initial `segment_header` anchor line) for SIEM ingestion, `jq` parsing, or `tail -f`.
+2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs`) for microsecond SQL queries and Web Console reporting.
 
 ```mermaid
 graph LR
     Pipeline["Security Filter Pipeline"] -->|"Async Event Channel"| Queue["Ring Buffer Queue"]
     Queue --> Worker["Telemetry Writer Worker"]
     Worker -->|"Append"| JSONL["logs/faradai_audit.jsonl"]
-    Worker -->|"Batch Insert"| DuckDB["Embedded DuckDB Engine\n(~/.faradaiwire/telemetry.duckdb)"]
+    Worker -->|"Batch Insert"| DuckDB["Embedded DuckDB Engine\n(~/.faradaiwire/wire.duckdb)"]
     DuckDB --> Dashboard["Web Console (Port 19415)"]
 ```
 
@@ -53,26 +53,41 @@ Each log entry records complete execution and provenance metadata:
 
 ## Querying Telemetry with DuckDB SQL
 
-You can query FaradAiWire's embedded DuckDB database directly using the DuckDB CLI or Python/Node SDKs:
+You can query FaradAiWire's embedded DuckDB tables (`tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs`) directly using the DuckDB CLI or Python/Node SDKs:
 
 ### 1. View Top Blocked Rules:
 ```sql
-SELECT rule_name, COUNT(*) as block_count
-FROM audit_events
-WHERE verdict = 'BLOCKED'
-GROUP BY rule_name
+SELECT matched_rule, COUNT(*) AS block_count
+FROM tool_audit_logs
+WHERE decision = 'BLOCKED'
+GROUP BY matched_rule
 ORDER BY block_count DESC
 LIMIT 5;
 ```
 
 ### 2. Average Latency by Tool:
 ```sql
-SELECT tool_name, 
-       ROUND(AVG(duration_ms), 2) as avg_latency_ms,
-       COUNT(*) as total_calls
-FROM audit_events
+SELECT tool_name,
+       ROUND(AVG(latency_ms), 2) AS avg_latency_ms,
+       COUNT(*) AS total_calls
+FROM tool_audit_logs
 GROUP BY tool_name
 ORDER BY total_calls DESC;
+```
+
+### 3. Correlate Request & Response Decisions or Inspect Admin Security Events:
+```sql
+-- Response-phase indirect injection / DLP verdicts linked to tool_audit_logs.id
+SELECT r.invocation_id, r.response_decision, r.error_code, r.latency_ms
+FROM tool_audit_responses r
+ORDER BY r.timestamp DESC
+LIMIT 20;
+
+-- Control-plane admin actions (logins, lockouts, key lifecycle, native exports)
+SELECT timestamp, event_type, actor_id, action, outcome, reason
+FROM security_audit_logs
+ORDER BY timestamp DESC
+LIMIT 20;
 ```
 
 ---
@@ -97,8 +112,8 @@ Limits are live-tunable through runtime settings (no restart):
 
 Every entry is chained using length-prefixed v2 canonical hashing. Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256.
 
-- **CLI:** `faradaiwire audit verify` (see [audit verify](/docs/wire/05-cli-reference/audit-verify/)).
-- **Live:** `GET /admin/audit/verify` verifies DuckDB tables and the JSONL chain in-process.
+- **CLI:** `faradaiwire audit verify` (see [`faradaiwire audit`](/docs/wire/05-cli-reference/audit/)).
+- **Live:** `GET /admin/audit/verify` verifies DuckDB tables and the JSONL hash chain in-process. When no custom path is configured, both `faradaiwire audit verify` and `GET /admin/audit/verify` default to `~/.faradaiwire/logs/faradai_audit.jsonl`, returning `valid: true` (`segments_checked: 0`) cleanly on a fresh gateway before any log files are created.
 
 ---
 

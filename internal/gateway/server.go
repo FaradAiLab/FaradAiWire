@@ -48,8 +48,9 @@ type Server struct {
 	auditLog        *logger.FileAuditLogger
 	telemetryEngine *duckdb.Engine
 	eventBroker     *broker.EventBroker
-	combinedLogger  filter.AuditLogger
-	sseProxy        *proxy.SSEProxy
+	combinedLogger      filter.AuditLogger
+	securityAuditLogger filter.SecurityAuditLogger
+	sseProxy            *proxy.SSEProxy
 	stdioProxy      *proxy.StdioProxy
 	adminServer     *admin.AdminServer
 	watcher         *config.ConfigWatcher
@@ -181,6 +182,20 @@ func (s *Server) applyDependencies(deps *bootstrap.Dependencies) {
 	s.telemetryEngine = deps.TelemetryEngine
 	s.eventBroker = deps.EventBroker
 	s.combinedLogger = deps.CombinedLogger
+	if deps.SecurityAuditLogger != nil {
+		s.securityAuditLogger = deps.SecurityAuditLogger
+	} else {
+		var sinks []filter.SecurityAuditLogger
+		if deps.TelemetryEngine != nil {
+			sinks = append(sinks, deps.TelemetryEngine)
+		}
+		if deps.AuditLog != nil {
+			sinks = append(sinks, deps.AuditLog)
+		}
+		if len(sinks) > 0 {
+			s.securityAuditLogger = filter.NewMultiSecurityAuditLogger(sinks...)
+		}
+	}
 	s.sseProxy = deps.SSEProxy
 	s.stdioProxy = deps.StdioProxy
 	s.adminServer = deps.AdminServer
@@ -690,7 +705,14 @@ func (s *Server) Reload() error {
 		settings.ApplyFilterOverrides(newCfg, overrides)
 		settings.ApplyGuardDiscoveryOverrides(newCfg, overrides)
 		if sCache != nil {
-			sCache.Update(settings.ResolveEffectiveSettings(newCfg, overrides))
+			effective := settings.ResolveEffectiveSettings(newCfg, overrides)
+			// Update the live cache only after the new pipeline built successfully, so a failed
+			// reload cannot leave settings diverged from the retained last-known-good pipeline.
+			if err := s.reloadWithConfigLocked(newCfg); err != nil {
+				return err
+			}
+			sCache.Update(effective)
+			return nil
 		}
 	}
 
@@ -701,6 +723,35 @@ func (s *Server) Reload() error {
 func (s *Server) ReloadWithConfig(newCfg *config.Config) error {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
+
+	if newCfg != nil {
+		s.mu.RLock()
+		sStore := s.settingsStore
+		sCache := s.settingsCache
+		s.mu.RUnlock()
+		if sCache != nil {
+			var overrides map[string]string
+			if sStore != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				loaded, oErr := sStore.GetAll(ctx)
+				cancel()
+				if oErr == nil {
+					overrides = loaded
+				} else {
+					slog.Warn("Failed to load DuckDB settings overrides during ReloadWithConfig; using config baseline", slog.String("error", oErr.Error()))
+				}
+			}
+			effective := settings.ResolveEffectiveSettings(newCfg, overrides)
+			// Update the live cache only after the new pipeline built successfully, so a failed
+			// reload cannot leave settings diverged from the retained last-known-good pipeline.
+			if err := s.reloadWithConfigLocked(newCfg); err != nil {
+				return err
+			}
+			sCache.Update(effective)
+			return nil
+		}
+	}
+
 	return s.reloadWithConfigLocked(newCfg)
 }
 
@@ -722,27 +773,41 @@ func (s *Server) reloadWithConfigLocked(newCfg *config.Config) error {
 	s.cfg = newCfg
 	s.router = newRouter
 	hasAdmin := s.adminServer != nil
-
-	bootstrap.WireFilterDependencies(newPipeline, newCfg, bootstrap.FilterWiringDependencies{
-		SchemaStore:     s.schemaStore,
-		SettingsCache:   s.settingsCache,
-		GuardCatalog:    s.guardCatalog,
-		GuardManager:    s.guardManager,
-		GuardHITL:       s.guardHITL,
-		DesktopNotifier: s.desktopNotifier,
-		AgentRepo:       s.agentRepo,
-	})
+	wiringDeps := bootstrap.FilterWiringDependencies{
+		SchemaStore:         s.schemaStore,
+		SettingsCache:       s.settingsCache,
+		GuardCatalog:        s.guardCatalog,
+		GuardManager:        s.guardManager,
+		GuardHITL:           s.guardHITL,
+		DesktopNotifier:     s.desktopNotifier,
+		AgentRepo:           s.agentRepo,
+		SecurityAuditLogger: s.securityAuditLogger,
+	}
+	guardMgr := s.guardManager
+	guardInst := s.guardInstaller
+	desktopNotifier := s.desktopNotifier
+	adminSrv := s.adminServer
 	s.mu.Unlock()
 
-	if s.desktopNotifier != nil && !newCfg.AdminDisabled && hasAdmin {
-		s.desktopNotifier.SetAdminBaseURL(notify.BuildAdminBaseURL(newCfg.GetAdminHost(), newCfg.GetAdminPort(), newCfg.AdminTLS.Enabled))
+	if du, ok := guardMgr.(guard.DiscoveryUpdater); ok && du != nil {
+		baseURL, useOllama := bootstrap.ResolveGuardDiscoveryEndpoint(newCfg.Filters.Guard.Discovery)
+		du.UpdateDiscoveryConfig(baseURL, useOllama)
+	}
+	if setter, ok := guardInst.(interface{ SetOllamaURL(string) }); ok && setter != nil {
+		setter.SetOllamaURL(newCfg.Filters.Guard.Discovery.GetEffectiveOllamaURL())
+	}
+
+	bootstrap.WireFilterDependencies(newPipeline, newCfg, wiringDeps)
+
+	if desktopNotifier != nil && !newCfg.AdminDisabled && hasAdmin {
+		desktopNotifier.SetAdminBaseURL(notify.BuildAdminBaseURL(newCfg.GetAdminHost(), newCfg.GetAdminPort(), newCfg.AdminTLS.Enabled))
 	}
 
 	s.pipeline.Swap(newPipeline.GetFilters(), newRouter)
 	s.pipeline.SetDebugRetainUnmaskedDiff(newCfg.Filters.DLP.DebugRetainUnmaskedDiff)
-	if s.adminServer != nil {
-		s.adminServer.SetConfig(newCfg)
-		s.adminServer.SetPipeline(s.pipeline)
+	if adminSrv != nil {
+		adminSrv.SetConfig(newCfg)
+		adminSrv.SetPipeline(s.pipeline)
 	}
 	return nil
 }

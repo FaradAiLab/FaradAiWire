@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
+	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -115,8 +117,8 @@ func TestForwarder_ForwardMessage_Unreachable(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 		t.Fatalf("failed to parse response: %v", err)
 	}
-	if parsed.Error == nil || parsed.Error.Code != -32001 {
-		t.Errorf("expected -32001 error, got %v", parsed.Error)
+	if parsed.Error == nil || parsed.Error.Code != mcp.ErrInternalError {
+		t.Errorf("expected %d error, got %v", mcp.ErrInternalError, parsed.Error)
 	}
 }
 
@@ -180,4 +182,220 @@ func TestForwarder_ProcessOutgoingMessage_CorrelationLookup(t *testing.T) {
 	if cStore.Count() != 0 {
 		t.Errorf("expected correlation store to be cleared, count is %d", cStore.Count())
 	}
+}
+
+type capturingAuditLogger struct {
+	mu     sync.Mutex
+	events []*filter.AuditEvent
+}
+
+func (l *capturingAuditLogger) LogEvent(event *filter.AuditEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *capturingAuditLogger) Events() []*filter.AuditEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]*filter.AuditEvent, len(l.events))
+	copy(out, l.events)
+	return out
+}
+
+func TestForwarder_SSRF_Schemes_And_Audits(t *testing.T) {
+	t.Run("non-HTTP scheme file:// rejected with -32010 and DecisionBlocked audit", func(t *testing.T) {
+		auditLog := &capturingAuditLogger{}
+		pipe := filter.NewPipeline(auditLog)
+		cStore := NewMemoryCorrelationStore()
+		cStore.Put(NewCorrelationKey("cl-1", "req-file"), &PendingRequest{
+			InvocationID: "inv-file-1",
+			TraceID:      "trace-file-1",
+			ToolName:     "read_local",
+			AgentName:    "test-agent",
+			Timestamp:    time.Now(),
+		})
+
+		f := NewForwarder(nil, pipe, cStore)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/message", bytes.NewBufferString(`{}`))
+		userCtx := context.WithValue(context.Background(), filter.InvocationIDContextKey, "inv-file-1")
+
+		f.ForwardMessage(rec, req, userCtx, "file:///etc/passwd", "", "cl-1", []byte(`{}`), "req-file", "")
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 JSON-RPC envelope, got %d", rec.Code)
+		}
+		var parsed mcp.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("failed to parse response: %v", err)
+		}
+		if parsed.Error == nil || parsed.Error.Code != -32010 {
+			t.Fatalf("expected error code -32010, got %+v", parsed.Error)
+		}
+		if cStore.Count() != 0 {
+			t.Errorf("expected correlation store cleared, count=%d", cStore.Count())
+		}
+		events := auditLog.Events()
+		if len(events) == 0 {
+			t.Fatal("expected audit event for SSRF block")
+		}
+		ev := events[len(events)-1]
+		if ev.Decision != filter.DecisionBlocked {
+			t.Errorf("expected decision %q, got %q", filter.DecisionBlocked, ev.Decision)
+		}
+		if ev.ErrorCode != -32010 {
+			t.Errorf("expected ErrorCode -32010, got %d", ev.ErrorCode)
+		}
+	})
+
+	t.Run("SafeTransport SSRF block returns -32010 for request and 403 for notification", func(t *testing.T) {
+		safeClient := transport.NewSafeHTTPClient(transport.DefaultSafeOptions(), 2*time.Second)
+		auditLog := &capturingAuditLogger{}
+		pipe := filter.NewPipeline(auditLog)
+		cStore := NewMemoryCorrelationStore()
+		cStore.Put(NewCorrelationKey("cl-1", "req-ssrf"), &PendingRequest{
+			InvocationID: "inv-ssrf-1",
+			TraceID:      "trace-ssrf-1",
+			ToolName:     "fetch_meta",
+			AgentName:    "test-agent",
+			Timestamp:    time.Now(),
+		})
+
+		f := NewForwarder(safeClient, pipe, cStore)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/message", bytes.NewBufferString(`{}`))
+		userCtx := context.WithValue(context.Background(), filter.InvocationIDContextKey, "inv-ssrf-1")
+
+		f.ForwardMessage(rec, req, userCtx, "http://169.254.169.254/latest/meta-data", "", "cl-1", []byte(`{}`), "req-ssrf", "")
+
+		var parsed mcp.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("failed to parse response: %v", err)
+		}
+		if parsed.Error == nil || parsed.Error.Code != -32010 {
+			t.Fatalf("expected error code -32010, got %+v", parsed.Error)
+		}
+		events := auditLog.Events()
+		if len(events) == 0 || events[len(events)-1].Decision != filter.DecisionBlocked || events[len(events)-1].ErrorCode != -32010 {
+			t.Fatalf("expected DecisionBlocked with ErrorCode -32010, got %+v", events)
+		}
+
+		// Notification (reqID == nil) must return HTTP 403
+		notifRec := httptest.NewRecorder()
+		notifReq := httptest.NewRequest(http.MethodPost, "/message", bytes.NewBufferString(`{}`))
+		f.ForwardMessage(notifRec, notifReq, context.Background(), "http://169.254.169.254/latest/meta-data", "", "cl-1", []byte(`{}`), nil, "")
+		if notifRec.Code != http.StatusForbidden {
+			t.Fatalf("expected HTTP 403 for SSRF-blocked notification, got %d", notifRec.Code)
+		}
+	})
+
+	t.Run("ForwardDirectSSE returns 403 on SSRF block or non-HTTP scheme", func(t *testing.T) {
+		safeClient := transport.NewSafeHTTPClient(transport.DefaultSafeOptions(), 2*time.Second)
+		f := NewForwarder(safeClient, nil, nil)
+
+		recScheme := httptest.NewRecorder()
+		reqScheme := httptest.NewRequest(http.MethodGet, "/sse", nil)
+		f.ForwardDirectSSE(recScheme, reqScheme, "file:///etc/passwd", nil)
+		if recScheme.Code != http.StatusForbidden {
+			t.Errorf("expected HTTP 403 for file:// Direct SSE, got %d", recScheme.Code)
+		}
+
+		recSSRF := httptest.NewRecorder()
+		reqSSRF := httptest.NewRequest(http.MethodGet, "/sse", nil)
+		f.ForwardDirectSSE(recSSRF, reqSSRF, "http://169.254.169.254/sse", nil)
+		if recSSRF.Code != http.StatusForbidden {
+			t.Errorf("expected HTTP 403 for blocked IP Direct SSE, got %d", recSSRF.Code)
+		}
+	})
+}
+
+func TestForwarder_ErrorSanitization_5xxCap_And_CorrelationCleanup(t *testing.T) {
+	t.Run("unreachable upstream returns -32603 and redacts query string", func(t *testing.T) {
+		f := NewForwarder(nil, nil, nil)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/message?api_key=super-secret-query-token", bytes.NewBufferString(`{}`))
+
+		f.ForwardMessage(rec, req, context.Background(), "http://127.0.0.1:54321", "", "cl-1", []byte(`{}`), "req-redact", "")
+
+		var parsed mcp.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("failed to parse response: %v", err)
+		}
+		if parsed.Error == nil || parsed.Error.Code != mcp.ErrInternalError {
+			t.Fatalf("expected code %d, got %+v", mcp.ErrInternalError, parsed.Error)
+		}
+		if !strings.Contains(parsed.Error.Message, "Upstream MCP server unreachable") {
+			t.Errorf("expected 'Upstream MCP server unreachable', got %q", parsed.Error.Message)
+		}
+		if strings.Contains(parsed.Error.Message, "super-secret-query-token") {
+			t.Errorf("expected query parameter secret to be redacted from error message, got %q", parsed.Error.Message)
+		}
+	})
+
+	t.Run("non-JSON 5xx body is capped at 512 bytes and returns -32603", func(t *testing.T) {
+		hugeBody := strings.Repeat("Z", 4096)
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(hugeBody))
+		}))
+		defer ts.Close()
+
+		f := NewForwarder(nil, nil, nil)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/message", bytes.NewBufferString(`{}`))
+
+		f.ForwardMessage(rec, req, context.Background(), ts.URL, "", "cl-1", []byte(`{}`), "req-5xx", "")
+
+		var parsed mcp.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("failed to parse response: %v", err)
+		}
+		if parsed.Error == nil || parsed.Error.Code != mcp.ErrInternalError {
+			t.Fatalf("expected code %d, got %+v", mcp.ErrInternalError, parsed.Error)
+		}
+		if len(parsed.Error.Message) > 700 {
+			t.Errorf("expected 5xx error message to be capped (~512B body preview), got len=%d", len(parsed.Error.Message))
+		}
+	})
+
+	t.Run("4xx and 5xx-JSON responses clean up correlationStore", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			statusCode  int
+			contentType string
+			body        string
+		}{
+			{"404 text", http.StatusNotFound, "text/plain", "not found"},
+			{"429 json", http.StatusTooManyRequests, "application/json", `{"error":"rate limited"}`},
+			{"500 json", http.StatusInternalServerError, "application/json", `{"jsonrpc":"2.0","id":"req-c","error":{"code":-32000,"message":"boom"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(tc.statusCode)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer ts.Close()
+
+				cStore := NewMemoryCorrelationStore()
+				cStore.Put(NewCorrelationKey("cl-1", "req-c"), &PendingRequest{
+					InvocationID: "inv-c",
+					TraceID:      "trace-c",
+					ToolName:     "tool_c",
+					Timestamp:    time.Now(),
+				})
+				f := NewForwarder(nil, nil, cStore)
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/message", bytes.NewBufferString(`{}`))
+
+				f.ForwardMessage(rec, req, context.Background(), ts.URL, "", "cl-1", []byte(`{}`), "req-c", "")
+
+				if cStore.Count() != 0 {
+					t.Errorf("expected correlationStore count=0 after %s, got %d", tc.name, cStore.Count())
+				}
+			})
+		}
+	})
 }

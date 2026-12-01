@@ -11,12 +11,12 @@ Get FaradAiWire running on your workstation, verify its security filters, and se
 
 ## Step 1: Start FaradAiWire
 
-Choose your preferred installation method (see [Installation Guide](/docs/wire/installation/) for all options):
+Choose your preferred installation method (see [Installation Guide](/docs/wire/01-getting-started/installation/) for all options):
 
-### Option A: macOS (Homebrew)
+### Option A: macOS & Linux (Homebrew Cask)
 ```bash
 brew tap FaradAiLab/tap
-brew install faradaiwire
+brew install --cask faradaiwire
 faradaiwire run
 ```
 
@@ -35,20 +35,23 @@ make run
 
 When started, FaradAiWire prints the startup banner and binds its physical listeners:
 ```text
-┌──────────────────────────────────────────────────────────┐
-│ FaradAiWire - Zero-Trust AI Agent Security Gateway       │
-│                                                          │
-│  Proxy Ingress:  http://127.0.0.1:19410                  │
-│  Admin Console:  http://127.0.0.1:19415/admin/dashboard  │
-│  Status:         HEALTHY (Offline Standalone Mode)       │
-└──────────────────────────────────────────────────────────┘
+FaradAiWire v0.1.8
+├── Ingress Proxy   : http://127.0.0.1:19410 (MCP SSE / Stdio)
+├── Admin Console   : http://127.0.0.1:19415
+├── Bootstrap Key   : faw_live_•••• (recover full key & Magic Link: faradaiwire token)
+└── Security Engine :
+    ├── DLP & Secrets Redaction  : [ACTIVE]
+    ├── Loop & Rate Protection   : [ACTIVE]
+    └── AI Guard                 : [ACTIVE] ...
 ```
+
+*(Alternatively, run `faradaiwire adopt` to automatically import your IDE/agent MCP configurations and connect them via `faradaiwire connect`.)*
 
 ---
 
 ## Step 2: Verify Gateway Health
 
-Check that the daemon and its internal subsystems (DLP regex engine, DuckDB audit database, schema cache) are operational:
+Check that the daemon and its internal subsystems (configuration, ports, storage, and AI Guard discovery) are operational:
 
 ```bash
 faradaiwire doctor
@@ -62,12 +65,19 @@ curl -s http://127.0.0.1:19415/admin/status | jq .
 Expected JSON response:
 ```json
 {
-  "status": "Ready",
-  "version": "v0.1.7",
-  "transport_mode": "sse",
-  "ingress_port": 19410,
-  "ingress_host": "127.0.0.1",
-  "ingress_url": "http://127.0.0.1:19410"
+  "status": "healthy",
+  "version": "v0.1.8",
+  "uptime_sec": 12,
+  "allow_stdio": true,
+  "filters": {
+    "dlp": true,
+    "guard": true,
+    "hitl": true,
+    "loop_protection": true,
+    "prefill_block": true,
+    "rate_limiting": true,
+    "schema_validation": true
+  }
 }
 ```
 
@@ -75,12 +85,12 @@ Expected JSON response:
 
 ## Step 3: Send an Inspected MCP Tool Call
 
-AI agents interact with FaradAiWire via JSON-RPC 2.0 frames over HTTP/SSE. Simulate an agent invoking a tool through the Proxy Ingress port (`19410`):
+First create an Agent Ingress API key (`faw_live_...`) via the Web Console (**Admin → API Keys** or `POST /admin/api-keys`) targeting your Security Profile (`default` is seeded automatically when `agents/` is empty; targeting an unconfigured profile returns `404 AGENT_NOT_FOUND`). Then invoke a tool via the Streamable HTTP endpoint (`POST /mcp/{profile}`) on Ingress port `19410`:
 
 ```bash
-curl -X POST http://127.0.0.1:19410/message \
+curl -X POST http://127.0.0.1:19410/mcp/default \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer dev-local-key" \
+  -H "Authorization: Bearer faw_live_your_agent_key" \
   -d '{
     "jsonrpc": "2.0",
     "id": "req-001",
@@ -95,10 +105,10 @@ curl -X POST http://127.0.0.1:19410/message \
 ```
 
 The request passes through FaradAiWire's Fast-Path pipeline:
-1. **Bearer Authentication:** Validates authorization token against configured API keys.
+1. **Bearer Authentication:** Validates authorization token (`faw_live_...`) against `keys/api_keys.json` (fail-closed; Admin-role keys are rejected with `403 INGRESS_ROLE_REQUIRED`).
 2. **Assistant Prefill Guard:** Confirms no prompt hijack payloads are embedded.
 3. **Loop Protection:** Verifies tool call is not part of a runaway recursive loop.
-4. **Rate Limiting:** Enforces token-bucket quota.
+4. **Rate Limiting:** Enforces token-bucket quota (and HTTP rate limit when enabled).
 5. **Schema Validation:** Verifies parameter structure matches tool definition.
 6. **Data Loss Prevention (DLP):** Confirms arguments do not contain forbidden credentials.
 
@@ -106,16 +116,12 @@ The request passes through FaradAiWire's Fast-Path pipeline:
 
 ## Step 4: Test DLP Threat Blocking
 
-> [!TIP]
-> **Try the Interactive Threat Simulator:**
-> Want to see real-time tool sanitization in action before running locally? Try the live interactive **[Wire Inspector](/#demo)** simulator on the homepage.
-
-FaradAiWire's DLP engine inspects outgoing parameters. Test what happens when an agent inadvertently tries to pass an AWS Secret Access Key or read a private key file:
+FaradAiWire's DLP engine inspects outgoing parameters. Test what happens when an agent inadvertently tries to access `/etc/shadow` or pass an AWS Secret Access Key:
 
 ```bash
-curl -X POST http://127.0.0.1:19410/message \
+curl -X POST http://127.0.0.1:19410/mcp/default \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer dev-local-key" \
+  -H "Authorization: Bearer faw_live_your_agent_key" \
   -d '{
     "jsonrpc": "2.0",
     "id": "req-002",
@@ -152,15 +158,15 @@ Open the Web Console in your browser:
 You can view:
 - **Verdict breakdown:** Allowed, Masked, Blocked, and HITL counts.
 - **Audit stream:** Tamper-evident log entries recording the exact rule triggered (`sensitive_files`), timestamp, client agent, and target tool.
-- **Underlying log file:** Inspect entries directly in `logs/faradai_audit.jsonl`:
+- **Underlying log file:** Inspect entries directly in `~/.faradaiwire/logs/faradai_audit.jsonl`:
   ```bash
-  tail -f logs/faradai_audit.jsonl | jq .
+  tail -f ~/.faradaiwire/logs/faradai_audit.jsonl | jq .
   ```
 
 ---
 
 ## Next Steps
 
-- 🤖 **[Configure Your Agent](/docs/wire/agent-setup/):** Connect Claude Code, Cursor, or Windsurf.
-- 🛡️ **[Enable AI Guard](/docs/wire/security-filters/prompt-guard/):** Add local Qwen3Guard, Prompt-Guard, or FaradAiGuard inference.
-- ⚙️ **[Customize DLP Rules](/docs/wire/configuration/config-yaml/):** Add regex patterns for internal tokens or proprietary database identifiers.
+- 🤖 **[Configure Your Agent](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, or Windsurf.
+- 🛡️ **[Enable AI Guard](/docs/wire/03-security-filters/prompt-guard/):** Add local Laya MLX Guard, Qwen3Guard, or Granite Guardian inference.
+- ⚙️ **[Customize DLP Rules](/docs/wire/04-configuration/config-yaml/):** Add regex patterns for internal tokens or proprietary database identifiers.

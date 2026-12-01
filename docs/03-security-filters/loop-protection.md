@@ -24,7 +24,7 @@ graph TD
 2. The filter resolves the effective settings: global values, then per-agent values, then a per-tool override for `max_repeat`.
 3. Tools in the global `exclude_tools` list, or in the agent's own exclude list, are skipped.
 4. A SHA-256 hash of the raw `arguments` JSON is computed. Two calls are identical when tool name and hash match.
-5. The call is recorded under the key `agent:<agent>:user:<userID>:tool:<tool>` and old entries outside `window_seconds` are dropped.
+5. The call is recorded under the key `agent:<agent>:user:<callerID>:tool:<tool>` (where `<callerID>` prefers `APIKeyID`, then `UserID`, then `anonymous`) and old entries outside `window_seconds` are dropped.
 6. If the number of identical calls inside the window is **greater than** `max_repeat`, the request is blocked.
 
 With `max_repeat: 3` the first three identical calls are allowed and the fourth is blocked.

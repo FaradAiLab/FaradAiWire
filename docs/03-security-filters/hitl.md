@@ -105,7 +105,7 @@ filters:
 | `destructive_tools` | `write_to_db`, `delete_record`, `send_email` in the generated config; empty if omitted | Exact tool names, case-insensitive. An empty list means nothing is ever paused. The Admin toggle fills in these three names if enabling with an empty list. |
 | `approval_mode` | `cli` in the generated config | `webhook` selects webhook mode. Any other string behaves like `cli`. |
 | `webhook_url` | empty | Used only in webhook mode. Empty in webhook mode rejects every destructive call. |
-| `timeout_seconds` | `60` in the generated config; if `0` or negative the filter falls back to `300` | Bounds the wait for CLI and webhook. See caveat on the dispatcher timer below. |
+| `timeout_seconds` | `60` in the generated config (and code fallback when `<= 0`) | Baseline wait budget for CLI/Web Console and webhook approval. Dynamically overridable at runtime via `guard.hitl_timeout_sec` (`10`–`600` seconds). |
 
 Per-agent overrides: the `hitl` filter itself has no per-agent settings. Per-agent, per-tool governance exists in the Guard filter (`tool_governance` modes `autonomous`, `guarded_block`, `guarded_hitl`, `strict_always_hitl`), which uses the same dual-channel dispatcher. See the Guard page for details.
 
@@ -129,7 +129,7 @@ Message variants:
 | Cause | Message |
 | --- | --- |
 | Operator denied | `Action denied: Destructive tool '<name>' was rejected by safety operator` |
-| Timeout | `Human-in-the-loop approval failed: human-in-the-loop approval timed out after 60s without operator interaction` |
+| Timeout | `Human-in-the-loop approval failed: human-in-the-loop approval timed out without operator interaction (after Ns)` |
 | Headless, no console or Web Console client | `Human-in-the-loop approval failed: human-in-the-loop approval denied: headless environment with neither TTY nor Web Console attached` |
 | Webhook mode without URL | `Human-in-the-loop approval failed: webhook mode configured without webhook URL` |
 | Webhook failure | `Human-in-the-loop approval failed: webhook ...` (non-200 status, SSRF block, decode error, timeout) |
@@ -137,8 +137,8 @@ Message variants:
 
 ## Limits and known caveats
 
-- **Dispatcher timer is fixed at 60s.** In dual-channel mode the dispatcher is created with `DefaultHITLDispatcherConfig()` (60 seconds). `timeout_seconds` only adds an outer context deadline, so the effective wait is the smaller of the two. Setting `timeout_seconds` above 60 does not extend dual-channel waits. In webhook and standalone-CLI paths, `timeout_seconds` is the real limit.
-- **Timeout message says 60s regardless of config.** The text of the timeout error is a constant. If the outer `timeout_seconds` is below 60 and fires first, the dispatcher returns a context error and the message is `Human-in-the-loop approval failed: context deadline exceeded`.
+- **Dynamic timeout propagation (`guard.hitl_timeout_sec`).** Both dual-channel dispatcher waits (CLI, Web Console, macOS notification) and webhook POST waits honor the live `guard.hitl_timeout_sec` operational setting (falling back to `filters.hitl.timeout_seconds`, then `60s`), wrapping the outer request context with a 15s teardown grace buffer and mapping webhook HTTP timeouts to `-32000` (`ErrHITLDenied`).
+- **Four-channel resolution provenance.** Operator decisions record which channel resolved the prompt (`cli`, `web_console`, `desktop_notification`, `webhook`) alongside `approved_by` identity metadata in the audit trail.
 - **Headless fail-closed.** With no terminal and no connected Web Console client, destructive calls are rejected immediately in cli mode. Headless daemons should use `approval_mode: "webhook"`.
 - **Webhook mode bypasses the dual-channel dispatcher.** Web Console and Admin REST cannot resolve webhook-mode requests.
 - **Webhook is synchronous and unauthenticated by FaradAiWire.** No signature or token header is added to the request.
@@ -154,7 +154,7 @@ Message variants:
 | --- | --- |
 | Every destructive call is rejected instantly | Headless environment. Attach a terminal or open the Web Console, or switch to `approval_mode: "webhook"`. Look for the log line `HITL escalation in headless environment`. |
 | Tool is never paused | It is not in `destructive_tools` (exact name), the filter is disabled, or an upstream filter already marked the request as human-approved. |
-| Approval prompt times out after 60s although `timeout_seconds: 300` | Dispatcher timer cap, see caveats. |
+| Approval prompt times out early | Check both `guard.hitl_timeout_sec` in [Runtime Settings](/docs/wire/04-configuration/runtime-settings/) and `filters.hitl.timeout_seconds` in `config.yaml` (live setting takes precedence). |
 | Webhook mode always denies | Check `webhook_url` is set, the endpoint returns HTTP 200 with `{"approved": true}`, and the host is permitted by `security.ssrf_protection` (look for `Webhook URL rejected by SSRF guardrails`). |
 | `POST /admin/guards/hitl/respond` returns 404 | The `call_id` is unknown, already resolved, or timed out. Use `GET /admin/guards/hitl/pending`. |
 | Filter toggled in the console but `config.yaml` unchanged | Expected. Overrides live in DuckDB `system_settings`; use "Reset to Default" to return to the YAML value. |

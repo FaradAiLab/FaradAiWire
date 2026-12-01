@@ -391,6 +391,116 @@ func TestAdminSecurity_BearerBruteForceLockoutAndAudit(t *testing.T) {
 	}
 }
 
+func TestAdminSecurity_LockoutRetryAfter_FloodSafeAudit_And_SafeEviction(t *testing.T) {
+	t.Setenv("FARADAI_WIRE_ADMIN_TOKEN", "")
+
+	ks := auth.NewMemoryKeyStore()
+	_, _, err := ks.GenerateKey("admin-key", "Admin", "*")
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	t.Run("Bearer and Session lockouts emit Retry-After>=1, wait seconds, and single audit per window", func(t *testing.T) {
+		secSpy := &spySecurityAuditLogger{}
+		srv := NewAdminServer(AdminDependencies{
+			Config:               &config.Config{AdminHost: "0.0.0.0", AdminPort: 19415},
+			KeyStore:             ks,
+			SecurityAuditLoggers: []SecurityAuditEventLogger{secSpy},
+		})
+		h := srv.Handler()
+
+		// 1. Trigger Bearer lockout from 198.51.100.10
+		for i := 0; i < 5; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19415/admin/status", nil)
+			req.RemoteAddr = "198.51.100.10:50000"
+			req.Header.Set("Authorization", "Bearer faw_live_invalid")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("bearer attempt %d: expected 401, got %d", i+1, rec.Code)
+			}
+		}
+
+		// Hit 429 10 times during the same lockout window
+		for i := 0; i < 10; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19415/admin/status", nil)
+			req.RemoteAddr = "198.51.100.10:50001"
+			req.Header.Set("Authorization", "Bearer faw_live_invalid")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("bearer lockout hit %d: expected 429, got %d", i+1, rec.Code)
+			}
+			raStr := rec.Header().Get("Retry-After")
+			raVal, convErr := strconv.Atoi(raStr)
+			if convErr != nil || raVal < 1 {
+				t.Fatalf("bearer lockout hit %d: expected Retry-After >= 1 integer header, got %q", i+1, raStr)
+			}
+			if !strings.Contains(rec.Body.String(), "second") {
+				t.Fatalf("bearer lockout hit %d: expected wait seconds in body, got %s", i+1, rec.Body.String())
+			}
+		}
+
+		// 2. Trigger Session lockout from 198.51.100.20
+		for i := 0; i < 5; i++ {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19415/admin/auth/session", strings.NewReader(`{"api_key":"faw_live_wrong"}`))
+			req.RemoteAddr = "198.51.100.20:50000"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("session attempt %d: expected 401, got %d (%s)", i+1, rec.Code, rec.Body.String())
+			}
+		}
+		for i := 0; i < 6; i++ {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19415/admin/auth/session", strings.NewReader(`{"api_key":"faw_live_wrong"}`))
+			req.RemoteAddr = "198.51.100.20:50001"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("session lockout hit %d: expected 429, got %d", i+1, rec.Code)
+			}
+			raStr := rec.Header().Get("Retry-After")
+			raVal, convErr := strconv.Atoi(raStr)
+			if convErr != nil || raVal < 1 {
+				t.Fatalf("session lockout hit %d: expected Retry-After >= 1 header, got %q", i+1, raStr)
+			}
+		}
+
+		var lockoutAudits int
+		for _, ev := range secSpy.Events() {
+			if ev.EventType == "admin_auth_lockout" {
+				lockoutAudits++
+			}
+		}
+		// Exactly 1 lockout audit for 198.51.100.10 + 1 for 198.51.100.20 = 2 total across 16 429 responses
+		if lockoutAudits != 2 {
+			t.Fatalf("expected 2 flood-safe admin_auth_lockout events (one per lockout window), got %d", lockoutAudits)
+		}
+	})
+
+	t.Run("2048 IP flood eviction preserves active lockouts", func(t *testing.T) {
+		limiter := newAdminLoginLimiter()
+		now := time.Now()
+		const targetIP = "203.0.113.1"
+		for i := 0; i < 5; i++ {
+			limiter.recordFailure(targetIP, now, 5, 900)
+		}
+		if !limiter.isLocked(targetIP, now) {
+			t.Fatal("expected targetIP to be locked")
+		}
+		// Fill map past maxTrackedLoginIPs (2048) with unlocked single-failure IPs
+		for i := 0; i < maxTrackedLoginIPs+50; i++ {
+			ip := "198.51." + strconv.Itoa(i/250) + "." + strconv.Itoa(i%250)
+			limiter.recordFailure(ip, now.Add(time.Duration(i)*time.Millisecond), 5, 900)
+		}
+		if !limiter.isLocked(targetIP, now.Add(time.Second)) {
+			t.Fatal("expected active lockout on targetIP to survive tracked-IP capacity eviction")
+		}
+	})
+}
+
 func TestAdminSecurity_AuthLifecycleAndMutationAudits(t *testing.T) {
 	t.Setenv("FARADAI_WIRE_ADMIN_TOKEN", "")
 

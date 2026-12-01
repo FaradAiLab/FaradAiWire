@@ -91,9 +91,9 @@ Reload Cursor's MCP panel; a green indicator will confirm the connection to port
 
 ---
 
-## 3. Claude Desktop App
+## 3. Claude Desktop App (Native `faradaiwire connect` Bridge)
 
-Configure the Claude desktop application to use FaradAiWire as its secure proxy.
+On developer workstations, use `faradaiwire adopt` or configure Claude Desktop to spawn FaradAiWire's native stdio-to-SSE bridge (`faradaiwire connect`), which automatically starts the gateway if offline:
 
 Open the configuration file:
 - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
@@ -104,21 +104,17 @@ Add the gateway entry:
 ```json
 {
   "mcpServers": {
-    "faradaiwire-pep": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "http://127.0.0.1:19410/sse/claude-desktop",
-        "--header",
-        "Authorization: Bearer faw_live_your_agent_key"
-      ]
+    "farad-ai-wire": {
+      "command": "faradaiwire",
+      "args": ["connect", "--profile", "claude-desktop"]
     }
   }
 }
 ```
 
 Restart the Claude Desktop application.
+
+*(For remote or containerized gateways without a local binary, you can use `npx -y mcp-remote http://127.0.0.1:19410/sse/claude-desktop --header "Authorization: Bearer faw_live_your_agent_key"` instead.)*
 
 ---
 
@@ -235,6 +231,6 @@ Target Security Profiles directly in the URL path (with `Authorization: Bearer <
 
 Once your agent is configured and executes its first tool call:
 1. Open **`http://localhost:19415/admin/dashboard`**.
-2. Navigate to **Agent Studio** or **Live Audit Stream**.
+2. Navigate to **Profiles** or **Audit Logs**.
 3. Confirm that the incoming session is identified with the agent name (`claude-code`, `cursor-agent`, etc.), showing active tool schemas and security inspection verdicts in real-time.
 

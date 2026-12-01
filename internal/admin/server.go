@@ -23,6 +23,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/mcpprobe"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/middleware"
+	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -79,6 +80,7 @@ type AdminDependencies struct {
 	SchemaStore          schema.Store
 	SettingsStore        settings.Store
 	SettingsCache        *settings.Cache
+	DesktopNotifier      notify.DesktopNotifier
 	TelemetryEngine      TelemetryReader
 	EventBroker          EventBroadcaster
 	AuditLoggers         []AuditEventLogger
@@ -125,6 +127,7 @@ type AdminServer struct {
 	schemaStore          schema.Store
 	settingsStore        settings.Store
 	settingsCache        *settings.Cache
+	desktopNotifier      notify.DesktopNotifier
 	wsHub                *WSHub
 	loginLimiter         *adminLoginLimiter
 	activeSessionChecker func(agentName string) bool
@@ -162,6 +165,7 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		schemaStore:          deps.SchemaStore,
 		settingsStore:        deps.SettingsStore,
 		settingsCache:        deps.SettingsCache,
+		desktopNotifier:      deps.DesktopNotifier,
 		telemetryEngine:      deps.TelemetryEngine,
 		eventBroker:          deps.EventBroker,
 		auditLoggers:         slices.Clone(deps.AuditLoggers),
@@ -259,6 +263,10 @@ func (a *AdminServer) getGuardHITL() *guard.HITLDispatcher {
 
 func (a *AdminServer) getSettingsCache() *settings.Cache {
 	return a.settingsCache
+}
+
+func (a *AdminServer) getDesktopNotifier() notify.DesktopNotifier {
+	return a.desktopNotifier
 }
 
 func (a *AdminServer) getAuditLoggers() []AuditEventLogger {
@@ -539,10 +547,13 @@ func (a *AdminServer) Handler() http.Handler {
 
 	cfg := a.Config()
 
-	if cfg != nil && cfg.Security.RateLimiting.Enabled != nil && *cfg.Security.RateLimiting.Enabled {
+	if cfg != nil && cfg.IsHTTPRateLimitEnabled() {
 		rlCfg := cfg.GetHTTPRateLimitConfig()
 		h = middleware.HTTPRateLimitWithOptions(rlCfg.Rate, rlCfg.Burst, middleware.RateLimitOptions{
 			Port: "admin",
+			SkipRequest: func(r *http.Request) bool {
+				return strings.HasPrefix(r.URL.Path, "/admin/assets/") && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+			},
 		})(h)
 	}
 
@@ -682,10 +693,12 @@ func (a *AdminServer) withAdminSecurity(next http.Handler) http.Handler {
 			const bearerPrefix = "Bearer "
 			if len(authHeader) > len(bearerPrefix) && strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) {
 				now := time.Now()
-				if a.loginLimiter != nil && a.loginLimiter.isLocked(clientIP, now) {
-					a.logSecurityAuditAs(r, "anonymous", "unknown", "admin_auth_lockout", "bearer_auth", "admin_auth", r.URL.Path, "locked", "too_many_failed_attempts", nil)
+				if locked, retryAfterSec, emitAudit := a.loginLimiter.checkLock(clientIP, now); locked {
+					if emitAudit {
+						a.logSecurityAuditAs(r, "anonymous", "unknown", "admin_auth_lockout", "bearer_auth", "admin_auth", r.URL.Path, "locked", "too_many_failed_attempts", nil)
+					}
 					metrics.Default().IncAuthFailure("admin", "too_many_attempts")
-					writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "Too many failed authentication attempts; try again later")
+					writeAdminLockoutError(w, retryAfterSec)
 					return
 				}
 

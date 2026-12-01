@@ -11,13 +11,16 @@ In an agentic workflow, dropping long-running Server-Sent Events (SSE) connectio
 
 ## How It Works
 
-1. **Filesystem Watchers:** When `hot_reload: true` is configured, FaradAiWire registers background watchers on `config.yaml` and the `agents/` directory.
-2. **Debouncing:** When you save changes in your editor, FaradAiWire debounces file system events (150ms window) to prevent reading partially written files.
+1. **Filesystem Watchers:** When `hot_reload: true` is configured, FaradAiWire registers an `fsnotify` watcher (`ConfigWatcher`) on `config.yaml` (listening for `Write` and `Create` events).
+2. **Debouncing:** Rapid editor save bursts are debounced (`500ms` cooldown between reloads) to avoid reading partially written files.
 3. **Atomic Pipeline Swap:**
-   - The new configuration is parsed and compiled into a fresh in-memory pipeline.
-   - If parsing fails (e.g. invalid YAML syntax or invalid regex), an error is logged and the current pipeline remains active.
-   - If validation passes, an atomic pointer swap (`atomic.Pointer[FilterPipeline]`) replaces the active pipeline.
-4. **Zero Interruption:** In-flight tool executions finish against the pipeline that started them, while subsequent tool calls immediately evaluate against the updated rules. Active SSE streams remain connected.
+   - The updated `config.yaml` is parsed, merged with the persisted DuckDB `system_settings` overlay, and compiled into a fresh pipeline.
+   - If parsing fails (for example invalid YAML syntax or invalid regex), a warning is logged and the active pipeline stays unchanged (Last-Known-Good preservation).
+   - If `SettingsStore` returns a persistence error during reload, the reload aborts safely and preserves the running pipeline.
+4. **Zero Interruption:** In-flight tool executions finish against the pipeline that started them, while subsequent calls immediately evaluate against the updated rules. Active SSE streams remain connected.
+
+> [!NOTE]
+> Live changes to Security Profiles (`agents/<name>/current/config.json`) and Tool Sources (`protocols/`) are mutated atomically through the Admin API / Web Console (which triggers `ApplyConfigReload`), rather than watching arbitrary subdirectories via `fsnotify`.
 
 ---
 
@@ -40,24 +43,15 @@ In an agentic workflow, dropping long-running Server-Sent Events (SSE) connectio
 In addition to automated filesystem monitoring, you can trigger a configuration reload via the Admin REST API:
 
 ```bash
-curl -X POST http://127.0.0.1:19415/api/reload \
-  -H "Authorization: Bearer dev-local-key"
+curl -X POST http://127.0.0.1:19415/admin/reload \
+  -H "Authorization: Bearer faw_admin_your_admin_key"
 ```
 
-Expected response:
+(`/api/reload` is registered as a legacy alias.) Expected response:
 ```json
 {
-  "status": "reloaded",
-  "timestamp": 1730300400,
-  "loaded_filters": [
-    "prefill_block",
-    "rate_limiting",
-    "loop_protection",
-    "schema_validation",
-    "dlp",
-    "guard",
-    "hitl"
-  ]
+  "status": "success",
+  "message": "Gateway successfully reloaded"
 }
 ```
 

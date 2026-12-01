@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -318,4 +319,150 @@ func TestMigrateLegacyProtocolIDs_PreservesFileReferencedByArchiveSnapshot(t *te
 	if _, err := os.Stat(filepath.Join(protocolsDir, legacyID+".json")); err != nil {
 		t.Fatalf("expected legacy protocol file referenced by archive snapshot to be preserved, got err=%v", err)
 	}
+}
+
+func TestMigrateLegacyProtocolIDs_MCPToolsArrayAndMap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("array format preserves metadata fields and applies canonical-wins deduplication", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		protocolsDir := filepath.Join(tmpDir, "protocols")
+		schemasDir := filepath.Join(tmpDir, "schemas")
+		if err := os.MkdirAll(protocolsDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(schemasDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyID := legacySanitizeIdentifier("antigravity", "codegraph")
+		protoJSON := `{"id":"` + legacyID + `","name":"codegraph (antigravity)","type":"stdio","command":"codegraph","url_or_command":"codegraph"}`
+		if err := os.WriteFile(filepath.Join(protocolsDir, legacyID+".json"), []byte(protoJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Legacy entry appears BEFORE canonical entry for "codegraph_explore" -> canonical MUST win.
+		// Legacy entry "search_symbols" has no canonical duplicate -> rewritten while preserving unknown fields.
+		// Canonical entry "index_repo" appears BEFORE legacy duplicate -> canonical MUST win.
+		// Non-object element {"note":"no-name"} is preserved untouched.
+		arrayContent := `[
+  {
+    "name": "` + legacyID + `__codegraph_explore",
+    "description": "STALE LEGACY DESCRIPTION",
+    "inputSchema": {"type": "object"}
+  },
+  {
+    "name": "codegraph_696c__codegraph_explore",
+    "description": "CANONICAL DESCRIPTION",
+    "annotations": {"readOnlyHint": true},
+    "outputSchema": {"type": "object"},
+    "_meta": {"version": 2}
+  },
+  {
+    "name": "` + legacyID + `__search_symbols",
+    "description": "Search symbols",
+    "title": "Symbol Search",
+    "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+    "annotations": {"idempotentHint": true},
+    "outputSchema": {"type": "array"},
+    "_meta": {"source": "mcp"},
+    "x_custom": {"keep": true}
+  },
+  {
+    "name": "CODEGRAPH_696C__index_repo",
+    "description": "CANONICAL INDEX DESCRIPTION"
+  },
+  {
+    "name": "` + legacyID + `__index_repo",
+    "description": "LEGACY INDEX DESCRIPTION"
+  },
+  {"note": "no-name"}
+]`
+		mcpToolsPath := filepath.Join(schemasDir, "mcp_tools.json")
+		if err := os.WriteFile(mcpToolsPath, []byte(arrayContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		count, err := MigrateLegacyProtocolIDs(context.Background(), MigrateOptions{
+			ProtocolsDir: protocolsDir,
+			SchemasDir:   schemasDir,
+		})
+		if err != nil {
+			t.Fatalf("MigrateLegacyProtocolIDs failed: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("expected 1 migrated protocol, got %d", count)
+		}
+
+		rawOut, err := os.ReadFile(mcpToolsPath)
+		if err != nil {
+			t.Fatalf("read migrated mcp_tools.json: %v", err)
+		}
+		var outArr []map[string]interface{}
+		if err := json.Unmarshal(rawOut, &outArr); err != nil {
+			t.Fatalf("expected valid JSON array after migration, got parse err: %v\nbody: %s", err, string(rawOut))
+		}
+		if len(outArr) != 4 {
+			t.Fatalf("expected 4 deduplicated entries (explore, search_symbols, index_repo, no-name), got %d: %s", len(outArr), string(rawOut))
+		}
+
+		byName := make(map[string]map[string]interface{})
+		for _, item := range outArr {
+			if name, ok := item["name"].(string); ok {
+				byName[strings.ToLower(name)] = item
+			}
+		}
+		explore, ok := byName["codegraph_696c__codegraph_explore"]
+		if !ok {
+			t.Fatalf("missing canonical explore entry: %s", string(rawOut))
+		}
+		if explore["description"] != "CANONICAL DESCRIPTION" {
+			t.Errorf("expected canonical entry to win over legacy duplicate, got %+v", explore)
+		}
+
+		search, ok := byName["codegraph_696c__search_symbols"]
+		if !ok {
+			t.Fatalf("missing rewritten search_symbols entry: %s", string(rawOut))
+		}
+		for _, field := range []string{"description", "title", "inputSchema", "annotations", "outputSchema", "_meta", "x_custom"} {
+			if _, exists := search[field]; !exists {
+				t.Errorf("expected field %q to be preserved on rewritten entry, got %+v", field, search)
+			}
+		}
+
+		indexEntry, ok := byName["codegraph_696c__index_repo"]
+		if !ok || indexEntry["description"] != "CANONICAL INDEX DESCRIPTION" {
+			t.Errorf("expected canonical index_repo to win regardless of position, got %+v", indexEntry)
+		}
+	})
+
+	t.Run("legacy map format still migrates keys cleanly", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		protocolsDir := filepath.Join(tmpDir, "protocols")
+		schemasDir := filepath.Join(tmpDir, "schemas")
+		_ = os.MkdirAll(protocolsDir, 0700)
+		_ = os.MkdirAll(schemasDir, 0700)
+
+		legacyID := legacySanitizeIdentifier("antigravity", "codegraph")
+		protoJSON := `{"id":"` + legacyID + `","name":"codegraph (antigravity)","type":"stdio","command":"codegraph","url_or_command":"codegraph"}`
+		_ = os.WriteFile(filepath.Join(protocolsDir, legacyID+".json"), []byte(protoJSON), 0600)
+
+		mcpToolsPath := filepath.Join(schemasDir, "mcp_tools.json")
+		_ = os.WriteFile(mcpToolsPath, []byte(`{"`+legacyID+`__ping":{"type":"object","extra":1}}`), 0600)
+
+		if _, err := MigrateLegacyProtocolIDs(context.Background(), MigrateOptions{
+			ProtocolsDir: protocolsDir,
+			SchemasDir:   schemasDir,
+		}); err != nil {
+			t.Fatalf("MigrateLegacyProtocolIDs: %v", err)
+		}
+		rawOut, _ := os.ReadFile(mcpToolsPath)
+		var outMap map[string]interface{}
+		if err := json.Unmarshal(rawOut, &outMap); err != nil {
+			t.Fatalf("parse map output: %v", err)
+		}
+		if _, ok := outMap["codegraph_696c__ping"]; !ok {
+			t.Fatalf("expected rewritten canonical map key, got %s", string(rawOut))
+		}
+	})
 }

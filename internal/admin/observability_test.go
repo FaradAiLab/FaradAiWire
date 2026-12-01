@@ -16,6 +16,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
+	"github.com/FaradAiLab/FaradAiWire/internal/logger"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/internal/telemetry/broker"
@@ -507,4 +508,138 @@ func TestAdminAuditLogsExport_InvalidParamsAndEmptyTelemetry(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "id" {
 		t.Fatalf("expected single CSV header row starting with 'id', got %+v", rows)
 	}
+}
+
+func TestAdminAuditVerify_And_Fallback_DefaultJSONLPath(t *testing.T) {
+	t.Run("missing logs directory under FARADAI_WIRE_HOME returns valid empty reports", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", home)
+
+		srv := newTestAdminServer(func(d *AdminDependencies) {
+			d.Config = &config.Config{
+				AdminHost: "127.0.0.1",
+				AuditLog:  config.AuditLogConfig{Enabled: true, Path: ""},
+			}
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+		h := srv.Handler()
+
+		reqV := httptest.NewRequest(http.MethodGet, "/admin/audit/verify", nil)
+		recV := httptest.NewRecorder()
+		h.ServeHTTP(recV, reqV)
+		if recV.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /admin/audit/verify with missing logs dir, got %d (%s)", recV.Code, recV.Body.String())
+		}
+		var verifyBody struct {
+			Valid bool                      `json:"valid"`
+			JSONL *logger.JSONLVerifyReport `json:"jsonl"`
+		}
+		if err := json.Unmarshal(recV.Body.Bytes(), &verifyBody); err != nil {
+			t.Fatalf("decode verify response: %v", err)
+		}
+		if !verifyBody.Valid || verifyBody.JSONL == nil || !verifyBody.JSONL.Valid || verifyBody.JSONL.SegmentsChecked != 0 {
+			t.Fatalf("expected valid empty jsonl report, got %+v (jsonl=%+v)", verifyBody, verifyBody.JSONL)
+		}
+
+		reqL := httptest.NewRequest(http.MethodGet, "/admin/audit-logs", nil)
+		recL := httptest.NewRecorder()
+		h.ServeHTTP(recL, reqL)
+		if recL.Code != http.StatusOK {
+			t.Fatalf("expected 200 on fallback /admin/audit-logs, got %d (%s)", recL.Code, recL.Body.String())
+		}
+		var logsBody map[string]interface{}
+		if err := json.Unmarshal(recL.Body.Bytes(), &logsBody); err != nil {
+			t.Fatalf("decode fallback audit-logs: %v", err)
+		}
+		if _, hasErr := logsBody["error"]; hasErr {
+			t.Fatalf("expected no error field on missing logs/, got %v", logsBody)
+		}
+	})
+
+	t.Run("populated default FARADAI_WIRE_HOME JSONL verified and readable by fallback", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", home)
+
+		defaultPath := filepath.Join(home, "logs", "faradai_audit.jsonl")
+		fileLog, err := logger.NewFileAuditLogger(defaultPath)
+		if err != nil {
+			t.Fatalf("NewFileAuditLogger: %v", err)
+		}
+		fileLog.LogEvent(&filter.AuditEvent{
+			ID:        "default-path-ev-1",
+			Timestamp: time.Now().UTC(),
+			Decision:  "ALLOWED",
+			ToolName:  "sec045_default_tool",
+			Method:    "tools/call",
+		})
+		if err := fileLog.Close(); err != nil {
+			t.Fatalf("Close fileLog: %v", err)
+		}
+
+		srv := newTestAdminServer(func(d *AdminDependencies) {
+			d.Config = &config.Config{
+				AdminHost: "127.0.0.1",
+				AuditLog:  config.AuditLogConfig{Enabled: true, Path: ""},
+			}
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+		h := srv.Handler()
+
+		reqV := httptest.NewRequest(http.MethodGet, "/admin/audit/verify", nil)
+		recV := httptest.NewRecorder()
+		h.ServeHTTP(recV, reqV)
+		if recV.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", recV.Code, recV.Body.String())
+		}
+		var verifyBody struct {
+			Valid bool                      `json:"valid"`
+			JSONL *logger.JSONLVerifyReport `json:"jsonl"`
+		}
+		if err := json.Unmarshal(recV.Body.Bytes(), &verifyBody); err != nil {
+			t.Fatalf("decode verify response: %v", err)
+		}
+		if !verifyBody.Valid || verifyBody.JSONL == nil || verifyBody.JSONL.EntriesChecked < 1 {
+			t.Fatalf("expected default-path JSONL entries verified, got %+v (jsonl=%+v)", verifyBody, verifyBody.JSONL)
+		}
+
+		reqL := httptest.NewRequest(http.MethodGet, "/admin/audit-logs", nil)
+		recL := httptest.NewRecorder()
+		h.ServeHTTP(recL, reqL)
+		if recL.Code != http.StatusOK {
+			t.Fatalf("expected 200 on fallback /admin/audit-logs, got %d (%s)", recL.Code, recL.Body.String())
+		}
+		if !strings.Contains(recL.Body.String(), "sec045_default_tool") {
+			t.Fatalf("expected fallback audit-logs to contain written event, got %s", recL.Body.String())
+		}
+	})
+
+	t.Run("unset FARADAI_WIRE_HOME under go test never touches host home directory", func(t *testing.T) {
+		t.Setenv("FARADAI_WIRE_HOME", "")
+
+		srv := newTestAdminServer(func(d *AdminDependencies) {
+			d.Config = &config.Config{
+				AdminHost: "127.0.0.1",
+				AuditLog:  config.AuditLogConfig{Enabled: true, Path: ""},
+			}
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+		h := srv.Handler()
+
+		reqV := httptest.NewRequest(http.MethodGet, "/admin/audit/verify", nil)
+		recV := httptest.NewRecorder()
+		h.ServeHTTP(recV, reqV)
+		if recV.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", recV.Code, recV.Body.String())
+		}
+		var verifyBody struct {
+			Valid bool                      `json:"valid"`
+			JSONL *logger.JSONLVerifyReport `json:"jsonl"`
+		}
+		if err := json.Unmarshal(recV.Body.Bytes(), &verifyBody); err != nil {
+			t.Fatalf("decode verify response: %v", err)
+		}
+		if verifyBody.JSONL != nil {
+			t.Fatalf("expected jsonl=nil when FARADAI_WIRE_HOME is unset under go test, got %+v", verifyBody.JSONL)
+		}
+	})
 }

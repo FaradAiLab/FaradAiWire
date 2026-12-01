@@ -38,7 +38,7 @@ FaradAiWire acts as an **in-line Policy Enforcement Point (PEP)**, inspecting, s
 | **Runtime JSON Schema Pinning** | Fast Path (In-Memory) | $<0.3\text{ ms}$ | Pins first-seen tool schemas and alerts or blocks runtime schema drift and tool poisoning. |
 | **Data Loss Prevention (DLP)** | Fast Path (Regex Engine) | $<0.5\text{ ms}$ | Identifies credentials, private keys, and PII; applies `block` or grammatical `mask` redaction. |
 | **Loop & Rate Protection** | Fast Path (Sliding Window) | $<0.1\text{ ms}$ | Token-bucket rate limiting and consecutive duplicate tool call detection (`max_repeat`). |
-| **AI Guard (Prompt Injection Defense)** | Deep Path (Local AI Guard) | $15\text{--}40\text{ ms}$ | Optional semantic scoring via local AI Guard models (Qwen3Guard, Prompt-Guard, Granite Guardian). |
+| **AI Guard (Prompt Injection Defense)** | Deep Path (Local AI Guard) | $15\text{--}40\text{ ms}$ | Optional semantic scoring via local AI Guard models (Laya MLX Guard, Qwen3Guard, Granite Guardian, Liquid AI d1, Perplexity Decider Flash, Mica). |
 | **Human-In-The-Loop (HITL)** | Intercept Layer | Interactive | Halts destructive tool actions (`write_to_db`, `send_email`) for CLI or webhook operator confirmation. |
 | **Tamper-Evident Telemetry** | Async Logger | Non-blocking | Structured JSONL audit logging and embedded DuckDB analytics with zero remote telemetry egress. |
 
@@ -65,5 +65,6 @@ The open-source FaradAiWire Core binary is 100% offline-first and contains zero 
 - 📦 **[Installation](/docs/wire/01-getting-started/installation/):** Homebrew, curl shell installer, PowerShell, or building from source.
 - 🤖 **[Agent Integration](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, Windsurf, or custom LLM runners.
 - 🛡️ **[Security Filters](/docs/wire/03-security-filters/overview/):** Configure DLP, Neural Prompt Guard, and Schema Validation.
+- 🖥️ **[Web Console & Policy Packs](/docs/wire/08-web-console/overview/):** Navigate [Profile Studio](/docs/wire/08-web-console/profile-studio/), Snapshot Rollback, 10 built-in [Policy Packs](/docs/wire/08-web-console/policy-packs/), and Live DLP Sandbox.
 - 📖 **[CLI Reference](/docs/wire/05-cli-reference/overview/):** Master `faradaiwire run`, `adopt`, `export`, `doctor`, `skill-audit`, `audit verify`, and `guard`.
 

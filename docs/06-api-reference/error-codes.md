@@ -1,6 +1,6 @@
 ---
 title: "JSON-RPC Security Error Codes"
-description: "Standardized error code catalog (-32000 to -32009) returned by FaradAiWire's Policy Enforcement Point."
+description: "Standardized error code catalog (-32000 to -32010) returned by FaradAiWire's Policy Enforcement Point."
 ---
 
 # JSON-RPC Security Error Codes 🛑
@@ -40,8 +40,9 @@ The codes below are the constants defined in `pkg/mcp/protocol.go`. The detail p
 | **`-32007`** | `ErrToolSchemaDrift` | Defined for tool schema poisoning. The Schema Validation filter currently logs drift and does not return this code. | Reserved |
 | **`-32008`** | `ErrLoopDetected` | Same tool called with identical arguments more than `max_repeat` times inside the window | [Loop Protection](/docs/wire/03-security-filters/loop-protection/) |
 | **`-32009`** | `ErrRateLimitExceeded` | Tool-call token bucket is empty | [Rate Limiting](/docs/wire/03-security-filters/rate-limiting/) |
+| **`-32010`** | `ErrSSRFBlocked` | Outbound upstream target or redirect blocked by SSRF egress policy | Upstream Forwarder / Dialer / Dispatcher |
 
-HTTP ingress rate limiting is separate: it returns HTTP `429` with a JSON body (`RATE_LIMIT_EXCEEDED` or `TOO_MANY_FAILED_ATTEMPTS`), not a JSON-RPC error. Plane-segregation HTTP auth errors also return JSON (`403 Forbidden`): `INGRESS_ROLE_REQUIRED` (`Admin` key used on `:19410` ingress), `ADMIN_ROLE_REQUIRED` (`Agent` key used on `:19415` admin), and `ADMIN_KEY_CLI_ONLY` (`DELETE /admin/api-keys` targeting an `Admin` key; rotate via `faradaiwire token --rotate`).
+HTTP ingress & Admin rate limiting / lockouts are separate: they return HTTP `429` with a JSON body (`RATE_LIMIT_EXCEEDED` or `TOO_MANY_ATTEMPTS` with flat `login_lockout_sec` and `Retry-After >= 1` exposed via CORS), not a JSON-RPC error. Plane-segregation HTTP auth errors also return JSON (`403 Forbidden`): `INGRESS_ROLE_REQUIRED` (`Admin` key used on `:19410` ingress), `ADMIN_ROLE_REQUIRED` (`Agent` key used on `:19415` admin), and `ADMIN_KEY_CLI_ONLY` (`DELETE /admin/api-keys` targeting an `Admin` key; rotate via `faradaiwire token --rotate`).
 
 ---
 
@@ -55,7 +56,7 @@ FaradAiWire also enforces standard JSON-RPC 2.0 specification errors:
 | **`-32600`** | `Invalid Request` | JSON-RPC frame missing `"jsonrpc": "2.0"` or `"id"`. |
 | **`-32601`** | `Method not found` | Requested MCP method (e.g. `unknown/method`) is not implemented. |
 | **`-32602`** | `Invalid params` | Method parameters could not be parsed or mandatory fields are missing. Schema violations of tool arguments use `-32002`. |
-| **`-32603`** | `Internal error` | Upstream MCP tool crashed or returned malformed output. |
+| **`-32603`** | `Internal error` | Upstream MCP server unreachable (`"Upstream MCP server unreachable"`), tool execution failure, or internal filter error. |
 
 ---
 

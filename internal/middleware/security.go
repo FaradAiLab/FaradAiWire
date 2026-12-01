@@ -89,7 +89,7 @@ func SecurityHeaders(cfg SecurityHeadersConfig) func(http.Handler) http.Handler 
 					h.Set("Access-Control-Allow-Origin", "*")
 					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
 					h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Trace-ID, Mcp-Session-Id, Accept, Origin")
-					h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+					h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, Retry-After")
 				} else if allowedMap[originLower] {
 					originAllowed = true
 					h.Set("Access-Control-Allow-Origin", origin)
@@ -97,7 +97,7 @@ func SecurityHeaders(cfg SecurityHeadersConfig) func(http.Handler) http.Handler 
 					h.Set("Access-Control-Allow-Credentials", "true")
 					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
 					h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Trace-ID, Mcp-Session-Id, Accept, Origin")
-					h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+					h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, Retry-After")
 				}
 			}
 

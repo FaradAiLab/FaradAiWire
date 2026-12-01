@@ -31,7 +31,7 @@ The easiest method for macOS (12+) and Linux users via Homebrew Cask (pre-compil
 brew tap FaradAiLab/tap
 
 # Install latest stable release:
-brew install faradaiwire
+brew install --cask faradaiwire
 ```
 
 #### Run in Foreground:
@@ -52,7 +52,7 @@ A zero-dependency POSIX shell script that uses TLS 1.2+, prefers Homebrew on mac
 curl -fsSL https://raw.githubusercontent.com/FaradAiLab/FaradAiWire/main/install.sh | sh
 ```
 
-You can pin a specific release with `FARADAI_WIRE_VERSION=v0.1.3`.
+You can pin a specific release with `FARADAI_WIRE_VERSION=v0.1.8`.
 
 ---
 
@@ -64,23 +64,23 @@ Run in a PowerShell terminal (requires PowerShell 5.1+):
 irm https://raw.githubusercontent.com/FaradAiLab/FaradAiWire/main/install.ps1 | iex
 ```
 
-The script enforces TLS 1.2, verifies the downloaded archive against `checksums.txt` (SHA-256), stops any running `faradaiwire` process before replacing the binary, installs `faradaiwire.exe` to `%LOCALAPPDATA%\Programs\faradaiwire` (`$env:LOCALAPPDATA\Programs\faradaiwire`), and appends it to your User `PATH`. Pin a specific release with `$env:FARADAI_WIRE_VERSION = "v0.1.3"`.
+The script enforces TLS 1.2, verifies the downloaded archive against `checksums.txt` (SHA-256), stops any running `faradaiwire` process before replacing the binary, installs `faradaiwire.exe` to `%LOCALAPPDATA%\Programs\faradaiwire` (`$env:LOCALAPPDATA\Programs\faradaiwire`), and appends it to your User `PATH`. Pin a specific release with `$env:FARADAI_WIRE_VERSION = "v0.1.8"`.
 
 ---
 
 ### 4. Direct Binary Download (GitHub Releases)
 
-Pre-compiled release archives (including `linux_amd64`, `linux_arm64`, `darwin_amd64`, `darwin_arm64`, and `windows_amd64`) with standalone executables and SHA-256 checksums:
+Pre-compiled release archives (`faradaiwire_<version>_<os>_<arch>.tar.gz` / `.zip`, including `linux_amd64`, `linux_arm64`, `darwin_amd64`, `darwin_arm64`, and `windows_amd64`) with standalone executables and SHA-256 checksums:
 
 1. Visit [GitHub Releases](https://github.com/FaradAiLab/FaradAiWire/releases).
-2. Download the archive matching your target architecture (e.g. `faradaiwire_darwin_arm64.tar.gz` or `faradaiwire_linux_arm64.tar.gz`).
+2. Download the archive matching your version and architecture (e.g. `faradaiwire_0.1.8_darwin_arm64.tar.gz` or `faradaiwire_0.1.8_linux_arm64.tar.gz`).
 3. Verify the checksum:
    ```bash
    shasum -a 256 -c checksums.txt
    ```
 4. Extract and place in your executable `PATH`:
    ```bash
-   tar -xzf faradaiwire_darwin_arm64.tar.gz
+   tar -xzf faradaiwire_0.1.8_darwin_arm64.tar.gz
    sudo mv faradaiwire /usr/local/bin/
    ```
 
@@ -105,7 +105,7 @@ make run
 > [!NOTE]
 > FaradAiWire embeds DuckDB for local, zero-egress audit analytics. Ensure `CGO_ENABLED=1` is active in your environment when invoking `go build`:
 > ```bash
-> CGO_ENABLED=1 go build -o bin/faradaiwire cmd/faradaiwire/main.go
+> CGO_ENABLED=1 go build -o bin/faradaiwire ./cmd/faradaiwire
 > ```
 
 ---
@@ -175,12 +175,16 @@ faradaiwire doctor
 ```
 
 ```text
-[✓] Configuration discovered at: /Users/username/.faradaiwire/config.yaml
-[✓] Ingress port 19410 is available
-[✓] Admin port 19415 is available
-[✓] Local DuckDB telemetry initialized
-[i] AI Guard Provider: Ollama detected at http://127.0.0.1:11434 (guard-qwen3guard ready)
-[✓] Gateway status: ALL CHECKS PASSED
+FaradAiWire Diagnostic Report (Doctor)
+==========================================
+[✓] Configuration: /Users/username/.faradaiwire/config.yaml
+[✓] Ingress Port :19410: Available
+[✓] Admin Port   :19415: Available
+[✓] Storage      : Writable at /Users/username/.faradaiwire
+------------------------------------------
+[✓] AI Guard     : ACTIVE (Qwen3Guard-0.6B via http://127.0.0.1:11434)
+    ↳ Model       : qwen3guard (mlx, 79.6% Benchmark Accuracy)
+==========================================
 ```
 
 ---

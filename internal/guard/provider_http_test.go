@@ -1520,3 +1520,87 @@ func TestHTTPProvider_SettingsCacheSLAAndSystemOneThreshold(t *testing.T) {
 		t.Fatalf("expected SystemOne exploit=0.40 to block when guard.threshold_score overridden to 0.30, got %s", res.Verdict)
 	}
 }
+
+func TestHTTPProvider_UpdateDiscoveryConfig_And_InstallerSetOllamaURL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("UpdateDiscoveryConfig updates BaseURL, cancels probe, resets mode/SLA, preserves explicit EndpointURL", func(t *testing.T) {
+		cfg := DefaultHTTPProviderConfig()
+		cfg.BaseURL = "http://127.0.0.1:11434"
+		cfg.ModelName = "hf.co/faradailab/guard-qwen3guard"
+		p := NewHTTPProvider(cfg, newMockClient(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "10.20.30.40:11434" {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{"message":{"content":"{\"verdict\":\"ALLOW\",\"risk_score\":0.1}"}}`))),
+			}, nil
+		}))
+
+		// 1. Model with empty EndpointURL inherits discovery URL changes
+		if err := p.Start(context.Background(), &Model{ID: "qwen3guard", RuntimeType: "ollama"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		waitProbe(p)
+
+		p.mu.Lock()
+		p.inferenceMode = "chat"
+		p.lastSuccessAt = time.Now()
+		p.mu.Unlock()
+
+		var updater DiscoveryUpdater = p
+		updater.UpdateDiscoveryConfig("http://10.20.30.40:11434", false)
+		waitProbe(p)
+
+		p.mu.RLock()
+		gotBase := p.cfg.BaseURL
+		gotOllama := p.cfg.UseOllamaAPI
+		gotLastSuccess := p.lastSuccessAt
+		p.mu.RUnlock()
+		if gotBase != "http://10.20.30.40:11434" {
+			t.Fatalf("expected BaseURL updated to http://10.20.30.40:11434, got %q", gotBase)
+		}
+		if !gotOllama {
+			t.Fatal("expected UseOllamaAPI preserved as true for RuntimeType=ollama")
+		}
+		if !gotLastSuccess.IsZero() {
+			t.Fatal("expected lastSuccessAt reset on discovery endpoint change")
+		}
+
+		// 2. Explicit EndpointURL must NOT be clobbered by discovery reload
+		if err := p.Start(context.Background(), &Model{
+			ID:          "custom-model",
+			RuntimeType: "docker",
+			EndpointURL: "http://127.0.0.1:8088",
+		}); err != nil {
+			t.Fatalf("Start explicit model: %v", err)
+		}
+		updater.UpdateDiscoveryConfig("http://10.20.30.40:11434", true)
+		p.mu.RLock()
+		gotExplicitBase := p.cfg.BaseURL
+		gotExplicitOllama := p.cfg.UseOllamaAPI
+		p.mu.RUnlock()
+		if gotExplicitBase != "http://127.0.0.1:8088" || gotExplicitOllama {
+			t.Fatalf("expected explicit model endpoint preserved, got BaseURL=%q UseOllamaAPI=%v", gotExplicitBase, gotExplicitOllama)
+		}
+		_ = p.Stop(context.Background())
+	})
+
+	t.Run("Installer SetOllamaURL updates concurrently safely", func(t *testing.T) {
+		inst := NewInstaller(InstallerConfig{BaseDir: t.TempDir()})
+		inst.SetOllamaURL("http://10.0.0.99:11434")
+		if got := inst.OllamaURL(); got != "http://10.0.0.99:11434" {
+			t.Fatalf("expected OllamaURL updated to http://10.0.0.99:11434, got %q", got)
+		}
+		inst.SetOllamaURL("")
+		if got := inst.OllamaURL(); got != "http://127.0.0.1:11434" {
+			t.Fatalf("expected empty SetOllamaURL to fall back to default, got %q", got)
+		}
+	})
+}

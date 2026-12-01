@@ -55,7 +55,7 @@ filters:
 | :--- | :--- | :--- |
 | `filters.prefill_block.enabled` | `true` | Adds the filter to the pipeline. When `false` the filter is not built at all. |
 
-The guard has no numeric thresholds. It can also be toggled at runtime from the Security Filters tab or by editing `config.yaml` (hot reload).
+The guard has no numeric thresholds. It can also be toggled at runtime from the Admin Console **Security Filters** / **Settings** controls (persisted in the DuckDB `system_settings` overlay under `filters.prefill_block`) or by editing `config.yaml` (hot reload).
 
 ## Error response
 

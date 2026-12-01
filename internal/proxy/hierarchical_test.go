@@ -392,11 +392,11 @@ func TestHierarchicalGatewayMultiplexer(t *testing.T) {
 	if rpcErrResp.Error == nil {
 		t.Fatalf("Expected JSON-RPC error, got nil: %s", string(failBody))
 	}
-	if rpcErrResp.Error.Code != -32001 {
-		t.Errorf("Expected JSON-RPC error code -32001, got %d", rpcErrResp.Error.Code)
+	if rpcErrResp.Error.Code != mcp.ErrInternalError {
+		t.Errorf("Expected JSON-RPC error code %d, got %d", mcp.ErrInternalError, rpcErrResp.Error.Code)
 	}
-	if !strings.Contains(rpcErrResp.Error.Message, "Upstream corporate gateway unreachable") {
-		t.Errorf("Expected message to contain 'Upstream corporate gateway unreachable', got '%s'", rpcErrResp.Error.Message)
+	if !strings.Contains(rpcErrResp.Error.Message, "Upstream MCP server unreachable") {
+		t.Errorf("Expected message to contain 'Upstream MCP server unreachable', got '%s'", rpcErrResp.Error.Message)
 	}
 
 	// Invariant: Gateway daemon did not crash, local tools still function properly

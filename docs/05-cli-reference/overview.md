@@ -1,52 +1,64 @@
 ---
 title: "CLI Command Reference Overview"
-description: "Command-line interface commands, global flags, and exit codes for FaradAiWire."
+description: "Command-line interface commands, configuration discovery, and exit codes for FaradAiWire."
 ---
 
 # CLI Command Reference Overview 💻
 
-The `faradaiwire` binary provides a comprehensive command-line interface for daemon execution, environment health diagnostics, static skill security auditing, and local AI Guard management.
+The `faradaiwire` binary provides subcommands for daemon execution, client bridge connectivity, IDE adoption, native export, credential recovery, static skill auditing, audit log integrity verification, and local AI Guard management.
 
 ---
 
 ## Command Summary
 
 ```text
-Usage: faradaiwire <command> [options]
+Usage: faradaiwire <command> [flags] [arguments]
 
-Commands:
-  run       Start the FaradAiWire PEP gateway daemon
-  connect   Register a downstream stdio or SSE MCP server in faradaiwire.yaml
-  adopt     Discover and securely wrap local MCP clients to route through FaradAiWire
-  export    Export a Security Profile's Tool Sources to native client MCP JSON (zero-leak placeholders)
-  doctor       Diagnose system health, port bindings, and discover local AI Guard inference engines
-  skill-audit  Perform static security analysis on agent skill directories or MCP packages
-  audit        Audit log tooling (`audit verify` checks tamper-evident integrity of DuckDB and JSONL audit stores)
-  token        Display or rotate (`--rotate`) the Bootstrap Master Key and one-click Admin Magic Link
-  guard        Inspect and manage local AI Guard models (list, status, install, uninstall)
-  version   Display version, git commit hash, and build architecture
+Core Commands:
+  run          Start the FaradAiWire security gateway proxy and admin console
+  connect      Spawn or attach a stdio-to-SSE/HTTP bridge session to the gateway
+  adopt        Discover and securely import client IDE configurations
+  export       Export a Security Profile's Tool Sources into native client MCP JSON
+  token        Display or rotate (--rotate) the active Bootstrap Master Key and Admin Magic Link
+
+Security & Policy:
+  guard        Manage neural guardrail models (list, status, install, uninstall)
+  skill-audit  Scan local directories or remote Git repositories for security threats
+  audit        Audit log tooling (audit verify checks DuckDB & JSONL hash chains)
+
+Diagnostics:
+  doctor       Inspect environment, configuration, ports, and neural engines
+  version      Print the FaradAiWire binary version information
 ```
+
+### Detailed Subcommand Pages
+- [`faradaiwire run`](/docs/wire/05-cli-reference/run/)
+- [`faradaiwire connect`](/docs/wire/05-cli-reference/connect/)
+- [`faradaiwire adopt`](/docs/wire/05-cli-reference/adopt/)
+- [`faradaiwire export`](/docs/wire/05-cli-reference/export/)
+- [`faradaiwire token`](/docs/wire/05-cli-reference/token/)
+- [`faradaiwire doctor`](/docs/wire/05-cli-reference/doctor/)
+- [`faradaiwire skill-audit`](/docs/wire/05-cli-reference/audit/)
+- [`faradaiwire audit verify`](/docs/wire/05-cli-reference/audit-verify/)
+- [`faradaiwire guard`](/docs/wire/05-cli-reference/guard/)
+- [`faradaiwire version`](/docs/wire/05-cli-reference/version/)
 
 ---
 
 ## Configuration Auto-Discovery
 
-All commands accept an optional `--config <path>` flag. When omitted, FaradAiWire searches standard discovery locations in order:
+Config-aware commands (`run`, `adopt`, `export`, `token`, `doctor`, `audit verify`, `guard`) accept `-config <path>` / `--config <path>` (`connect`, `skill-audit`, and `version` do not take `--config`). When omitted, FaradAiWire searches:
 1. `./config.yaml` (Current working directory)
-2. `~/.faradaiwire/config.yaml` (User home directory)
-3. `/etc/faradaiwire/config.yaml` (System configuration directory on Linux)
+2. `$FARADAI_WIRE_HOME/config.yaml` (Defaults to `~/.faradaiwire/config.yaml`)
 
-If no configuration file is found, FaradAiWire automatically initializes `~/.faradaiwire/config.yaml` with production-safe offline defaults.
+On `faradaiwire run`, if neither file exists, FaradAiWire initializes `$FARADAI_WIRE_HOME/config.yaml` with secure defaults.
 
 ---
 
 ## Exit Codes
 
-FaradAiWire conforms to standard UNIX exit code conventions:
-
 | Exit Code | Meaning | Example Scenario |
 | :--- | :--- | :--- |
-| **`0`** | **Success** | Clean shutdown, health checks passed, or audit reported no threats. |
-| **`1`** | **Fatal Error** | Configuration parse error, port conflict, or database permission failure. |
-| **`2`** | **Security Violation** | `skill-audit` command detected a high-risk security issue (e.g. reverse shell or token harvesting). |
-
+| **`0`** | **Success** | Clean shutdown, diagnostics passed, `skill-audit` clean, or `audit verify` passed. |
+| **`1`** | **Error** | Invalid flags, YAML parse error, port conflict, tampered audit chain, or storage error. |
+| **`2`** | **Policy / Lock Condition** | `skill-audit` detected threat signatures, or `audit verify` found DuckDB locked by a running daemon. |

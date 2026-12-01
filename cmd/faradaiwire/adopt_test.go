@@ -882,3 +882,98 @@ func TestExecuteAdopt_RefusesWhenConfigYAMLDisablesStdio(t *testing.T) {
 		t.Fatalf("expected allow_stdio=false rejection message, got:\n%s", out.String())
 	}
 }
+
+func TestExecuteAdopt_CustomAgentsDirSandbox_HomeExpansion_And_DuckDBFallback(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("FARADAI_WIRE_HOME", filepath.Join(homeDir, ".faradaiwire"))
+	t.Setenv("FARADAI_WIRE_ALLOW_STDIO", "")
+
+	// Seed ~/.faradaiwire/config.yaml with custom schemas_dir to test sandbox isolation
+	defaultHome := filepath.Join(homeDir, ".faradaiwire")
+	hostSchemas := filepath.Join(homeDir, "host-schemas")
+	if err := os.MkdirAll(defaultHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hostSchemas, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(defaultHome, "config.yaml"), []byte("filters:\n  schema_validation:\n    schemas_dir: "+hostSchemas+"\n"), 0600)
+	_ = os.WriteFile(filepath.Join(hostSchemas, "antigravity_codegraph_696cf8__explore.json"), []byte(`{"type":"object"}`), 0600)
+
+	// 1. Custom --agents-dir with tilde expansion stays sandboxed under <home>/sandbox and uses <parent>/wire.duckdb
+	// Seed a legacy protocol file in <home>/sandbox/protocols
+	sandboxRoot := filepath.Join(homeDir, "sandbox")
+	sandboxProtocols := filepath.Join(sandboxRoot, "protocols")
+	sandboxAgents := filepath.Join(sandboxRoot, "agents")
+	sandboxBackups := filepath.Join(sandboxRoot, "backups")
+	if err := os.MkdirAll(sandboxProtocols, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sandboxAgents, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sandboxProtocols, "antigravity_codegraph_696cf8.json"), []byte(`{"id":"antigravity_codegraph_696cf8","name":"codegraph (antigravity)","type":"stdio","command":"codegraph","url_or_command":"codegraph"}`), 0600)
+
+	cfgFile := filepath.Join(sandboxRoot, "cursor.json")
+	_ = os.WriteFile(cfgFile, []byte(`{"mcpServers":{}}`), 0600)
+	adoptAdapter := &mockClientAdapter{
+		id:          mcpconfig.ClientCursor,
+		displayName: "Cursor",
+		cfgPath:     cfgFile,
+		detected:    true,
+		servers: []mcpconfig.DiscoveredServer{
+			{ClientID: mcpconfig.ClientCursor, ClientName: "Cursor", Name: "sbx-tool", Command: "echo"},
+		},
+	}
+	var out bytes.Buffer
+	code := executeAdoptWithAdapters(adoptOptions{
+		yes:          true,
+		backupDir:    "~/sandbox/backups",
+		protocolsDir: "~/sandbox/protocols",
+		agentsDir:    "~/sandbox/agents",
+	}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{adoptAdapter})
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d; output:\n%s", code, out.String())
+	}
+
+	// Host schemas_dir must NOT have been touched/migrated!
+	if _, err := os.Stat(filepath.Join(hostSchemas, "antigravity_codegraph_696cf8__explore.json")); err != nil {
+		t.Fatalf("custom --agents-dir escaped into host schemas_dir and modified %s: %v", hostSchemas, err)
+	}
+	// Literal "./~" directory must NOT have been created in CWD!
+	if _, err := os.Stat("~"); err == nil {
+		t.Fatalf("expected ~/ paths to expand rather than creating literal '~' directory")
+	}
+	// Default custom DB path should be <parent>/wire.duckdb (NOT data/wire.duckdb when legacy doesn't exist)
+	if _, err := os.Stat(filepath.Join(sandboxBackups)); err != nil {
+		t.Fatalf("expected expanded backup dir at %s: %v", sandboxBackups, err)
+	}
+	if _, err := os.Stat(filepath.Join(sandboxRoot, "wire.duckdb")); err != nil {
+		t.Fatalf("expected canonical custom wire.duckdb at %s: %v", filepath.Join(sandboxRoot, "wire.duckdb"), err)
+	}
+	if _, err := os.Stat(filepath.Join(sandboxRoot, "data", "wire.duckdb")); !os.IsNotExist(err) {
+		t.Fatalf("did not expect legacy data/wire.duckdb to be created when absent")
+	}
+
+	// 2. When <parent>/data/wire.duckdb already exists (and <parent>/wire.duckdb does not), fallback uses data/wire.duckdb
+	legacyRoot := filepath.Join(t.TempDir(), "legacy-box")
+	if err := os.MkdirAll(filepath.Join(legacyRoot, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacyDB := filepath.Join(legacyRoot, "data", "wire.duckdb")
+	if err := os.WriteFile(legacyDB, []byte{}, 0600); err != nil { // note: let duckdb initialize it instead
+		t.Fatal(err)
+	}
+	_ = os.Remove(legacyDB)
+	mgr, err := duckdb.NewManager(duckdb.Config{DBPath: legacyDB})
+	if err != nil {
+		t.Fatalf("create legacy wire.duckdb: %v", err)
+	}
+	_ = mgr.Close()
+
+	if got := resolveCustomAdoptDBPath(filepath.Join(legacyRoot, "agents")); got != legacyDB {
+		t.Fatalf("expected legacy fallback DB path %q, got %q", legacyDB, got)
+	}
+}

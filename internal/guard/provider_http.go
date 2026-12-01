@@ -187,6 +187,12 @@ func NewHTTPProvider(cfg HTTPProviderConfig, httpClient ...*http.Client) *HTTPPr
 	}
 }
 
+// DiscoveryUpdater is an optional interface implemented by guard managers that support
+// live discovery endpoint updates during configuration hot-reloads.
+type DiscoveryUpdater interface {
+	UpdateDiscoveryConfig(baseURL string, useOllamaAPI bool)
+}
+
 func (p *HTTPProvider) cancelActiveProbeLocked() {
 	if p.probeCancel != nil {
 		p.probeCancel()
@@ -256,6 +262,48 @@ func (p *HTTPProvider) StartScript(ctx context.Context, scriptPath string, model
 	}
 	p.inferenceMode = "" // Reset mode on new script/model
 	return nil
+}
+
+// UpdateDiscoveryConfig updates the fallback discovery endpoint when no explicit model EndpointURL is bound.
+// If the effective endpoint changes, it cancels in-flight probes, resets cached mode and SLA state,
+// and triggers a fresh capability probe when running.
+func (p *HTTPProvider) UpdateDiscoveryConfig(baseURL string, useOllamaAPI bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.model != nil && p.model.EndpointURL != "" {
+		return
+	}
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return
+	}
+	if p.model != nil {
+		if p.model.RuntimeType == "ollama" {
+			useOllamaAPI = true
+		} else if p.model.RuntimeType == "docker" {
+			useOllamaAPI = false
+		}
+	}
+	if p.cfg.BaseURL == trimmed && p.cfg.UseOllamaAPI == useOllamaAPI {
+		return
+	}
+
+	p.cancelActiveProbeLocked()
+	p.cfg.BaseURL = trimmed
+	p.cfg.UseOllamaAPI = useOllamaAPI
+	p.inferenceMode = ""
+	p.lastSuccessAt = time.Time{}
+
+	useOllama := p.cfg.UseOllamaAPI || strings.Contains(p.cfg.BaseURL, "11434")
+	isDecisionModel := p.model != nil && p.model.Paradigm == ModelParadigmDecisionModel
+	if p.running && useOllama && p.cfg.ModelName != "" && !isDecisionModel {
+		probeCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		p.probeCancel = cancel
+		p.probeDone = done
+		go p.probeCapability(probeCtx, p.probeEpoch, done)
+	}
 }
 
 // Stop shuts down the provider and marks status stopped.

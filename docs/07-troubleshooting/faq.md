@@ -13,7 +13,7 @@ For typical tool invocations evaluating fast-path rules (Prefill block, Rate Lim
 ---
 
 ### Do I need a GPU to run FaradAiWire?
-**No.** FaradAiWire's core engine, regex DLP, schema pinning, and loop protectors are written in compiled Go machine code and require minimal CPU and $<30\text{ MB}$ of RAM. If you choose to enable the optional Deep-Path AI Guard, lightweight models like `qwen3guard` or `prompt-guard` execute with sub-20ms latency on modern CPUs and Apple Silicon (M1/M2/M3/M4) unified memory without requiring dedicated discrete NVIDIA GPUs.
+**No.** FaradAiWire's core engine, regex DLP, schema pinning, and loop protectors are written in compiled Go machine code and require minimal CPU and $<30\text{ MB}$ of RAM. If you choose to enable the optional Deep-Path AI Guard, lightweight models like `qwen3guard` or `laya-mlx` execute with sub-25ms latency on modern CPUs and Apple Silicon (M1/M2/M3/M4) unified memory without requiring dedicated discrete NVIDIA GPUs.
 
 ---
 
@@ -21,7 +21,7 @@ For typical tool invocations evaluating fast-path rules (Prefill block, Rate Lim
 **Absolutely not.** The open-source FaradAiWire Core binary operates under a strict **Zero-Egress Guarantee**:
 - All regex pattern matching is performed in local memory.
 - AI Guard inference runs on your machine via Ollama or local FaradAiGuard Docker sidecars.
-- Audit logs and analytics are stored in local files (`logs/faradai_audit.jsonl` and `~/.faradaiwire/telemetry.duckdb`).
+- Audit logs and analytics are stored in local files (`~/.faradaiwire/logs/faradai_audit.jsonl` and `~/.faradaiwire/wire.duckdb`).
 - Zero bytes of prompts, parameters, or metadata are ever transmitted across the internet.
 
 ---
@@ -32,7 +32,7 @@ Over 95% of developer MCP tools (e.g. filesystem access, git, sqlite, local scri
 ---
 
 ### Can I run FaradAiWire in containerized environments?
-Yes. If you are deploying in headless Linux environments or container clusters, you can build the container from `Dockerfile` and bind listeners with `faradaiwire run --host 0.0.0.0`.
+Yes. Deploy with `deploy/docker/docker-compose.yml` (`FARADAI_WIRE_ALLOW_STDIO=false`, which fronts Remote SSE / Streamable HTTP MCP upstreams and disables local `stdio` subprocesses) and bind listeners with `faradaiwire run --host 0.0.0.0`. Recover your Bootstrap Master Key via `docker exec -it faradaiwire faradaiwire token`.
 
 ---
 

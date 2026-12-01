@@ -669,7 +669,7 @@ func migrateSchemasDir(schemasDir string, lowerIDMap map[string]string) error {
 			continue
 		}
 		if entry.Name() == "mcp_tools.json" {
-			// Rewrite top-level tool keys inside mcp_tools.json if present
+			// Rewrite tool names (array format) or top-level keys (map format) inside mcp_tools.json
 			p, pErr := pathguard.ResolveSandboxedPath(schemasDir, "mcp_tools.json")
 			if pErr != nil {
 				errs = append(errs, pErr)
@@ -682,24 +682,8 @@ func migrateSchemasDir(schemasDir string, lowerIDMap map[string]string) error {
 				}
 				continue
 			}
-			var m map[string]json.RawMessage
-			if json.Unmarshal(raw, &m) != nil || len(m) == 0 {
-				continue
-			}
-			changed := false
-			nm := make(map[string]json.RawMessage, len(m))
-			for k, v := range m {
-				rk, c := rewriteToolNameWithMap(k, lowerIDMap)
-				if c && rk != k {
-					changed = true
-				}
-				nm[rk] = v
-			}
-			if changed {
-				out, mErr := json.MarshalIndent(nm, "", "  ")
-				if mErr != nil {
-					errs = append(errs, mErr)
-				} else if wErr := atomicWriteFile(p, out, 0600); wErr != nil {
+			if out, changed := migrateMCPToolsJSON(raw, lowerIDMap); changed {
+				if wErr := atomicWriteFile(p, out, 0600); wErr != nil {
 					errs = append(errs, wErr)
 				}
 			}
@@ -726,6 +710,113 @@ func migrateSchemasDir(schemasDir string, lowerIDMap map[string]string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+type mcpToolsDedupWinner struct {
+	idx       int
+	canonical bool
+}
+
+func migrateMCPToolsJSON(data []byte, lowerIDMap map[string]string) ([]byte, bool) {
+	var arr []json.RawMessage
+	if json.Unmarshal(data, &arr) == nil {
+		winners := make(map[string]mcpToolsDedupWinner, len(arr))
+		keys := make([]string, len(arr))
+		hasKey := make([]bool, len(arr))
+		serialized := make([]json.RawMessage, len(arr))
+		changed := false
+
+		for i, rawElem := range arr {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(rawElem, &obj) != nil || obj == nil {
+				serialized[i] = rawElem
+				continue
+			}
+			rawName, ok := obj["name"]
+			if !ok {
+				serialized[i] = rawElem
+				continue
+			}
+			var toolName string
+			if json.Unmarshal(rawName, &toolName) != nil {
+				serialized[i] = rawElem
+				continue
+			}
+
+			rk, rewritten := rewriteToolNameWithMap(toolName, lowerIDMap)
+			canonical := !rewritten
+			lowerKey := strings.ToLower(rk)
+			keys[i] = lowerKey
+			hasKey[i] = true
+
+			if rewritten && rk != toolName {
+				if encodedName, mErr := json.Marshal(rk); mErr == nil {
+					obj["name"] = encodedName
+					if updatedElem, mObjErr := json.Marshal(obj); mObjErr == nil {
+						serialized[i] = updatedElem
+					} else {
+						serialized[i] = rawElem
+					}
+					changed = true
+				} else {
+					serialized[i] = rawElem
+				}
+			} else {
+				serialized[i] = rawElem
+			}
+
+			prev, exists := winners[lowerKey]
+			if !exists {
+				winners[lowerKey] = mcpToolsDedupWinner{idx: i, canonical: canonical}
+			} else {
+				changed = true
+				if canonical && !prev.canonical {
+					winners[lowerKey] = mcpToolsDedupWinner{idx: i, canonical: true}
+				}
+			}
+		}
+
+		if !changed {
+			return nil, false
+		}
+
+		outArr := make([]json.RawMessage, 0, len(arr))
+		for i := range arr {
+			if !hasKey[i] || winners[keys[i]].idx == i {
+				outArr = append(outArr, serialized[i])
+			}
+		}
+		outBytes, err := json.MarshalIndent(outArr, "", "  ")
+		if err != nil {
+			return nil, false
+		}
+		return append(outBytes, '\n'), true
+	}
+
+	var m map[string]json.RawMessage
+	if json.Unmarshal(data, &m) == nil && len(m) > 0 {
+		changed := false
+		newMap := make(map[string]json.RawMessage, len(m))
+		for k, v := range m {
+			rk, c := rewriteToolNameWithMap(k, lowerIDMap)
+			if c && rk != k {
+				changed = true
+			}
+			if _, exists := newMap[rk]; !exists || !c {
+				newMap[rk] = v
+			}
+		}
+		if !changed {
+			return nil, false
+		}
+		outBytes, err := json.MarshalIndent(newMap, "", "  ")
+		if err != nil {
+			return nil, false
+		}
+		return append(outBytes, '\n'), true
+	}
+
+	return nil, false
 }
 
 func collectProtocolRefsFromConfig(cfgPath string, refs map[string]bool) {

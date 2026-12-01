@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
+	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -148,10 +150,52 @@ func (f *Forwarder) DeleteSessionBackendPath(sessionID string) {
 }
 
 func redactURLQueryForLog(rawURL string) string {
+	if parsed, err := url.Parse(rawURL); err == nil {
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		return parsed.Redacted()
+	}
 	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
 		return rawURL[:idx]
 	}
 	return rawURL
+}
+
+func parseSafeHTTPTarget(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if scheme := strings.ToLower(parsed.Scheme); scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: '%s'", transport.ErrSchemeNotAllowed, parsed.Scheme)
+	}
+	return parsed, nil
+}
+
+func (f *Forwarder) respondForwardFailure(
+	w http.ResponseWriter,
+	userCtx context.Context,
+	clientSessionID string,
+	reqID interface{},
+	filterName, decision string,
+	errCode int,
+	errMsg string,
+	notifStatus int,
+) {
+	if decision == filter.DecisionBlocked {
+		metrics.Default().ObserveRequest(filter.DecisionBlocked, filter.AuditPhaseResponse, filterName, "")
+	}
+	if reqID != nil {
+		errResp := mcp.NewErrorResponse(reqID, errCode, errMsg, nil)
+		respBytes, _ := json.Marshal(errResp)
+		f.logUpstreamFailure(userCtx, clientSessionID, reqID, filterName, decision, errCode, errMsg, respBytes)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(respBytes)
+		return
+	}
+	f.logUpstreamFailure(userCtx, clientSessionID, nil, filterName, decision, errCode, errMsg, nil)
+	http.Error(w, errMsg, notifStatus)
 }
 
 // SessionBackendPath returns the backend message path for the given session ID,
@@ -181,18 +225,19 @@ func (f *Forwarder) ForwardMessage(
 	reqID interface{},
 	authToken string,
 ) {
-	backendBase, err := url.Parse(targetURL)
+	backendBase, err := parseSafeHTTPTarget(targetURL)
 	if err != nil {
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32001, fmt.Sprintf("Upstream corporate gateway unreachable: invalid target URL: %v", err), nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errResp.Error.Message, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
+		if errors.Is(err, transport.ErrSSRFBlocked) {
+			errMsg := fmt.Sprintf("Outbound request blocked by SSRF egress policy: %v", err)
+			slog.WarnContext(r.Context(), "Outbound request blocked by SSRF egress policy",
+				slog.String("target_url", redactURLQueryForLog(targetURL)),
+				slog.String("error", err.Error()),
+			)
+			f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "ssrf_guard", filter.DecisionBlocked, mcp.ErrSSRFBlocked, errMsg, http.StatusForbidden)
 			return
 		}
-		http.Error(w, "Invalid target URL: "+err.Error(), http.StatusInternalServerError)
+		errMsg := fmt.Sprintf("Upstream MCP server unreachable: invalid target URL: %v", err)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusInternalServerError)
 		return
 	}
 
@@ -209,16 +254,9 @@ func (f *Forwarder) ForwardMessage(
 
 	backReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, backendMessageURL, bytes.NewBuffer(body))
 	if err != nil {
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32001, fmt.Sprintf("Upstream corporate gateway unreachable: %v", err), nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errResp.Error.Message, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		safeErr := redactURLError(err)
+		errMsg := fmt.Sprintf("Upstream MCP server unreachable: %v", safeErr)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusInternalServerError)
 		return
 	}
 
@@ -255,20 +293,22 @@ func (f *Forwarder) ForwardMessage(
 	resp, err := client.Do(backReq)
 	metrics.Default().ObserveUpstreamDuration("sse", time.Since(upStart))
 	if err != nil {
-		slog.WarnContext(r.Context(), "Upstream corporate gateway unreachable",
-			slog.String("target_url", logURL),
-			slog.String("error", err.Error()),
-		)
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32001, fmt.Sprintf("Upstream corporate gateway unreachable: %v", err), nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errResp.Error.Message, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
+		safeErr := redactURLError(err)
+		if errors.Is(safeErr, transport.ErrSSRFBlocked) {
+			slog.WarnContext(r.Context(), "Outbound request blocked by SSRF egress policy",
+				slog.String("target_url", logURL),
+				slog.String("error", safeErr.Error()),
+			)
+			errMsg := fmt.Sprintf("Outbound request blocked by SSRF egress policy: %v", safeErr)
+			f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "ssrf_guard", filter.DecisionBlocked, mcp.ErrSSRFBlocked, errMsg, http.StatusForbidden)
 			return
 		}
-		http.Error(w, "Failed to connect to backend MCP: "+err.Error(), http.StatusBadGateway)
+		slog.WarnContext(r.Context(), "Upstream MCP server unreachable",
+			slog.String("target_url", logURL),
+			slog.String("error", safeErr.Error()),
+		)
+		errMsg := fmt.Sprintf("Upstream MCP server unreachable: %v", safeErr)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -276,16 +316,9 @@ func (f *Forwarder) ForwardMessage(
 	maxUpstreamBytes := f.getMaxPayloadBytes()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBytes+1))
 	if err != nil {
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32001, fmt.Sprintf("Upstream corporate gateway unreachable: read response error: %v", err), nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errResp.Error.Message, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
-			return
-		}
-		http.Error(w, "Failed to read backend response: "+err.Error(), http.StatusInternalServerError)
+		safeErr := redactURLError(err)
+		errMsg := fmt.Sprintf("Upstream MCP server unreachable: read response error: %v", safeErr)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusInternalServerError)
 		return
 	}
 
@@ -296,32 +329,35 @@ func (f *Forwarder) ForwardMessage(
 			slog.Int64("max_allowed", maxUpstreamBytes),
 		)
 		errMsg := fmt.Sprintf("upstream response exceeds %dMB limit", maxUpstreamBytes/(1024*1024))
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32603, errMsg, nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errMsg, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
-			return
-		}
-		http.Error(w, errMsg, http.StatusInternalServerError)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusInternalServerError)
 		return
 	}
 
-	if resp.StatusCode >= 500 && !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
-		if reqID != nil {
-			errResp := mcp.NewErrorResponse(reqID, -32001, fmt.Sprintf("Upstream corporate gateway unreachable: backend returned HTTP %d: %s", resp.StatusCode, string(respBody)), nil)
-			respBytes, _ := json.Marshal(errResp)
-			f.logUpstreamFailure(userCtx, clientSessionID, reqID, errResp.Error.Message, respBytes)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
-			return
+	const max5xxBodyPreview = 512
+	isJSONResp := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json")
+	if resp.StatusCode >= 500 && !isJSONResp && reqID != nil {
+		snippet := respBody
+		truncatedSuffix := ""
+		if len(snippet) > max5xxBodyPreview {
+			snippet = snippet[:max5xxBodyPreview]
+			truncatedSuffix = "...(truncated)"
 		}
+		errMsg := fmt.Sprintf("Upstream MCP server unreachable: backend returned HTTP %d: %s%s", resp.StatusCode, string(snippet), truncatedSuffix)
+		f.respondForwardFailure(w, userCtx, clientSessionID, reqID, "forwarder", filter.DecisionError, mcp.ErrInternalError, errMsg, http.StatusBadGateway)
+		return
 	}
 
-	if len(respBody) > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 && strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		lookupID := reqID
+		if lookupID == nil && len(respBody) > 0 && isJSONResp {
+			if _, jr, isRequest, parseErr := mcp.ParseMessage(respBody); parseErr == nil && !isRequest && jr != nil && jr.ID != nil {
+				lookupID = jr.ID
+			}
+		}
+		f.logUpstreamFailure(userCtx, clientSessionID, lookupID, "forwarder", filter.DecisionError, mcp.ErrInternalError, fmt.Sprintf("Upstream MCP server returned HTTP %d", resp.StatusCode), respBody)
+	}
+
+	if len(respBody) > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 && isJSONResp {
 		_, jsonResp, isRequest, parseErr := mcp.ParseMessage(respBody)
 		if parseErr == nil && !isRequest && jsonResp != nil {
 			var (
@@ -384,9 +420,14 @@ func (f *Forwarder) ForwardDirectSSE(
 	targetURLStr string,
 	onEndpoint func(sessionID, path string),
 ) {
-	backendURL, err := url.Parse(targetURLStr)
+	backendURL, err := parseSafeHTTPTarget(targetURLStr)
 	if err != nil {
-		http.Error(w, "Invalid target URL: "+err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, transport.ErrSSRFBlocked) {
+			metrics.Default().ObserveRequest(filter.DecisionBlocked, filter.AuditPhaseResponse, "ssrf_guard", "")
+			http.Error(w, "Outbound request blocked by SSRF egress policy", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "Invalid target URL", http.StatusInternalServerError)
 		return
 	}
 
@@ -425,7 +466,16 @@ func (f *Forwarder) ForwardDirectSSE(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		http.Error(w, "Failed to connect to backend MCP server: "+err.Error(), http.StatusBadGateway)
+		safeErr := redactURLError(err)
+		if errors.Is(safeErr, transport.ErrSSRFBlocked) {
+			metrics.Default().ObserveRequest(filter.DecisionBlocked, filter.AuditPhaseResponse, "ssrf_guard", "")
+			slog.WarnContext(r.Context(), "Direct SSE upstream blocked by SSRF egress policy", slog.String("error", safeErr.Error()))
+			http.Error(w, "Outbound request blocked by SSRF egress policy", http.StatusForbidden)
+			return
+		}
+		// Detailed dial errors (resolved internal IP:port) stay in server logs only.
+		slog.WarnContext(r.Context(), "Direct SSE upstream unreachable", slog.String("error", safeErr.Error()))
+		http.Error(w, "Upstream MCP server unreachable", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -581,7 +631,7 @@ func (f *Forwarder) ProcessOutgoingMessage(data, clientSessionID, targetURL stri
 	return string(respBytes)
 }
 
-func (f *Forwarder) logUpstreamFailure(ctx context.Context, clientSessionID string, reqID any, errMsg string, respBytes []byte) {
+func (f *Forwarder) logUpstreamFailure(ctx context.Context, clientSessionID string, reqID any, filterName, decision string, errCode int, errMsg string, respBytes []byte) {
 	f.mu.RLock()
 	pipeline := f.pipeline
 	cStore := f.correlationStore
@@ -619,7 +669,13 @@ func (f *Forwarder) logUpstreamFailure(ctx context.Context, clientSessionID stri
 	if invocationID == "" {
 		return
 	}
-	pipeline.EmitResponseFailure(ctx, invocationID, traceID, agentName, toolName, "forwarder", filter.DecisionError, errMsg, respBytes)
+	if filterName == "" {
+		filterName = "forwarder"
+	}
+	if decision == "" {
+		decision = filter.DecisionError
+	}
+	pipeline.EmitResponseFailure(ctx, invocationID, traceID, agentName, toolName, filterName, decision, errMsg, respBytes, errCode)
 }
 
 func extractQueryString(urlStr string) string {

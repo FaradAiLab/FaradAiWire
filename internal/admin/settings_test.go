@@ -863,10 +863,16 @@ func TestAgents_MaskSecrets_HydrateEnvOnPUT_AndArchivePerms(t *testing.T) {
 }
 
 func BenchmarkHandleStatus(b *testing.B) {
+	rlDisabled := false
 	cfg := &config.Config{
 		ListenHost: "127.0.0.1",
 		ListenPort: 8090,
 		AdminPort:  8095,
+		Security: config.SecurityConfig{
+			RateLimiting: config.HTTPRateLimitConfig{
+				Enabled: &rlDisabled,
+			},
+		},
 	}
 	server := NewAdminServer(AdminDependencies{Config: cfg})
 	handler := server.Handler()
@@ -1039,5 +1045,71 @@ func TestAdminServer_UpdateSettings_GuardColdTimeoutInvariant(t *testing.T) {
 	}
 	if _, exists, _ := store.Get(context.Background(), "guard.timeout_ms"); exists {
 		t.Fatal("expected rejected cross-field payload not to persist guard.timeout_ms")
+	}
+}
+
+func TestAdminServer_RateLimiting_DefaultEnabled_And_AssetsExempt(t *testing.T) {
+	t.Parallel()
+
+	// 1. Omitted Enabled defaults to true
+	cfgOmitted := &config.Config{
+		Security: config.SecurityConfig{
+			RateLimiting: config.HTTPRateLimitConfig{
+				Rate:  1.0,
+				Burst: 2,
+			},
+		},
+	}
+	srv := NewAdminServer(AdminDependencies{Config: cfgOmitted})
+	h := srv.Handler()
+	clientIP := "198.51.100.88:5555"
+
+	for i := 1; i <= 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+		req.RemoteAddr = clientIP
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 within burst on attempt %d, got %d", i, rec.Code)
+		}
+	}
+
+	reqLimited := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	reqLimited.RemoteAddr = clientIP
+	recLimited := httptest.NewRecorder()
+	h.ServeHTTP(recLimited, reqLimited)
+	if recLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when Enabled is nil and burst exceeded, got %d", recLimited.Code)
+	}
+
+	// Static assets must remain exempt from Admin rate limiting even after burst exhaustion
+	reqAsset := httptest.NewRequest(http.MethodGet, "/admin/assets/nonexistent.js", nil)
+	reqAsset.RemoteAddr = clientIP
+	recAsset := httptest.NewRecorder()
+	h.ServeHTTP(recAsset, reqAsset)
+	if recAsset.Code == http.StatusTooManyRequests {
+		t.Fatalf("expected /admin/assets/* to be exempt from rate limiting, got 429")
+	}
+
+	// 2. Explicit Enabled=false disables rate limiting
+	disabled := false
+	cfgDisabled := &config.Config{
+		Security: config.SecurityConfig{
+			RateLimiting: config.HTTPRateLimitConfig{
+				Enabled: &disabled,
+				Rate:    1.0,
+				Burst:   1,
+			},
+		},
+	}
+	hDisabled := NewAdminServer(AdminDependencies{Config: cfgDisabled}).Handler()
+	for i := 1; i <= 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+		req.RemoteAddr = clientIP
+		rec := httptest.NewRecorder()
+		hDisabled.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 when rate limiting disabled on attempt %d, got %d", i, rec.Code)
+		}
 	}
 }

@@ -214,3 +214,47 @@ func TestSSEProxy_CanonicalPathRouting_And_LegacyQueryRejection(t *testing.T) {
 		t.Fatalf("expected AGENT_ACCESS_DENIED when key scoped to dev-profile requests /sse/prod-profile, got %v", errForbidden)
 	}
 }
+
+func TestSSEProxy_IngressRateLimiting_OmittedEnabledDefaultsTrueAndExemptsHealth(t *testing.T) {
+	// Enabled is nil (omitted), small burst=2 to verify limiting is active by default
+	secCfg := config.SecurityConfig{
+		RateLimiting: config.HTTPRateLimitConfig{
+			Rate:  1.0,
+			Burst: 2,
+		},
+	}
+
+	proxy := NewSSEProxy(0, "http://127.0.0.1:9999", filter.NewPipeline(nil), nil, nil, secCfg)
+	handler := proxy.Handler()
+	clientIP := "198.51.100.77:12345"
+
+	for i := 1; i <= 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+		req.RemoteAddr = clientIP
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("request %d within burst unexpectedly limited", i)
+		}
+	}
+
+	// 3rd request exceeds burst -> must be 429 even though Enabled was nil
+	reqLimited := httptest.NewRequest(http.MethodPost, "/message", strings.NewReader(`{}`))
+	reqLimited.RemoteAddr = clientIP
+	recLimited := httptest.NewRecorder()
+	handler.ServeHTTP(recLimited, reqLimited)
+	if recLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when Enabled is nil and burst exceeded, got %d", recLimited.Code)
+	}
+
+	// /health GET and HEAD must remain exempt even after burst is exhausted
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		reqHealth := httptest.NewRequest(method, "/health", nil)
+		reqHealth.RemoteAddr = clientIP
+		recHealth := httptest.NewRecorder()
+		handler.ServeHTTP(recHealth, reqHealth)
+		if recHealth.Code != http.StatusOK {
+			t.Fatalf("expected %s /health to return 200 despite exhausted rate limit, got %d", method, recHealth.Code)
+		}
+	}
+}

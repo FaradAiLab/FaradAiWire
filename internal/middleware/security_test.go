@@ -77,8 +77,8 @@ func TestSecurityHeaders_CORSAllowedOrigin(t *testing.T) {
 	if got := res.Header.Get("Access-Control-Allow-Headers"); got != "Content-Type, Authorization, X-Trace-ID, Mcp-Session-Id, Accept, Origin" {
 		t.Errorf("unexpected Access-Control-Allow-Headers: %q", got)
 	}
-	if got := res.Header.Get("Access-Control-Expose-Headers"); got != "Mcp-Session-Id" {
-		t.Errorf("expected Access-Control-Expose-Headers: Mcp-Session-Id, got %q", got)
+	if got := res.Header.Get("Access-Control-Expose-Headers"); got != "Mcp-Session-Id, Retry-After" {
+		t.Errorf("expected Access-Control-Expose-Headers: Mcp-Session-Id, Retry-After, got %q", got)
 	}
 }
 

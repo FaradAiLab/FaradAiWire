@@ -1,6 +1,6 @@
-import React, { useState, useCallback } from 'react'
+import React, { useState, useCallback, useEffect } from 'react'
 import { Lock, KeyRound, Eye, EyeOff, Terminal, Copy, Check, AlertTriangle, Shield } from 'lucide-react'
-import { api } from '../api'
+import { api, ProbeError } from '../api'
 import { Button } from './ui/Button'
 
 export interface AuthGateModalProps {
@@ -16,7 +16,16 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
   const [showToken, setShowToken] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [retryAfterSec, setRetryAfterSec] = useState<number>(0)
   const [copiedCmd, setCopiedCmd] = useState<'docker' | 'local' | null>(null)
+
+  useEffect(() => {
+    if (retryAfterSec <= 0) return
+    const timer = window.setInterval(() => {
+      setRetryAfterSec((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [retryAfterSec])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -29,10 +38,14 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
     try {
       setSubmitting(true)
       setError(null)
+      setRetryAfterSec(0)
       await api.loginAdminSession(clean)
       setToken('')
       onAuthenticated()
     } catch (err: unknown) {
+      if (err instanceof ProbeError && err.retryAfterSec && err.retryAfterSec > 0) {
+        setRetryAfterSec(err.retryAfterSec)
+      }
       const msg = err instanceof Error ? err.message : String(err)
       setError(msg || 'Authentication failed. Ensure you are using an Admin-role API key.')
     } finally {
@@ -74,10 +87,22 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {error && (
-            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs flex items-start gap-2">
+          {(error || retryAfterSec > 0) && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              aria-atomic="true"
+              className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs flex items-start gap-2"
+            >
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <div className="space-y-1">
+                {error && <span>{error}</span>}
+                {retryAfterSec > 0 && (
+                  <p className="font-mono text-[11px]">
+                    Locked out — please wait {retryAfterSec}s before trying again.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 

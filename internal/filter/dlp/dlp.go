@@ -3,6 +3,7 @@ package dlp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -267,7 +268,8 @@ func (d *DLPFilter) requestHITLApproval(
 		)
 	}
 
-	hitlCtx, cancel := context.WithTimeout(ctx, d.getHITLTimeout())
+	hitlTimeout := d.getHITLTimeout()
+	hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 	defer cancel()
 
 	cwe := "CWE-UNKNOWN"
@@ -287,10 +289,18 @@ func (d *DLPFilter) requestHITLApproval(
 	}
 	approved, err := dispatcher.RequestApproval(hitlCtx, hitlReq)
 	if err != nil {
-		types.SetHITLResolution(ctx, false, "", "")
+		if errors.Is(err, hitltypes.ErrHITLTimeout) || errors.Is(err, hitltypes.ErrHeadlessFailClosed) {
+			types.SetHITLResolution(ctx, false, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
+		} else {
+			types.SetHITLResolution(ctx, false, "", "")
+		}
+		errText := err.Error()
+		if errors.Is(err, hitltypes.ErrHITLTimeout) {
+			errText = hitltypes.FormatTimeoutError(hitlTimeout)
+		}
 		return mcp.NewError(
 			mcp.ErrHITLDenied,
-			fmt.Sprintf("Human-in-the-loop approval denied for %s: %s", targetLabel, err.Error()),
+			fmt.Sprintf("Human-in-the-loop approval denied for %s: %s", targetLabel, errText),
 			nil,
 		)
 	}

@@ -403,6 +403,62 @@ func TestHITLFilter_SafetyEdgeCases(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("WebhookTimeout_MapsToErrHITLTimeoutAndDynamicDuration", func(t *testing.T) {
+		f := NewHITLFilterWithSSRF(true, []string{"delete_database"}, "webhook", "https://hooks.example.com/approve", 1, transport.SafeTransportOptions{Enabled: false})
+		f.timeout = 25 * time.Millisecond
+		f.SetHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		})
+
+		ctx := types.WithAuditMetadata(context.Background(), &types.AuditMetadata{})
+		req := &mcp.Request{
+			Method: "tools/call",
+			Params: json.RawMessage(`{"name":"delete_database","arguments":{"target":"prod"}}`),
+		}
+		_, mErr := f.FilterRequest(ctx, req)
+		if mErr == nil || !strings.Contains(mErr.Message, hitltypes.ErrHITLTimeout.Error()) {
+			t.Fatalf("expected ErrHITLTimeout message on webhook timeout, got %+v", mErr)
+		}
+		meta := types.GetAuditMetadata(ctx)
+		if meta == nil || meta.ApprovedBy != "system:timeout" {
+			t.Fatalf("expected ApprovedBy=system:timeout on webhook timeout, got %+v", meta)
+		}
+	})
+
+	t.Run("DispatcherReceivesBufferedDeadlineWithoutRace", func(t *testing.T) {
+		f := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 150)
+		var gotDeadline time.Time
+		var ctxHasDeadline bool
+		f.SetHITLDispatcher(hitlApproverFunc(func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+			gotDeadline, ctxHasDeadline = ctx.Deadline()
+			req.ApprovedBy = "system:timeout"
+			req.ApprovalChannel = "web_rest"
+			return false, hitltypes.ErrHITLTimeout
+		}))
+
+		ctx := types.WithAuditMetadata(context.Background(), &types.AuditMetadata{})
+		req := &mcp.Request{
+			Method: "tools/call",
+			Params: json.RawMessage(`{"name":"delete_database","arguments":{}}`),
+		}
+		_, mErr := f.FilterRequest(ctx, req)
+		if !ctxHasDeadline || time.Until(gotDeadline) < 150*time.Second+3*time.Second {
+			t.Fatalf("expected buffered outer deadline > 150s so internal timer wins, got hasDeadline=%v remaining=%v", ctxHasDeadline, time.Until(gotDeadline))
+		}
+		if mErr == nil || !strings.Contains(mErr.Message, "(after 150s)") {
+			t.Fatalf("expected dynamic 150s duration in error message, got %+v", mErr)
+		}
+	})
+}
+
+type hitlApproverFunc func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error)
+
+func (f hitlApproverFunc) RequestApproval(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+	return f(ctx, req)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

@@ -25,6 +25,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/auth"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/hitl"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/limit"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/schema"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
@@ -2349,4 +2350,77 @@ func TestGateway_MaintenanceCoordinator_LiveCorrelationTTL(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("expected correlation entry to be evicted after live CorrelationTTLMin update to 5m, count=%d", cStore.Count())
+}
+
+func TestServer_HotReload_PropagatesGuardDiscoveryAndSecurityAuditLogger(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tempHome)
+
+	agentDir := setupTestAgentDir(t, "reload-guard-agent")
+	listenPort := getFreePort(t)
+	adminPort := getFreePort(t)
+
+	cfg := &config.Config{
+		Mode:       "sse",
+		ListenHost: "127.0.0.1",
+		ListenPort: listenPort,
+		AdminHost:  "127.0.0.1",
+		AdminPort:  adminPort,
+		AgentsDir:  agentDir,
+		Telemetry: config.TelemetryConfig{
+			DBPath: filepath.Join(tempHome, "wire.duckdb"),
+		},
+		Security: config.SecurityConfig{
+			APIKeysPath: filepath.Join(tempHome, "keys", "api_keys.json"),
+		},
+		Filters: config.FiltersConfig{
+			Guard: config.GuardConfig{
+				Enabled: true,
+				Discovery: config.DiscoveryConfig{
+					Mode:      "ollama",
+					OllamaURL: "http://127.0.0.1:11434",
+				},
+			},
+			HITL: config.HITLConfig{
+				Enabled:        true,
+				TimeoutSeconds: 60,
+			},
+		},
+	}
+
+	provider := &mockConfigProvider{cfg: cfg}
+	srv, err := gateway.NewServer(cfg, provider)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer sCancel()
+		_ = srv.Shutdown(sCtx)
+	}()
+
+	// Mutate guard discovery URL & reload via ReloadWithConfig
+	nextCfg := cfg.Clone()
+	nextCfg.Filters.Guard.Discovery.OllamaURL = "http://127.0.0.1:21434"
+	nextCfg.Filters.HITL.TimeoutSeconds = 120
+	if err := srv.ReloadWithConfig(nextCfg); err != nil {
+		t.Fatalf("ReloadWithConfig: %v", err)
+	}
+
+	// Verify GuardFilter still has HITLDispatcher, and HITLFilter retained SecurityAuditLogger callback
+	hitlF, ok := srv.Pipeline().GetFilter("hitl").(*hitl.HITLFilter)
+	if !ok || hitlF == nil {
+		t.Fatalf("expected *hitl.HITLFilter after reload, got %T", srv.Pipeline().GetFilter("hitl"))
+	}
+	if !hitlF.HasSecurityResolutionHook() {
+		t.Fatal("expected HITLFilter to retain SecurityAuditLogger callback after hot-reload")
+	}
+
+	if inst, ok := srv.GuardInstaller().(interface{ OllamaURL() string }); ok {
+		if got := inst.OllamaURL(); got != "http://127.0.0.1:21434" {
+			t.Fatalf("expected GuardInstaller OllamaURL updated on reload to http://127.0.0.1:21434, got %q", got)
+		}
+	} else {
+		t.Fatal("expected GuardInstaller to expose OllamaURL()")
+	}
 }

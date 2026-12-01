@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -713,4 +714,124 @@ func TestCompositeDialer_AdaptiveFallbackToStreamableHTTP(t *testing.T) {
 	if !upSess.IsStreamableHTTP() {
 		t.Error("expected IsStreamableHTTP() true after adaptive fallback")
 	}
+}
+
+func TestDispatcher_SSRF_JITReconnect_And_StreamableHTTP(t *testing.T) {
+	safeClient := transport.NewSafeHTTPClient(transport.DefaultSafeOptions(), 2*time.Second)
+
+	t.Run("JIT reconnect blocked by SSRF returns -32010", func(t *testing.T) {
+		repo := &mockDispatcherRepo{
+			configs: map[string]*agent.RouteConfig{
+				"ssrf-agent": {
+					AgentName: "ssrf-agent",
+					Protocols: []agent.ProtocolConfig{
+						{
+							ID:           "meta-sse",
+							Name:         "meta-sse",
+							Type:         "sse",
+							URLOrCommand: "http://169.254.169.254/sse?secret=leaked-token",
+							AllowedTools: []string{"*"},
+						},
+					},
+				},
+			},
+			tools: map[string]*agent.ToolTargetInfo{
+				"ssrf-agent:fetch_meta": {
+					ProtocolID:   "meta-sse",
+					ProtocolName: "meta-sse",
+					Type:         "sse",
+					TargetURL:    "http://169.254.169.254/sse?secret=leaked-token",
+					AllowedTools: []string{"fetch_meta"},
+					RawToolName:  "fetch_meta",
+				},
+			},
+		}
+
+		mgr := NewManager(repo, safeClient, 2*time.Second)
+		bridge := &AgentSessionBridge{
+			ClientSessionID: "cl-ssrf-jit",
+			AgentName:       "ssrf-agent",
+			BridgeCtx:       context.Background(),
+			Upstreams:       make(map[string]*UpstreamSession),
+			EventCh:         make(chan SSEEvent, 4),
+		}
+		dispatcher := NewToolDispatcher(repo, mgr)
+
+		req := &mcp.Request{JSONRPC: "2.0", ID: "req-jit-1", Method: "tools/call"}
+		res, err := dispatcher.DispatchTool(context.Background(), "ssrf-agent", "fetch_meta", req, nil, bridge)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.ExecutedLocally || res.Response == nil || res.Response.Error == nil {
+			t.Fatalf("expected ExecutedLocally=true with JSON-RPC error, got %+v", res)
+		}
+		if res.Response.Error.Code != -32010 {
+			t.Errorf("expected SSRF error code -32010, got %d (msg: %s)", res.Response.Error.Code, res.Response.Error.Message)
+		}
+		if strings.Contains(res.Response.Error.Message, "leaked-token") {
+			t.Errorf("expected query param secret redacted, got %q", res.Response.Error.Message)
+		}
+	})
+
+	t.Run("Streamable HTTP CallToolHTTP SSRF block returns -32010 and redacts query", func(t *testing.T) {
+		repo := &mockDispatcherRepo{
+			configs: map[string]*agent.RouteConfig{
+				"ssrf-http-agent": {
+					AgentName: "ssrf-http-agent",
+					Protocols: []agent.ProtocolConfig{
+						{
+							ID:           "meta-http",
+							Name:         "meta-http",
+							Type:         "http",
+							URLOrCommand: "http://169.254.169.254/mcp?api_key=hidden-key",
+							AllowedTools: []string{"*"},
+						},
+					},
+				},
+			},
+			tools: map[string]*agent.ToolTargetInfo{
+				"ssrf-http-agent:fetch_http_meta": {
+					ProtocolID:   "meta-http",
+					ProtocolName: "meta-http",
+					Type:         "http",
+					TargetURL:    "http://169.254.169.254/mcp?api_key=hidden-key",
+					AllowedTools: []string{"fetch_http_meta"},
+					RawToolName:  "fetch_http_meta",
+				},
+			},
+		}
+
+		mgr := NewManager(repo, safeClient, 2*time.Second)
+		bridge := &AgentSessionBridge{
+			ClientSessionID: "cl-ssrf-http",
+			AgentName:       "ssrf-http-agent",
+			BridgeCtx:       context.Background(),
+			Upstreams: map[string]*UpstreamSession{
+				"meta-http": {
+					ProtocolID:   "meta-http",
+					ProtocolName: "meta-http",
+					Type:         "http",
+					URLOrCommand: "http://169.254.169.254/mcp?api_key=hidden-key",
+					Status:       "READY",
+				},
+			},
+		}
+		dispatcher := NewToolDispatcher(repo, mgr)
+		dispatcher.SetHTTPClient(safeClient)
+
+		req := &mcp.Request{JSONRPC: "2.0", ID: "req-http-1", Method: "tools/call", Params: json.RawMessage(`{"name":"fetch_http_meta"}`)}
+		res, err := dispatcher.DispatchTool(context.Background(), "ssrf-http-agent", "fetch_http_meta", req, nil, bridge)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.ExecutedLocally || res.Response == nil || res.Response.Error == nil {
+			t.Fatalf("expected ExecutedLocally=true with JSON-RPC error, got %+v", res)
+		}
+		if res.Response.Error.Code != -32010 {
+			t.Errorf("expected SSRF error code -32010, got %d (msg: %s)", res.Response.Error.Code, res.Response.Error.Message)
+		}
+		if strings.Contains(res.Response.Error.Message, "hidden-key") {
+			t.Errorf("expected query param secret redacted, got %q", res.Response.Error.Message)
+		}
+	})
 }

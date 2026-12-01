@@ -9,8 +9,8 @@ FaradAiWire applies rate limits at **two independent layers**. Both use the toke
 
 | Layer | Protects | Keyed by | Config block |
 | :--- | :--- | :--- | :--- |
-| HTTP ingress | The gateway itself (`/sse`, `/message`, `/mcp`, `/health`) | Client IP | `security.rate_limiting` |
-| Tool-call filter | Upstream MCP servers and their API quotas | Agent + user | `filters.rate_limiting` |
+| HTTP ingress | Gateway ingress & Admin API (`/sse`, `/message`, `/mcp`, `/admin/*`; `GET`/`HEAD /health` and `/admin/assets/*` are exempt) | Client IP | `security.rate_limiting` |
+| Tool-call filter | Upstream MCP servers and their API quotas | Agent + caller (`APIKeyID` / `UserID`) | `filters.rate_limiting` |
 
 ## Token-bucket basics
 
@@ -36,17 +36,17 @@ security:
 
 | Field | Default | Description |
 | :--- | :--- | :--- |
-| `enabled` | `true` | Turns ingress limiting on or off. |
+| `enabled` | `true` (active whenever omitted unless explicitly `false`) | Turns HTTP ingress & Admin brute-force limiting on or off. |
 | `rate` | `50.0` | Refill rate in requests per second. |
 | `burst` | `100` | Maximum burst per IP. |
 | `login_max_attempts` | `5` | Consecutive failed authentications before lockout. |
-| `login_lockout_sec` | `900` | Upper bound for lockout. |
+| `login_lockout_sec` | `900` | Flat lockout duration in seconds once `login_max_attempts` is reached. |
 
-Values that are zero or negative fall back to these defaults.
+Values for numeric thresholds that are zero or negative fall back to these defaults.
 
 ### Login brute-force lockout
 
-Failed authentications are counted per IP. After `login_max_attempts` failures, the IP is locked with exponential backoff (2s, 4s, 8s, ... capped at `login_lockout_sec`). Locked clients receive `429` with `{"error":"TOO_MANY_FAILED_ATTEMPTS"}` and a `Retry-After` header. A successful login clears the counter.
+Failed Admin authentications (`/admin/auth/session` and Admin Bearer validation) are counted per IP. Once `login_max_attempts` failures occur, the IP enters a flat `login_lockout_sec` lockout window (default `900s`). Locked clients receive HTTP `429` with `{"error_code":"TOO_MANY_ATTEMPTS","retry_after":<sec>}` and a `Retry-After` response header (`>= 1` second, exposed via CORS `Access-Control-Expose-Headers`), logging a single security audit event per lockout window while preserving active lockouts under the 2,048-entry IP map cap. A successful login clears the counter.
 
 ## Layer 2: Tool-call filter
 
@@ -55,7 +55,7 @@ Failed authentications are counted per IP. After `login_max_attempts` failures, 
 | Filter name | `rate_limiting` |
 | Order constant | `OrderRateLimit = 10` |
 | Applies to | `tools/call` only. Other MCP methods pass through. |
-| Key | `agent:<agent>:user:<userID>` (`global` and `anonymous` when unknown) |
+| Key | `agent:<agent>:user:<callerID>` (`global` when agent is unknown; `callerID` prefers `APIKeyID`, then `UserID`, then `anonymous`) |
 
 The key does **not** include the tool name, so all tools of one agent and user share one bucket. A new bucket starts full (`max_burst` tokens).
 

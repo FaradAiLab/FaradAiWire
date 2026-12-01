@@ -10,16 +10,19 @@ All endpoints documented here are hosted on FaradAiWire's **Admin Console Port (
 ### Authentication & CSRF Protections
 
 - **Bearer & Session Authentication:** Server-side Admin authentication uses active `role: "Admin"` keys in `keys/api_keys.json` (`faradaiwire token [--rotate]`) exclusively. On non-loopback interfaces, protected `/admin`, `/api`, and `/ws` endpoints require an `Admin` Bearer token or `faw_admin_session` `HttpOnly` cookie (`/admin/dashboard`, `/admin/assets/*`, `/admin/auth/session`, and `/admin/auth/logout` remain reachable for login). Even on loopback, an explicit `Authorization: Bearer` header carrying an `Agent` (or legacy `Developer`) key is rejected with `403 ADMIN_ROLE_REQUIRED`.
-- **Admin Key Lifecycle:** `GET /admin/api-keys` and `GET /admin/api-keys/{id}` redact `raw_key` on `Admin` keys while returning `prefix`; `POST /admin/api-keys` always mints `role: "Agent"` ingress keys; `DELETE /admin/api-keys` rejects `Admin` keys with `403 ADMIN_KEY_CLI_ONLY`.
+- **Session Lifecycle:**
+  - `POST /admin/auth/session`: Exchanges `{"token":"faw_admin_..."}` for an `HttpOnly`, `SameSite=Strict` `faw_admin_session` cookie (subject to F8 brute-force lockout: `429 TOO_MANY_ATTEMPTS` with `Retry-After` after `login_max_attempts` failures).
+  - `POST /admin/auth/logout`: Clears the `faw_admin_session` cookie (`200 OK`).
+- **Admin Key Lifecycle:** `GET /admin/api-keys` and `GET /admin/api-keys/{id}` redact `raw_key` on `Admin` keys while returning `prefix`; `POST /admin/api-keys` always mints `role: "Agent"` ingress keys; `DELETE /admin/api-keys` / `DELETE /admin/api-keys/{id}` rejects `Admin` keys with `403 ADMIN_KEY_CLI_ONLY`.
 - **CSRF & Origin Enforcement:** Cross-site browser requests (`Sec-Fetch-Site: cross-site` or disallowed `Origin`) are rejected with `403 Forbidden`. Setting `security.cors_allowed_origins: ["*"]` does not disable Origin validation for CSRF or WebSocket upgrades.
 - **JSON Content-Type:** Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) must use `Content-Type: application/json` (otherwise rejected with `415 Unsupported Media Type`).
 
 ---
 
-## 1. Gateway Status
+## 1. Gateway Status & Host Resources
 
 ### `GET /admin/status`
-Returns real-time health metrics, daemon version, uptime, and active session counts.
+Returns real-time health metrics, daemon version, filter state, and AI Guard status.
 
 **Request:**
 ```bash
@@ -30,24 +33,44 @@ curl -s http://127.0.0.1:19415/admin/status
 ```json
 {
   "status": "Ready",
-  "version": "v0.1.7",
+  "version": "v0.1.8",
+  "gateway_id": "faradaiwire-gw-local-01",
   "transport_mode": "sse",
   "ingress_port": 19410,
   "ingress_host": "127.0.0.1",
   "ingress_url": "http://127.0.0.1:19410",
+  "allow_stdio": true,
+  "admin_auth_required": false,
+  "has_local_overrides": false,
   "guard_tier": "neural_active",
-  "guard_model": "Qwen3Guard-0.6B",
+  "guard_model": "Laya MLX Guard",
   "guard_endpoint": "http://127.0.0.1:11434",
-  "guard_latency_ms": 16.4
+  "guard_latency_ms": 16.4,
+  "active_filters": ["prefill_block", "rate_limiting", "loop_protection", "schema_validation", "dlp", "guard", "hitl"],
+  "config": {
+    "prefill_block": true,
+    "rate_limiting": true,
+    "loop_protection": true,
+    "schema_validation": true,
+    "dlp": true,
+    "guard": true,
+    "hitl": true
+  }
 }
 ```
+
+### `GET /admin/host/resources`
+Returns real-time host CPU, memory, and KV/memory sizing telemetry for the Web Console Host Telemetry bar and AI Guard compatibility estimator.
 
 ---
 
 ## 2. Configuration & Runtime Toggles
 
-### `GET /admin/settings`
-Returns the active in-memory YAML configuration.
+### `GET /admin/settings`, `PUT/POST /admin/settings`, `POST /admin/settings/reset`
+Reads, updates, or resets live operational settings (`limits.*`, `timeouts.*`, `guard.*`, `maintenance.*`, `guard.discovery.*`, `filters.*`) stored in the DuckDB `system_settings` overlay (leaving `config.yaml` read-only). Keys marked `RequiresRestart` (`limits.max_scanner_buffer_mb`, `timeouts.idle_timeout_sec`, `timeouts.read_header_timeout_sec`) persist immediately and take effect on next restart. `POST /admin/settings/reset` resets a single `key` or `"all"`.
+
+### `POST /admin/reload` (alias `POST /api/reload`)
+Triggers an atomic configuration reload across `config.yaml`, `system_settings`, and active pipeline filters (`{"status": "success", "message": "Gateway successfully reloaded"}`).
 
 ### `POST /admin/config/toggle`
 Dynamically enables or disables a security filter at runtime without restarting the daemon.
@@ -75,8 +98,14 @@ curl -X POST http://127.0.0.1:19415/admin/config/toggle \
 
 ## 3. Schema Management
 
+### `GET /admin/schemas` & `GET /admin/schemas/{tool}`
+Lists all learned MCP tool JSON Schemas or inspects a single tool's normalized schema and SHA-256 baseline hash.
+
+### `POST /admin/schemas/{tool}/pin`
+Pins a captured tool schema in the DuckDB schema store and on-disk `schemas/` cache.
+
 ### `POST /admin/schemas/clear`
-Clears in-memory and on-disk schema caches in `./schemas/`, allowing tools to re-register baseline schemas on next call.
+Clears in-memory and on-disk schema caches in `schemas_dir`, allowing tools to re-register baseline schemas on next `tools/list`.
 
 **Request:**
 ```bash
@@ -96,21 +125,21 @@ curl -X POST http://127.0.0.1:19415/admin/schemas/clear
 ## 4. MCP Tools Catalog
 
 ### `GET /admin/mcp/tools`
-Returns the list of all tools discovered by the gateway across upstream sessions, along with their schema hash.
+Streams `<schemas_dir>/mcp_tools.json` directly (`[]` when no tools have been captured yet).
 
 **Response (`200 OK`):**
 ```json
-{
-  "tools": [
-    {
-      "name": "read_file",
-      "session_id": "sess-default",
-      "transport": "stdio",
-      "schema_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "pinned": true
+[
+  {
+    "name": "read_file",
+    "description": "Reads a workspace file.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "path": { "type": "string" } },
+      "required": ["path"]
     }
-  ]
-}
+  }
+]
 ```
 
 ---
@@ -127,8 +156,8 @@ curl -N http://127.0.0.1:19415/api/v1/logs/events
 
 **Streamed Event:**
 ```text
-event: audit_verdict
-data: {"id":"evt-109","timestamp":"2026-10-30T21:00:00Z","verdict":"BLOCKED","rule":"sensitive_files","tool":"fetch","agent":"claude-code"}
+event: audit_batch
+data: [{"id":"evt-109","timestamp":"2026-10-30T21:00:00Z","decision":"BLOCKED","matched_rule":"sensitive_files","tool_name":"fetch","agent_name":"claude-code"}]
 ```
 
 ---
@@ -164,12 +193,15 @@ Supported optional fields: `enabled`, `mode` (`auto` | `ollama` | `docker` | `cu
 
 ### Model Catalog, Lifecycle & HITL Endpoints
 - `GET /admin/guards/status`: Runtime status, PID, and health of the active AI Guard process.
-- `GET /admin/guards/models`: Lists all curated and installed AI Guard models.
-- `POST /admin/guards/models/{id}/install` & `GET /admin/guards/models/{id}/progress`: Trigger and track local model installation.
+- `GET /admin/guards/models` & `GET /admin/guards/models/{id}`: List catalog entries or inspect a single AI Guard model.
+- `POST /admin/guards/models/{id}/install`, `GET /admin/guards/models/{id}/progress`, & `DELETE /admin/guards/models/{id}`: Trigger, monitor, or uninstall local model artifacts.
 - `POST /admin/guards/models/{id}/connect`: Verify and bind an external Ollama, Docker, or vLLM AI Guard endpoint.
-- `POST /admin/guards/models/{id}/activate` & `POST /admin/guards/models/deactivate`: Zero-downtime hot-swap or return to L1-only mode.
-- `POST /admin/guards/models/{id}/policy`: Configure `default_action` (`hitl` / `block`) and `critical_tools`.
+- `POST /admin/guards/models/{id}/activate`, `POST /admin/guards/models/{id}/deactivate`, & `POST /admin/guards/models/deactivate`: Zero-downtime hot-swap or return to L1-only mode.
+- `POST|PUT /admin/guards/models/{id}/policy`: Configure `default_action` (`hitl` / `block`) and `critical_tools`.
 - `GET /admin/guards/hitl/pending` & `POST /admin/guards/hitl/respond`: Inspect and resolve pending HITL approvals.
+
+### `GET /ws`
+Authenticated WebSocket channel for bi-directional Web Console HITL prompts, live audit updates, and AI Guard install notifications (subject to strict `Origin` CSWSH validation).
 
 
 ---
@@ -265,3 +297,26 @@ Supported optional fields: `scope` (`global` | `project`), `client_os` (`darwin`
 When `client` is `claude-code` and per-tool restrictions exist, `companion_files` includes a `.claude/settings.json` (or `~/.claude/settings.json`) `permissions.deny` snippet with `merge_hazard: true`.
 
 **Errors:** `400 Bad Request` (`INVALID_IDENTIFIER`, `BAD_REQUEST`, `INVALID_EXPORT_TARGET`, `EXPORT_FAILED`), `404 Not Found` (`NOT_FOUND`), `408 Request Timeout` (`REQUEST_TIMEOUT`).
+
+---
+
+## 9. Tool Sources, Security Profiles, API Keys & Policy Packs
+
+- **Tool Sources (`/admin/protocols*`):**
+  - `GET /admin/protocols`, `POST /admin/protocols`, `DELETE /admin/protocols?id=...`
+  - `GET /admin/protocols/presets`: Built-in stdio/remote MCP server templates (`filesystem`, `github`, `postgres`, etc.).
+  - `POST /admin/protocols/probe`: Validates command/URL SSRF policy and probes upstream MCP `tools/list` (`timeouts.probe_timeout_sec`).
+  - `GET /admin/protocols/{id}`, `PUT /admin/protocols/{id}`, `DELETE /admin/protocols/{id}`.
+- **Security Profiles & Versioning (`/admin/agents*`):**
+  - `GET /admin/agents`, `POST /admin/agents`, `DELETE /admin/agents?name=...`
+  - `GET /admin/agents/{name}`, `PUT /admin/agents/{name}`, `DELETE /admin/agents/{name}`
+  - `GET /admin/agents/{name}/dlp`, `PUT /admin/agents/{name}/dlp`
+  - `POST /admin/agents/sync-tools`, `GET /admin/agents/archives`, `POST /admin/agents/rollback`
+- **Ingress API Keys (`/admin/api-keys*`):**
+  - `GET /admin/api-keys`, `POST /admin/api-keys`, `DELETE /admin/api-keys?id=...`
+  - `GET /admin/api-keys/{id}`, `DELETE /admin/api-keys/{id}`
+- **DLP Rules, Policy Packs & Live Simulator (`/admin/dlp/*`, `/admin/policy-packs*`, `/admin/policies/*`):**
+  - `GET/POST /admin/dlp/rules`, `GET/PUT/DELETE /admin/dlp/rules/{id}`
+  - `GET/POST /admin/policy-packs`, `GET/PUT/DELETE /admin/policy-packs/{id}`
+  - `POST /admin/policy-packs/recommend`, `POST /admin/policy-packs/preview`
+  - `POST /admin/policies/preview`, `POST /admin/policies/simulate` (tests candidate payloads against active or selected Policy Packs & DLP rules).

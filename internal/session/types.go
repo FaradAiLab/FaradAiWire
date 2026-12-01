@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,6 +73,7 @@ type UpstreamSession struct {
 	Status             string             `json:"status"` // "READY", "CONNECTING", "DEGRADED", "CLOSED"
 	LastPing           time.Time          `json:"last_ping"`
 	lastDialStatusCode int
+	lastDialErr        error
 	settingsCache      *settings.Cache
 	mu                 sync.RWMutex
 	writeMu            sync.Mutex // serializes stdin writes without blocking Close() on mu
@@ -112,6 +114,35 @@ func (u *UpstreamSession) SetLastDialStatusCode(code int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.lastDialStatusCode = code
+}
+
+// LastDialError returns the transport/dial error from the last dial attempt (if any).
+func (u *UpstreamSession) LastDialError() error {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.lastDialErr
+}
+
+// SetLastDialError records the transport/dial error from the last dial attempt.
+func (u *UpstreamSession) SetLastDialError(err error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.lastDialErr = err
+}
+
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: redactURLQueryForLog(urlErr.URL),
+			Err: urlErr.Err,
+		}
+	}
+	return err
 }
 
 // SetSettingsCache binds the dynamic atomic operational settings cache.
@@ -301,11 +332,9 @@ func (u *UpstreamSession) CallToolHTTP(ctx context.Context, httpClient *http.Cli
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
-		safeURL := targetURL
-		if parsed, pErr := url.Parse(targetURL); pErr == nil {
-			safeURL = parsed.Redacted()
-		}
-		return nil, fmt.Errorf("failed to connect to Streamable HTTP endpoint %s: %w", safeURL, err)
+		safeErr := redactURLError(err)
+		safeURL := redactURLQueryForLog(targetURL)
+		return nil, fmt.Errorf("failed to connect to Streamable HTTP endpoint %s: %w", safeURL, safeErr)
 	}
 	defer resp.Body.Close()
 

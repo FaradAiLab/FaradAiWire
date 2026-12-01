@@ -180,62 +180,6 @@ func TestTokenBucketLimiter_HTTPMiddleware(t *testing.T) {
 	}
 }
 
-func TestLoginBruteForceProtector_ExponentialBackoff(t *testing.T) {
-	protector := NewLoginBruteForceProtector(5, 30)
-	ip := "10.10.10.10"
-
-	// First 4 failures should NOT trigger lockout
-	for i := 1; i <= 4; i++ {
-		locked, _ := protector.RecordFailure(ip)
-		if locked {
-			t.Fatalf("Attempt %d should not be locked", i)
-		}
-		isLocked, _ := protector.IsLocked(ip)
-		if isLocked {
-			t.Fatalf("IsLocked should be false on attempt %d", i)
-		}
-	}
-
-	// 5th failure must trigger exponential backoff (2s)
-	locked, waitSec := protector.RecordFailure(ip)
-	if !locked {
-		t.Fatal("Attempt 5 must trigger lockout")
-	}
-	if waitSec != 2 {
-		t.Errorf("expected 2s backoff, got %d", waitSec)
-	}
-
-	isLocked, remaining := protector.IsLocked(ip)
-	if !isLocked || remaining <= 0 {
-		t.Fatalf("IsLocked must be true after 5th failure, got %v (%d sec)", isLocked, remaining)
-	}
-
-	// 6th failure should escalate backoff (4s)
-	locked, waitSec = protector.RecordFailure(ip)
-	if !locked || waitSec != 4 {
-		t.Errorf("expected 4s backoff on 6th failure, got locked=%v wait=%d", locked, waitSec)
-	}
-}
-
-func TestLoginBruteForceProtector_SuccessReset(t *testing.T) {
-	protector := NewLoginBruteForceProtector(5, 30)
-	ip := "10.10.10.20"
-
-	// Record 4 failures
-	for i := 0; i < 4; i++ {
-		protector.RecordFailure(ip)
-	}
-
-	// Successful login resets state
-	protector.RecordSuccess(ip)
-
-	// Now another failure should be attempt 1, NOT attempt 5
-	locked, _ := protector.RecordFailure(ip)
-	if locked {
-		t.Fatal("Attempt after successful login reset should not be locked")
-	}
-}
-
 func BenchmarkTokenBucketLimiter_HighConcurrency(t *testing.B) {
 	limiter := NewTokenBucketLimiter(1000000.0, 5000000)
 	ip := "192.168.1.1"
@@ -244,18 +188,6 @@ func BenchmarkTokenBucketLimiter_HighConcurrency(t *testing.B) {
 	t.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			_ = limiter.Allow(ip)
-		}
-	})
-}
-
-func BenchmarkLoginBruteForceProtector(t *testing.B) {
-	protector := NewLoginBruteForceProtector(5, 30)
-	ip := "192.168.1.2"
-
-	t.ResetTimer()
-	t.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_, _ = protector.IsLocked(ip)
 		}
 	})
 }

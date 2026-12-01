@@ -10,6 +10,7 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
@@ -340,7 +341,8 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 				nil,
 			)
 		}
-		hitlCtx, cancel := context.WithTimeout(ctx, f.getHITLTimeout())
+		hitlTimeout := f.getHITLTimeout()
+		hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 		defer cancel()
 
 		hitlReq := &HITLRequest{
@@ -356,7 +358,11 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 		if err != nil || !approved {
 			msg := fmt.Sprintf("Human-in-the-loop approval denied for tool '%s'", callParams.Name)
 			if err != nil {
-				msg = fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': %s", callParams.Name, err.Error())
+				errText := err.Error()
+				if errors.Is(err, hitltypes.ErrHITLTimeout) {
+					errText = hitltypes.FormatTimeoutError(hitlTimeout)
+				}
+				msg = fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': %s", callParams.Name, errText)
 			}
 			return nil, mcp.NewError(
 				mcp.ErrHITLDenied,
@@ -458,9 +464,10 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 				)
 			}
 
-			// ModeGuardedHITL: Escalate to Dual-Channel HITL approval (60s fail-closed timeout)
+			// ModeGuardedHITL: Escalate to Dual-Channel HITL approval (fail-closed timeout)
 			if hitl != nil {
-				hitlCtx, cancel := context.WithTimeout(ctx, f.getHITLTimeout())
+				hitlTimeout := f.getHITLTimeout()
+				hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 				defer cancel()
 
 				hitlReq := &HITLRequest{
@@ -476,7 +483,11 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 				if err != nil || !approved {
 					msg := fmt.Sprintf("Human-in-the-loop approval denied for tool '%s'", callParams.Name)
 					if err != nil {
-						msg = fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': %s", callParams.Name, err.Error())
+						errText := err.Error()
+						if errors.Is(err, hitltypes.ErrHITLTimeout) {
+							errText = hitltypes.FormatTimeoutError(hitlTimeout)
+						}
+						msg = fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': %s", callParams.Name, errText)
 					}
 					return nil, mcp.NewError(
 						mcp.ErrHITLDenied,

@@ -49,6 +49,10 @@ func fetchModelsFromGateway(ctx context.Context, host string, port int, clients 
 }
 
 func fetchModelsFromGatewayWithScheme(ctx context.Context, scheme string, host string, port int, clients ...*http.Client) ([]*guard.Model, error) {
+	return fetchModelsFromGatewayForConfig(ctx, nil, scheme, host, port, clients...)
+}
+
+func fetchModelsFromGatewayForConfig(ctx context.Context, cfg *config.Config, scheme string, host string, port int, clients ...*http.Client) ([]*guard.Model, error) {
 	if scheme == "" {
 		scheme = "http"
 	}
@@ -59,7 +63,7 @@ func fetchModelsFromGatewayWithScheme(ctx context.Context, scheme string, host s
 	if err != nil {
 		return nil, fmt.Errorf("create guard models request: %w", err)
 	}
-	attachAdminBearerAuth(req)
+	attachAdminBearerAuthForConfig(req, cfg)
 
 	client := guardStatusHTTPClient
 	if len(clients) > 0 && clients[0] != nil {

@@ -30,8 +30,8 @@ flowchart TD
     E -->|"No"| F["Sanitize raw JSON text<br/>(plus URL-decoded variants)"]
     F --> G{"Any block rule matches?"}
     G -->|"Yes"| X["Error -32004"]
-    G -->|"No"| H{"Any hitl rule matches?<br/>(request path only)"}
-    H -->|"Yes"| I["Ask human approver (60 s timeout)"]
+    G -->|"No"| H{"Any hitl rule matches?"}
+    H -->|"Yes"| I["Ask human approver (dynamic guard.hitl_timeout_sec)"]
     I -->|"Denied / no dispatcher"| Y["Error -32000"]
     I -->|"Approved"| J
     H -->|"No"| J["Record audit rules,<br/>apply mask rules in place"]
@@ -141,7 +141,7 @@ For `hitl` rules, a denied or timed-out approval, or a missing approval dispatch
 - **Regex over serialized JSON.** The whole raw JSON text is scanned, so keys, tool names, and escaped strings are matched too. A broad pattern can mask JSON structure; the built-in `aws_credentials` pattern consumes optional surrounding quotes, which can leave the JSON invalid in edge cases.
 - **Mask ignores URL-decoded variants.** Only block, hitl, and audit see the percent-decoded variants. A masked secret that is percent-encoded in the payload will not be redacted.
 - **No other decoding.** Base64, hex, Unicode escapes, or split secrets are not detected.
-- **`hitl` is request-only.** On the response path `hitl` rules are neither enforced nor masked; they are silently skipped.
+- **`hitl` applies to both request and response paths.** When a `hitl` DLP rule matches a request parameter or tool response payload, FaradAiWire pauses and requests operator approval via the dual-channel HITL dispatcher using the dynamic `guard.hitl_timeout_sec` setting (default `60s`), blocking with `-32000` on denial, timeout, or headless failure. For compiled Policy Pack management, see [Policy Packs](/docs/wire/08-web-console/policy-packs/).
 - **Unknown actions become mask.** In the sanitizer, any action string other than `block`, `hitl`, `audit` is treated as `mask`. The policy layer validates actions, the plain config path does not.
 - **Agent `dlp.json` has no `placeholder` field.** Custom placeholders work only in global config; agent rules use the default `[REDACTED:<NAME>]`.
 - **Agent override replaces the baseline.** An agent file without the baseline rules removes them for that agent. A bad file on first load yields no override (falls back to global); on reload it keeps the previous good copy.
@@ -158,5 +158,5 @@ For `hitl` rules, a denied or timed-out approval, or a missing approval dispatch
 | Nothing is scanned | `enabled: false`, tool exempt, the method is not `tools/call` (request path), or the agent's `dlp.json` has `"enabled": false`. |
 | Gateway fails to start or reload | Invalid regex in `patterns`. The error reads `failed to load DLP patterns`. Fix the regex; on hot reload the old pipeline stays active. |
 | Agent edits to `dlp.json` have no effect | Rules are cached. Trigger a reload via the policy compiler or admin API; check logs for `Failed to reload agent dlp.json, retaining LKG cache`. |
-| `-32000` on a `hitl` rule | No approval dispatcher configured, approval denied, or 60 s timeout. |
+| `-32000` on a `hitl` rule | No approval dispatcher configured, approval denied, or dynamic `guard.hitl_timeout_sec` timeout expired (`after Ns`). |
 | Audit hits missing | Audit rule names are recorded in pipeline audit metadata; confirm telemetry is enabled and the rule action is exactly `audit`. |

@@ -1483,8 +1483,14 @@ func TestAdminServer_CORSWildcardDoesNotBypassCSRF(t *testing.T) {
 func TestAdminServer_AtomicConfigPipeline_ConcurrentRace(t *testing.T) {
 	t.Parallel()
 
+	rlDisabled := false
 	initialCfg := &config.Config{
 		AdminPort: 8095,
+		Security: config.SecurityConfig{
+			RateLimiting: config.HTTPRateLimitConfig{
+				Enabled: &rlDisabled,
+			},
+		},
 		Filters: config.FiltersConfig{
 			DLP: config.DLPConfig{Enabled: true},
 		},

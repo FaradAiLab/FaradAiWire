@@ -74,7 +74,7 @@ By design, `faradaiwire export` **never emits raw plaintext secrets** into stdou
      ```
    - **CLI (Docker / remote Admin Console):**
      ```bash
-     ADMIN_API_KEY="faw_adm_..." faradaiwire export \
+     ADMIN_API_KEY="faw_live_..." faradaiwire export \
        --admin-url http://127.0.0.1:19415 \
        --profile claude-code \
        --client claude-code \

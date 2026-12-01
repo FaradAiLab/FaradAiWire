@@ -13,9 +13,13 @@ FaradAiWire's Proxy Ingress listener operates on **Port 19410**, implementing st
 
 | Endpoint | HTTP Method | Purpose |
 | :--- | :--- | :--- |
-| **`/sse`** | `GET` | Establishes persistent Server-Sent Events (SSE) session with the AI agent. |
-| **`/message`** | `POST` | Ingests JSON-RPC 2.0 frames associated with an SSE session or standalone request. |
-| **`/mcp`** | `POST` | Single-shot JSON-RPC 2.0 execution endpoint (convenient for curl/scripts). |
+| **`/health`** | `GET`, `HEAD` | Unauthenticated liveness probe returning `200 OK` (exempt from HTTP rate limiting). |
+| **`/sse`** / **`/sse/{profile}`** / **`/sse/{profile}/{tool_source}`** | `GET` | Establishes persistent Server-Sent Events (SSE) session with the AI agent. |
+| **`/message`** | `POST` | Ingests JSON-RPC 2.0 frames associated with an SSE session. |
+| **`/mcp`** / **`/mcp/{profile}`** / **`/mcp/{profile}/{tool_source}`** | `POST`, `GET`, `DELETE` | Streamable HTTP / single-shot JSON-RPC 2.0 execution endpoint (`Mcp-Session-Id` header exposed via CORS). |
+
+> [!NOTE]
+> Requests hitting bare `/sse` or `/mcp` with a wildcard (`*`) API key fail closed with `400 PROFILE_REQUIRED`. Query parameters `?profile=` and `?agent=` also fail closed with `400 INVALID_ROUTING_PARAMETER`. See [Multi-Agent Domain Isolation](/docs/wire/04-configuration/multi-agent-domains/).
 
 ---
 
@@ -27,7 +31,7 @@ When an agent like Claude Code or Cursor connects to FaradAiWire via SSE:
    ```http
    GET /sse HTTP/1.1
    Host: 127.0.0.1:19410
-   Authorization: Bearer dev-local-key
+   Authorization: Bearer faw_live_your_agent_key
    Accept: text/event-stream
    ```
 
@@ -52,8 +56,8 @@ When an agent like Claude Code or Cursor connects to FaradAiWire via SSE:
 For automated test runners, bash scripts, or simple agents:
 
 ```bash
-curl -X POST http://127.0.0.1:19410/message \
-  -H "Authorization: Bearer dev-local-key" \
+curl -X POST http://127.0.0.1:19410/mcp/default \
+  -H "Authorization: Bearer faw_live_your_agent_key" \
   -H "Content-Type: application/json" \
   -d '{
     "jsonrpc": "2.0",
@@ -77,7 +81,7 @@ FaradAiWire acts as a protocol bridge, supporting two distinct upstream tool tra
 - **Process Isolation:** Runs subprocesses in dedicated process groups (`syscall.Setpgid`), preventing rogue tool processes from surviving gateway shutdown.
 - **Sanitized Environment:** Passes filtered environment variables to prevent leaking master API keys to subprocesses.
 
-### Remote MCP Servers (`http/sse`)
-- Connects to remote MCP microservices over HTTP or persistent SSE streams.
-- **SSRF Guard:** Inspects IP targets to block private RFC 1918 subnets and cloud metadata endpoints (`169.254.169.254`).
+### Remote MCP Servers (`http/sse` & Streamable HTTP)
+- Connects to remote MCP microservices over persistent SSE streams or Streamable HTTP (exposing `Mcp-Session-Id` and `Retry-After` in CORS headers).
+- **SSRF & Outage Guarantees:** Validates both initial target URLs and HTTP redirects against SSRF policy (`-32010` `ErrSSRFBlocked` on RPC forward paths, HTTP `403` on SSE/notification paths), and returns JSON-RPC `-32603` (`"Upstream MCP server unreachable"`) cleanly when an upstream server is down.
 

@@ -127,6 +127,13 @@ func (h *HITLFilter) SetOnResolved(fn func(hitltypes.HITLResolutionInfo)) {
 	h.onResolved = fn
 }
 
+// HasSecurityResolutionHook reports whether an OnResolved security audit callback is registered.
+func (h *HITLFilter) HasSecurityResolutionHook() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.onResolved != nil
+}
+
 func (h *HITLFilter) emitResolved(info hitltypes.HITLResolutionInfo) {
 	h.mu.RLock()
 	fn := h.onResolved
@@ -250,7 +257,7 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 				argsMap["raw"] = string(callParams.Arguments)
 			}
 		}
-		waitCtx, cancel := context.WithTimeout(ctx, h.getTimeout())
+		waitCtx, cancel := context.WithTimeout(ctx, h.getTimeout()+hitltypes.OuterDeadlineBuffer)
 		defer cancel()
 
 		hitlReq := &hitltypes.HITLRequest{
@@ -293,7 +300,11 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 	}
 
 	if err != nil {
-		return nil, mcp.NewError(mcp.ErrHITLDenied, "Human-in-the-loop approval failed: "+err.Error(), nil)
+		errText := err.Error()
+		if errors.Is(err, hitltypes.ErrHITLTimeout) {
+			errText = hitltypes.FormatTimeoutError(h.getTimeout())
+		}
+		return nil, mcp.NewError(mcp.ErrHITLDenied, "Human-in-the-loop approval failed: "+errText, nil)
 	}
 
 	if !approved {
@@ -444,6 +455,9 @@ func (h *HITLFilter) promptWebhook(ctx context.Context, toolName string, args js
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return false, "system:timeout", hitltypes.ErrHITLTimeout
+		}
 		var uErr *url.Error
 		if errors.As(err, &uErr) {
 			return false, "webhook", fmt.Errorf("webhook request failed: %w", uErr.Err)

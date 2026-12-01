@@ -933,3 +933,52 @@ func TestDLPFilter_AgentOverride_CompilesBothPatternsAndCustomPatterns(t *testin
 		t.Fatalf("expected custom_patterns rule to block secret when patterns is also present, got %+v", blockErr)
 	}
 }
+
+func TestDLPFilter_HITLTimeoutPreservesProvenanceAndReportsConfiguredSeconds(t *testing.T) {
+	patterns := []config.DLPPattern{
+		{Name: "destructive_rm", Regex: `rm\s+-rf`, Action: "hitl"},
+	}
+	f, err := NewDLPFilter(true, nil, patterns)
+	if err != nil {
+		t.Fatalf("NewDLPFilter: %v", err)
+	}
+
+	sCache := settings.NewCache(nil)
+	eff := sCache.Get().Clone()
+	eff.Guard.HITLTimeoutSec = 180
+	sCache.Update(eff)
+	f.SetSettingsCache(sCache)
+
+	var gotDeadline time.Time
+	var ctxHasDeadline bool
+	f.SetHITLDispatcher(&mockHITLApprover{
+		approveFn: func(ctx context.Context, req *hitltypes.HITLRequest) (bool, error) {
+			gotDeadline, ctxHasDeadline = ctx.Deadline()
+			req.ApprovedBy = "system:timeout"
+			req.ApprovalChannel = "web_ws"
+			req.ResolutionState = "timeout"
+			return false, hitltypes.ErrHITLTimeout
+		},
+	})
+
+	ctx := types.WithAuditMetadata(context.Background(), &types.AuditMetadata{})
+	req := &mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"run_bash","arguments":{"command":"rm -rf /tmp/x"}}`),
+	}
+	_, mcpErr := f.FilterRequest(ctx, req)
+	if mcpErr == nil || mcpErr.Code != mcp.ErrHITLDenied {
+		t.Fatalf("expected ErrHITLDenied, got %+v", mcpErr)
+	}
+	if !ctxHasDeadline || time.Until(gotDeadline) < 180*time.Second+3*time.Second {
+		t.Fatalf("expected buffered outer deadline > 180s, got hasDeadline=%v remaining=%v", ctxHasDeadline, time.Until(gotDeadline))
+	}
+	if !strings.Contains(mcpErr.Message, hitltypes.ErrHITLTimeout.Error()) || !strings.Contains(mcpErr.Message, "(after 180s)") {
+		t.Fatalf("expected dynamic 180s timeout message, got %q", mcpErr.Message)
+	}
+	meta := types.GetAuditMetadata(ctx)
+	if meta == nil || meta.ApprovedBy != "system:timeout" || meta.ApprovalChannel != "web_ws" {
+		t.Fatalf("expected timeout provenance preserved on error, got %+v", meta)
+	}
+}

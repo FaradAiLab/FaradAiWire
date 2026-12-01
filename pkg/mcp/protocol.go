@@ -38,6 +38,8 @@ const (
 	ErrLoopDetected = -32008
 	// ErrRateLimitExceeded indicates tool execution rate limit exceeded (-32009).
 	ErrRateLimitExceeded = -32009
+	// ErrSSRFBlocked indicates an outbound upstream target or redirect was blocked by SSRF egress policy (-32010).
+	ErrSSRFBlocked = -32010
 )
 
 // Request represents a JSON-RPC 2.0 request or notification

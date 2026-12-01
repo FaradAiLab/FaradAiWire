@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FaradAiWire Open Core Security API
-  version: 0.3.0
+  version: 0.1.8
   description: >
     Zero-Trust AI Agent Security Gateway Policy Enforcement Point (PEP) REST & SSE API.
     Provides administrative controls, security telemetry queries, agent manifest management,
@@ -33,7 +33,7 @@ paths:
       description: Returns process runtime statistics, goroutines, active filters, and registered agent count.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Operational health status
@@ -166,7 +166,7 @@ paths:
       description: Clears first-seen tool schema baselines to allow new schema definitions without triggering drift alerts.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Baselines cleared successfully
@@ -177,7 +177,7 @@ paths:
       description: Queries consolidated four-field invocation audit records stored in local DuckDB or fallback JSONL audit trail.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: limit
           in: query
@@ -215,7 +215,7 @@ paths:
       description: Returns a complete consolidated Tool Invocation Record including all four sparse lifecycle snapshots (original_request, request, original_response, response).
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -245,7 +245,7 @@ paths:
       description: Real-time Server-Sent Events stream delivering lightweight debounced audit summaries to Admin Console subscribers.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: SSE event stream
@@ -259,7 +259,7 @@ paths:
       description: Real-time Server-Sent Events stream delivering live blocking, masking, and inspection events to dashboard subscribers.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: SSE event stream
@@ -273,7 +273,7 @@ paths:
       description: Returns tool manifests discovered across all registered agent domains.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: List of registered MCP tools
@@ -305,7 +305,7 @@ paths:
       description: Creates a new agent profile with protocol bindings, tool governance, rate limiting, loop protection, schema validation, and guard enforcement overrides.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -341,7 +341,7 @@ paths:
       summary: Update Agent Security Profile
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: name
           in: path
@@ -364,7 +364,7 @@ paths:
       summary: Delete Agent Security Profile
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: name
           in: path
@@ -451,7 +451,7 @@ paths:
       description: Returns historical configuration snapshots for the specified agent.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: agent
           in: query
@@ -476,7 +476,7 @@ paths:
       description: Restores a previous configuration snapshot for an agent and hot-reloads the gateway.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -502,7 +502,7 @@ paths:
       description: Probes configured or locally available AI Guard inference backends (Ollama, Docker FaradAiGuard, or custom URL) and redacts embedded URL credentials.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: url
           in: query
@@ -515,10 +515,10 @@ paths:
           description: Invalid or disallowed probe target URL
     post:
       summary: Probe AI Guard Inference Providers (POST)
-      description: Probes a target AI Guard URL passed in the JSON request body (`{"url": "..."}`) or the currently configured endpoint.
+      description: 'Probes a target AI Guard URL passed in the JSON request body (`{"url": "..."}`) or the currently configured endpoint.'
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: AI Guard probe result
@@ -531,7 +531,7 @@ paths:
       description: Updates AI Guard discovery settings (`mode`, `ollama_url`, `docker_url`, `custom_url`, `enabled`) in DuckDB system_settings and atomically reloads the gateway configuration without modifying config.yaml.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -556,7 +556,7 @@ paths:
       description: Reports the runtime status, PID, and health of the active AI Guard model.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Guard process runtime status
@@ -576,7 +576,7 @@ paths:
       description: Lists all available and installed AI Guard models for deep-path inspection.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: List of catalog models
@@ -601,7 +601,7 @@ paths:
       description: Verifies and binds an external Ollama, Docker, or vLLM inference endpoint as the active guard.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -631,7 +631,7 @@ paths:
       description: Zero-downtime hot-swap and process activation for an installed guard model.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -649,7 +649,7 @@ paths:
       description: Gracefully stops the active guard model and switches the gateway to lightweight L1 static regex mode.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Switched to L1 mode
@@ -660,7 +660,7 @@ paths:
       description: Sets default action (hitl/block) and critical destructive tools for threat verdicts.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: id
           in: path
@@ -685,7 +685,7 @@ paths:
       description: Lists all in-flight human approval requests awaiting operator decision.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Pending approvals list
@@ -696,7 +696,7 @@ paths:
       description: Resolves a pending HITL request, approving or blocking the tool execution.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -722,7 +722,7 @@ paths:
       description: Lists all built-in and custom DLP pattern rules.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: List of DLP rules
@@ -731,7 +731,7 @@ paths:
       description: Creates a new regular expression pattern rule.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '201':
           description: Rule created successfully
@@ -742,7 +742,7 @@ paths:
       description: Lists predefined and enterprise policy packs bundling related security rules.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: List of policy packs
@@ -753,7 +753,7 @@ paths:
       description: Simulates policy compilation and effective rule resolution for an agent configuration without saving to disk.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Compiled policy preview
@@ -764,7 +764,7 @@ paths:
       description: Evaluates a sample payload (max 256KB) against the union of rule_ids and pack_ids (or the full catalog when both are omitted) using the Go RE2 sanitizer without persisting state or audit events.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -794,7 +794,7 @@ paths:
       description: Retrieves the agent's DLP pack assignments, overrides, and effective compiled rules.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: name
           in: path
@@ -808,7 +808,7 @@ paths:
       description: Atomically updates and compiles agent DLP rules, snapshotting prior state.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: name
           in: path
@@ -824,7 +824,7 @@ paths:
       description: Serializes the profile's attached Tool Sources into a Target Client's native MCP JSON format with dynamic secret placeholders and Selected Tools degradation warnings.
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
       parameters:
         - name: name
           in: path
@@ -851,13 +851,464 @@ paths:
         '404':
           description: Security profile not found
 
-  /api/reload:
+  /admin/auth/session:
     post:
-      summary: Hot Reload Gateway Configuration
-      description: Reloads YAML configuration and agent manifests from disk into memory without restarting the process.
+      summary: Create Admin Session Cookie
+      description: Exchanges a valid Admin Bearer key (`faw_admin_...`) for an `HttpOnly`, `SameSite=Strict` `faw_admin_session` cookie. Subject to brute-force IP lockout (`429 TOO_MANY_ATTEMPTS` with `Retry-After`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Admin session cookie issued
+        '401':
+          description: Invalid or non-admin token
+        '429':
+          description: IP locked out after repeated failures (`Retry-After` header set)
+
+  /admin/auth/logout:
+    post:
+      summary: Clear Admin Session Cookie
+      responses:
+        '200':
+          description: Session cleared
+
+  /admin/metrics:
+    get:
+      summary: OpenMetrics / Prometheus Exposition
       security:
         - BearerAuth: []
-        - ApiKeyAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Prometheus text metrics (`text/plain; version=0.0.4`)
+
+  /admin/readyz:
+    get:
+      summary: Gateway Readiness Probe
+      description: 'Returns 200 `"status": "healthy"`, or 503 when draining or degraded (DuckDB unhealthy or dropped telemetry events).'
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Gateway healthy
+        '503':
+          description: Gateway draining or degraded
+
+  /admin/host/resources:
+    get:
+      summary: Host CPU, RAM & KV Profiler Telemetry
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Host hardware metrics snapshot
+
+  /admin/audit-logs/export:
+    get:
+      summary: Export Bounded Audit Logs
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [jsonl, csv], default: jsonl }
+      responses:
+        '200':
+          description: Redacted JSONL or CSV stream
+
+  /admin/security-audit-logs:
+    get:
+      summary: Query Control-Plane Security Audit Logs
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: event_type
+          in: query
+          schema: { type: string }
+        - name: outcome
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Control-plane security audit events
+
+  /admin/analytics/summary:
+    get:
+      summary: Overview Analytics Summary
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: window
+          in: query
+          schema: { type: string, enum: [1h, 24h, 7d], default: 24h }
+      responses:
+        '200':
+          description: Aggregated decision counts, block rate, latency percentiles, and dropped event counters
+
+  /admin/audit/verify:
+    get:
+      summary: Verify DuckDB & JSONL Hash Chain Integrity
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Verification report across DuckDB audit tables and rotated JSONL hash chains
+
+  /admin/protocols:
+    get:
+      summary: List Registered Tool Sources
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: List of registered Tool Sources with masked credentials
+    post:
+      summary: Register Tool Source
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '201':
+          description: Tool Source created
+    delete:
+      summary: Delete Tool Source by Query Parameter
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tool Source deleted
+
+  /admin/protocols/presets:
+    get:
+      summary: List Built-in Tool Source Presets
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Curated preset catalog
+
+  /admin/protocols/probe:
+    post:
+      summary: Probe Upstream Tool Source Capabilities
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Discovered MCP tools list (subject to SSRF & ProcessGuard checks)
+
+  /admin/protocols/{id}:
+    get:
+      summary: Get Tool Source Details
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tool Source details
+    put:
+      summary: Update Tool Source
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tool Source updated
+    delete:
+      summary: Delete Tool Source
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tool Source deleted
+
+  /admin/schemas:
+    get:
+      summary: List Learned Tool Schemas
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Captured tool schemas and SHA-256 baseline hashes
+
+  /admin/schemas/{tool}:
+    get:
+      summary: Get Captured Tool Schema
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: tool
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Single tool schema record
+
+  /admin/schemas/{tool}/pin:
+    post:
+      summary: Pin Tool Schema Baseline
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: tool
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Baseline schema pinned
+
+  /admin/guards/models/{id}:
+    get:
+      summary: Inspect AI Guard Model Catalog Entry
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Guard model record
+    delete:
+      summary: Uninstall AI Guard Model Artifacts
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Model uninstalled
+
+  /admin/guards/models/{id}/install:
+    post:
+      summary: Install Local AI Guard Model
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '202':
+          description: Model installation started
+
+  /admin/guards/models/{id}/progress:
+    get:
+      summary: Track AI Guard Model Install Progress
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Download/setup progress snapshot
+
+  /admin/guards/models/{id}/deactivate:
+    post:
+      summary: Deactivate Specific AI Guard Model
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Model deactivated
+
+  /admin/dlp/rules/{id}:
+    get:
+      summary: Get Custom DLP Rule
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: DLP rule definition
+    put:
+      summary: Update Custom DLP Rule
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: DLP rule updated
+    delete:
+      summary: Delete Custom DLP Rule
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: DLP rule deleted
+
+  /admin/policy-packs/recommend:
+    post:
+      summary: Recommend Policy Packs for Agent Stack
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Recommended Policy Pack IDs
+
+  /admin/policy-packs/preview:
+    post:
+      summary: Preview Effective Policy Pack Rules
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Preview of compiled Policy Pack rules
+
+  /admin/policy-packs/{id}:
+    get:
+      summary: Get Policy Pack Details
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Policy Pack details
+    put:
+      summary: Update Policy Pack State or Definition
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Policy Pack updated
+    delete:
+      summary: Delete Custom Policy Pack
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Policy Pack deleted
+
+  /ws:
+    get:
+      summary: Admin Console WebSocket Stream
+      description: Real-time bi-directional HITL approval and live status stream on Port 19415 (strict CSWSH Origin validation).
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '101':
+          description: Switching Protocols to WebSocket
+
+  /admin/reload:
+    post:
+      summary: Hot Reload Gateway Configuration
+      description: Reloads YAML configuration and duckDB settings overlay atomically without dropping active agent sessions.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Gateway reloaded successfully
+
+  /api/reload:
+    post:
+      summary: Hot Reload Gateway Configuration (Legacy Alias)
+      description: Legacy alias for `POST /admin/reload`.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Gateway reloaded successfully
@@ -865,6 +1316,19 @@ paths:
   # ============================================================================
   # Ingress Proxy Endpoints (Port 19410)
   # ============================================================================
+  /health:
+    get:
+      summary: Ingress Liveness Probe
+      description: Unauthenticated liveness probe on Port 19410 (exempt from HTTP rate limiting).
+      responses:
+        '200':
+          description: Gateway healthy
+    head:
+      summary: Ingress Liveness Probe (HEAD)
+      responses:
+        '200':
+          description: Gateway healthy
+
   /sse:
     get:
       summary: Scoped MCP Client SSE Ingress Stream
@@ -1058,23 +1522,26 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Standard API Key token (e.g., faw_live_...) provided via Authorization header.
-    ApiKeyAuth:
+      description: Bearer API Key token provided via Authorization header (`faw_live_...` Agent key for Port 19410 Ingress; `faw_admin_...` Admin key for Port 19415 Admin Console/REST).
+    SessionCookieAuth:
       type: apiKey
-      in: header
-      name: X-API-Key
-      description: Alternative API Key delivery via X-API-Key header.
+      in: cookie
+      name: faw_admin_session
+      description: HttpOnly SameSite=Strict session cookie minted by `POST /admin/auth/session` for Admin Web Console access.
 
   schemas:
     DashboardStatusResponse:
       type: object
       properties:
+        version: { type: string, example: "v0.1.8" }
         status: { type: string, example: "Ready" }
         gateway_id: { type: string, example: "farad-ai-gw-01" }
         transport_mode: { type: string, enum: [sse, stdio], example: "sse" }
         ingress_host: { type: string, example: "127.0.0.1" }
         ingress_port: { type: integer, example: 19410 }
         ingress_url: { type: string, example: "http://127.0.0.1:19410" }
+        allow_stdio: { type: boolean }
+        admin_auth_required: { type: boolean }
         has_local_overrides: { type: boolean }
         guard_tier: { type: string, example: "disabled" }
         guard_model: { type: string, example: "L1 Static Rules (Fallback)" }
@@ -1129,10 +1596,21 @@ components:
         release_version: { type: string }
         tool_name: { type: string, example: "fetch_customer_record" }
         caller_role: { type: string, example: "default" }
+        user_id: { type: string }
+        client_ip: { type: string }
+        api_key_id: { type: string }
+        path_type: { type: string, enum: [FAST_PATH, DEEP_PATH] }
         decision: { type: string, enum: [PENDING, ALLOWED, AUDIT, MASKED, ERROR, BLOCKED, CRITICAL], example: "MASKED" }
         request_decision: { type: string, enum: [PENDING, ALLOWED, AUDIT, MASKED, ERROR, BLOCKED, CRITICAL] }
         response_decision: { type: string, enum: [PENDING, ALLOWED, AUDIT, MASKED, ERROR, BLOCKED, CRITICAL] }
         matched_rule: { type: string, example: "dlp" }
+        error_code: { type: integer, nullable: true }
+        audited_rules:
+          type: array
+          items: { type: string }
+        human_approved: { type: boolean }
+        approved_by: { type: string }
+        approval_channel: { type: string, enum: [cli, web_console, desktop_notification, webhook] }
         error_message: { type: string }
         latency_ms: { type: number, example: 4.2 }
         input_size_bytes: { type: integer }

@@ -70,6 +70,7 @@ func (p *Pipeline) EmitResponseFailure(
 	ctx context.Context,
 	invocationID, traceID, agentName, toolName, filterName, decision, errMsg string,
 	respBytes []byte,
+	errorCode ...int,
 ) {
 	if p == nil || invocationID == "" {
 		return
@@ -102,6 +103,10 @@ func (p *Pipeline) EmitResponseFailure(
 			rawPayload = preview
 		}
 	}
+	var errCode int
+	if len(errorCode) > 0 {
+		errCode = errorCode[0]
+	}
 	logger.LogEvent(&AuditEvent{
 		ID:               invocationID,
 		TraceID:          traceID,
@@ -113,6 +118,7 @@ func (p *Pipeline) EmitResponseFailure(
 		Phase:            AuditPhaseResponse,
 		Decision:         decision,
 		ResponseDecision: decision,
+		ErrorCode:        errCode,
 		ErrorMessage:     errMsg,
 		OutputBytes:      len(respBytes),
 		RawPayload:       rawPayload,
@@ -696,8 +702,13 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 	respDecision := DecisionAllowed
 	respFilterName := "pipeline"
 	if hadUpstreamError {
-		respDecision = DecisionError
-		respFilterName = "upstream"
+		if resp != nil && resp.Error != nil && resp.Error.Code == mcp.ErrSSRFBlocked {
+			respDecision = DecisionBlocked
+			respFilterName = "ssrf_guard"
+		} else {
+			respDecision = DecisionError
+			respFilterName = "upstream"
+		}
 	} else if modifiedFilter != "" {
 		respDecision = DecisionMasked
 		respFilterName = modifiedFilter
@@ -749,8 +760,10 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 		}
 
 		var upstreamErrMsg string
+		var upstreamErrCode int
 		if hadUpstreamError && resp != nil && resp.Error != nil {
 			upstreamErrMsg = resp.Error.Message
+			upstreamErrCode = resp.Error.Code
 		}
 
 		// Log allowed/masked/audited response
@@ -768,6 +781,7 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 			Phase:            AuditPhaseResponse,
 			Decision:         decision,
 			ResponseDecision: decision,
+			ErrorCode:        upstreamErrCode,
 			ErrorMessage:     upstreamErrMsg,
 			User:             user,
 			LatencyMs:        totalLatency,

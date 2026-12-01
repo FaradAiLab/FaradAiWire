@@ -21,7 +21,10 @@ FaradAiWire uses YAML for its primary configuration file (`config.yaml`). The fi
 listen_port: 19410                 # Ingress Proxy port (Fail-Closed Bearer Auth)
 # admin_host: "127.0.0.1"          # Admin Console host (default 127.0.0.1; non-loopback requires an active Admin key in keys/api_keys.json)
 admin_port: 19415                  # Admin Console & REST API port (Loopback by default)
-agents_dir: "~/.faradaiwire/agents" # Directory containing per-agent configurations
+agents_dir: "~/.faradaiwire/agents"       # Directory containing per-agent Security Profiles
+protocols_dir: "~/.faradaiwire/protocols" # Directory containing upstream Tool Source definitions
+mode: "sse"                        # Default proxy transport mode
+allow_stdio: true                  # Overridden to false when FARADAI_WIRE_ALLOW_STDIO=false
 
 # Security & Access Guardrails
 security:
@@ -30,14 +33,30 @@ security:
   cors_allowed_origins:
     - "http://localhost:19418"
     - "http://localhost:19410"
+    - "http://127.0.0.1:19410"
     - "http://localhost:19415"
+    - "http://127.0.0.1:19415"
+  # api_keys_path: "~/.faradaiwire/keys/api_keys.json"
   ssrf_protection:
-    enabled: true                  # Block requests to private/link-local IP addresses
-    block_private_ips: true        # Disallow RFC 1918 and loopback upstream destinations
+    enabled: true                  # Block requests to cloud metadata and untrusted private targets
+    block_private_ips: false       # Auto-generated standalone config defaults to false; Go DefaultSafeOptions() defaults to true
     allowed_domains: []            # Explicit whitelist of permitted upstream remote domains
+  rate_limiting:
+    enabled: true                  # Active whenever omitted unless explicitly set to false
+    rate: 50.0                     # Requests/sec per client IP (/health and /admin/assets/* exempt)
+    burst: 100                     # Token capacity per client IP
+    login_max_attempts: 5          # Failed admin auth attempts before lockout
+    login_lockout_sec: 900         # Flat lockout duration in seconds
 
 # Security Filter Pipelines
 filters:
+  # Risk-tiered adaptive fast-path routing
+  adaptive:
+    enabled: false                 # When true, fast_path_tools skip deep-only filters such as HITL
+    default_path: "deep"           # "deep" (default) or "fast"
+    fast_path_tools: []            # e.g. ["read_*", "get_*"]
+    deep_path_tools: []            # Always overrides fast_path_tools on overlap
+
   # Assistant prefill hijack prevention
   prefill_block:
     enabled: true
@@ -45,7 +64,7 @@ filters:
   # Runtime JSON Schema validation for tool parameters & drift detection
   schema_validation:
     enabled: true
-    schemas_dir: "./schemas/"      # Directory for pinned baseline schemas
+    schemas_dir: "~/.faradaiwire/schemas" # Directory for pinned baseline schemas
     dynamic_capture: true          # Intercept tools/list responses to cache schemas
     baseline_pinning: true         # Track a baseline per tool and log schema changes (changes are not blocked)
 
@@ -53,10 +72,11 @@ filters:
   dlp:
     enabled: true
     exclude_tools: []              # Tool names exempt from DLP inspection
+    debug_retain_unmasked_diff: false # Store bounded pre-mask diff previews when telemetry retains local payloads
     patterns:
       - name: "private_keys"
         regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
-        action: "block"            # "block", "mask", or "audit"
+        action: "block"            # "block", "mask", "hitl", or "audit"
       - name: "sensitive_files"
         regex: '(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
         action: "block"
@@ -67,13 +87,10 @@ filters:
         regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'
         action: "mask"
       - name: "email"
-        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b'
-        action: "mask"
-      - name: "tc_kimlik"            # example custom pattern, not a built-in default
-        regex: '\b\d{11}\b'
+        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-zA-Z]{2,}\b'
         action: "mask"
 
-  # AI Guard Engine (Qwen3Guard, Mica, Granite Guardian)
+  # AI Guard Engine (Laya MLX, Qwen3Guard, Granite Guardian, Liquid D1, PPLX Decider, Mica)
   guard:
     enabled: true
     discovery:
@@ -81,30 +98,43 @@ filters:
       ollama_url: "http://127.0.0.1:11434"
       docker_url: "http://127.0.0.1:8088"
       custom_url: ""               # Custom OpenAI-compatible URL
+    max_payload_length: 128        # Fast-path promotion threshold (chars)
+    min_word_count: 5              # Fast-path promotion threshold (words)
+    fast_path_tools: []            # Optional custom override for built-in fast-path globs
+    critical_blocks: []            # Optional custom override for built-in critical-block globs
+    l1_patterns: []                # Optional custom override for built-in L1 rules
 
   # Human-in-the-Loop Interceptor for destructive tool calls
   hitl:
     enabled: true
     destructive_tools:
       - "write_to_db"
-      - "delete_record"
+      - "delete_records"
+      - "execute_sql"
       - "send_email"
-      - "para_transferi"
-    approval_mode: "cli"           # "cli" or "webhook"
+    approval_mode: "cli"           # "cli" (dual-channel TTY/UI/macOS alert) or "webhook"
     webhook_url: ""                # Webhook URL for remote notifications
-    timeout_seconds: 60            # Seconds before approval request times out
+    timeout_seconds: 60            # Baseline wait seconds (overridden live by guard.hitl_timeout_sec)
 
   # Infinite loop prevention
   loop_protection:
     enabled: true
-    max_repeat: 3                  # Identical calls allowed per window; the next call is blocked
-    window_seconds: 10             # Sliding time window in seconds (see loop-protection page)
+    max_repeat: 5                  # Standalone generated config default: 5 (code fallback: 3)
+    window_seconds: 15             # Standalone generated config default: 15s (code fallback: 10s)
+    exclude_tools: []
+    overrides: []
+    ttl_seconds: 300               # Idle entry lifetime
+    cleanup_interval_seconds: 60   # Eviction sweep interval
+    max_keys: 10000                # LRU cap across tracked call histories
 
   # Token-Bucket Rate Limiter
   rate_limiting:
     enabled: true
-    max_burst: 5                   # Bucket capacity per agent and user (see rate-limiting page)
-    refill_rate: 1.0               # Replenish rate (tokens/sec)
+    max_burst: 50                  # Standalone generated config default: 50 (code fallback: 5)
+    refill_rate: 10.0              # Standalone generated config default: 10.0 tokens/sec (code fallback: 1.0)
+    ttl_seconds: 300
+    cleanup_interval_seconds: 60
+    max_keys: 10000
 
 # Audit Telemetry Log File
 audit_log:
@@ -116,8 +146,12 @@ audit_log:
 # Local DuckDB Telemetry & Analytics
 telemetry:
   enabled: true
-  retention_days: 30               # Default: 30 days
+  # db_path: "~/.faradaiwire/wire.duckdb"
+  retention_days: 30               # Default: 30 days (live override via maintenance.audit_retention_days)
+  max_size_bytes: 1073741824       # Default: 1 GB
   max_payload_bytes: 524288        # Default: 512 KB
+  buffer_size: 4096                # Async channel capacity
+  batch_flush_ms: 100              # Batch flush interval in ms
 
 # Structured Runtime Logging
 logging:

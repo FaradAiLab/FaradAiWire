@@ -5,7 +5,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/auth"
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 )
 
 const (
@@ -31,9 +34,10 @@ type AdminSessionRequest struct {
 }
 
 type loginAttemptState struct {
-	failures    int
-	lockedUntil time.Time
-	lastSeen    time.Time
+	failures      int
+	lockedUntil   time.Time
+	lastSeen      time.Time
+	lockoutLogged bool
 }
 
 type adminLoginLimiter struct {
@@ -48,22 +52,76 @@ func newAdminLoginLimiter() *adminLoginLimiter {
 }
 
 func (l *adminLoginLimiter) isLocked(ip string, now time.Time) bool {
+	locked, _, _ := l.checkLock(ip, now)
+	return locked
+}
+
+// checkLock reports whether ip is currently locked out, the remaining wait time in seconds
+// (rounded up and clamped to >= 1), and whether this lockout window still needs its single
+// security audit log emission.
+func (l *adminLoginLimiter) checkLock(ip string, now time.Time) (locked bool, retryAfterSec int, emitAudit bool) {
 	if l == nil || ip == "" {
-		return false
+		return false, 0, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	st, ok := l.attempts[ip]
 	if !ok || st == nil {
-		return false
+		return false, 0, false
 	}
-	if !st.lockedUntil.IsZero() && now.Before(st.lockedUntil) {
-		return true
-	}
-	if !st.lockedUntil.IsZero() && !now.Before(st.lockedUntil) {
+	if !st.lockedUntil.IsZero() {
+		if now.Before(st.lockedUntil) {
+			rem := int(math.Ceil(st.lockedUntil.Sub(now).Seconds()))
+			if rem < 1 {
+				rem = 1
+			}
+			if !st.lockoutLogged {
+				st.lockoutLogged = true
+				emitAudit = true
+			}
+			return true, rem, emitAudit
+		}
 		delete(l.attempts, ip)
 	}
-	return false
+	return false, 0, false
+}
+
+func (l *adminLoginLimiter) evictLocked(now time.Time) {
+	for k, v := range l.attempts {
+		if v == nil || (!v.lockedUntil.IsZero() && !now.Before(v.lockedUntil)) || (v.lockedUntil.IsZero() && now.Sub(v.lastSeen) > time.Hour) {
+			delete(l.attempts, k)
+		}
+	}
+	if len(l.attempts) < maxTrackedLoginIPs {
+		return
+	}
+	// Evict the oldest unlocked entry first so active brute-force lockouts cannot be cleared by IP flooding.
+	var oldestUnlockedKey string
+	var oldestUnlockedTime time.Time
+	for k, v := range l.attempts {
+		if v != nil && (v.lockedUntil.IsZero() || !now.Before(v.lockedUntil)) {
+			if oldestUnlockedKey == "" || v.lastSeen.Before(oldestUnlockedTime) {
+				oldestUnlockedKey = k
+				oldestUnlockedTime = v.lastSeen
+			}
+		}
+	}
+	if oldestUnlockedKey != "" {
+		delete(l.attempts, oldestUnlockedKey)
+		return
+	}
+	// Every tracked slot holds an active lockout; evict only the earliest-expiring lockout.
+	var soonestKey string
+	var soonestExpiry time.Time
+	for k, v := range l.attempts {
+		if v != nil && (soonestKey == "" || v.lockedUntil.Before(soonestExpiry)) {
+			soonestKey = k
+			soonestExpiry = v.lockedUntil
+		}
+	}
+	if soonestKey != "" {
+		delete(l.attempts, soonestKey)
+	}
 }
 
 func (l *adminLoginLimiter) recordFailure(ip string, now time.Time, maxAttempts int, lockoutSec int) {
@@ -78,20 +136,17 @@ func (l *adminLoginLimiter) recordFailure(ip string, now time.Time, maxAttempts 
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.attempts) >= maxTrackedLoginIPs {
-		for k, v := range l.attempts {
-			if v == nil || now.Sub(v.lastSeen) > time.Hour {
-				delete(l.attempts, k)
-			}
-		}
-		if len(l.attempts) >= maxTrackedLoginIPs {
-			l.attempts = make(map[string]*loginAttemptState)
-		}
-	}
 	st, ok := l.attempts[ip]
+	if !ok && len(l.attempts) >= maxTrackedLoginIPs {
+		l.evictLocked(now)
+	}
 	if !ok || st == nil {
 		st = &loginAttemptState{}
 		l.attempts[ip] = st
+	} else if !st.lockedUntil.IsZero() && !now.Before(st.lockedUntil) {
+		st.failures = 0
+		st.lockedUntil = time.Time{}
+		st.lockoutLogged = false
 	}
 	st.failures++
 	st.lastSeen = now
@@ -356,17 +411,34 @@ func clientIPFromRequest(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
+func writeAdminLockoutError(w http.ResponseWriter, retryAfterSec int) {
+	if retryAfterSec < 1 {
+		retryAfterSec = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+	writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", fmt.Sprintf("Too many failed authentication attempts; try again in %d seconds.", retryAfterSec))
+}
+
 func (a *AdminServer) authenticateAndSetSessionCookie(w http.ResponseWriter, r *http.Request, rawCredential, flow string, jsonUnauthorized bool) bool {
 	clientIP := clientIPFromRequest(r)
 	now := time.Now()
-	if a.loginLimiter != nil && a.loginLimiter.isLocked(clientIP, now) {
-		slog.WarnContext(r.Context(), "Admin login blocked by rate limiter lockout",
+	if locked, retryAfterSec, emitAudit := a.loginLimiter.checkLock(clientIP, now); locked {
+		// Warn once per lockout window; repeat blocked attempts log at Debug to avoid log floods.
+		lockLevel := slog.LevelDebug
+		if emitAudit {
+			lockLevel = slog.LevelWarn
+		}
+		slog.Log(r.Context(), lockLevel, "Admin login blocked by rate limiter lockout",
 			slog.String("flow", flow),
 			slog.String("client_ip", clientIP),
 			slog.String("reason", "TOO_MANY_ATTEMPTS"),
+			slog.Int("retry_after_sec", retryAfterSec),
 		)
-		a.logSecurityAuditAs(r, "anonymous", "unknown", "admin_auth_lockout", flow, "admin_auth", r.URL.Path, "locked", "too_many_failed_attempts", nil)
-		writeError(w, http.StatusTooManyRequests, "TOO_MANY_ATTEMPTS", "Too many failed authentication attempts; try again later")
+		if emitAudit {
+			a.logSecurityAuditAs(r, "anonymous", "unknown", "admin_auth_lockout", flow, "admin_auth", r.URL.Path, "locked", "too_many_failed_attempts", nil)
+		}
+		metrics.Default().IncAuthFailure("admin", "too_many_attempts")
+		writeAdminLockoutError(w, retryAfterSec)
 		return false
 	}
 
@@ -382,6 +454,7 @@ func (a *AdminServer) authenticateAndSetSessionCookie(w http.ResponseWriter, r *
 			slog.String("reason", "INVALID_CREDENTIALS"),
 		)
 		a.logSecurityAuditAs(r, "anonymous", "unknown", "admin_auth_failed", flow, "admin_auth", r.URL.Path, "denied", "invalid_credentials", nil)
+		metrics.Default().IncAuthFailure("admin", "invalid_credentials")
 		if jsonUnauthorized {
 			writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid API key")
 		} else {
@@ -396,6 +469,7 @@ func (a *AdminServer) authenticateAndSetSessionCookie(w http.ResponseWriter, r *
 			slog.String("reason", "ADMIN_ROLE_REQUIRED"),
 		)
 		a.logSecurityAuditAs(r, actorID, "non_admin", "admin_auth_forbidden", flow, "admin_auth", r.URL.Path, "denied", "admin_role_required", nil)
+		metrics.Default().IncAuthFailure("admin", "admin_role_required")
 		writeError(w, http.StatusForbidden, "ADMIN_ROLE_REQUIRED", "Forbidden: admin role required; scoped agent keys are restricted to ingress")
 		return false
 	}

@@ -31,8 +31,8 @@ graph TD
             end
             
             subgraph DeepPath ["Deep Path (15-40ms)"]
-                D_Guard["Local AI Guard\n(Ollama / FaradAiGuard / Unix Socket)"]
-                D_HITL["Human-in-the-Loop Interceptor\n(TTY Prompt or Webhook)"]
+                D_Guard["Local AI Guard\n(Ollama / Docker / Custom HTTP)"]
+                D_HITL["Human-in-the-Loop Interceptor\n(Admin WebSocket/CLI/Webhook)"]
             end
 
             Telemetry["Embedded DuckDB Analytics & Structured JSONL Audit"]
@@ -70,14 +70,14 @@ To maintain $<1\text{ ms}$ average latency overhead across high-frequency agent 
 ### 3. Hexagonal Proxy Layering & Zero-IO Core
 The core security engine is decoupled from HTTP, SSE, and Stdio transport details:
 - **Transport Adapters:** Handle frame serialization, SSE keep-alives, and process piping.
-- **Filter Pipeline Interface:** Receives canonical in-memory message structs (`pkg/mcp.Message`), ensuring filters can be tested deterministically with zero network I/O.
+- **Filter Pipeline Interface:** Receives canonical in-memory request/response structs (`pkg/mcp.Request` and `pkg/mcp.Response`), plus unified bidirectional `SecurityFilter` components (`ExecuteRequest` / `ExecuteResponse`), ensuring filters can be tested deterministically with zero network I/O.
 - **Upstream Dispatcher:** Dispatches approved calls to remote servers via SSRF-safe HTTP clients or local subprocesses with OS-level process group isolation (`syscall.Setpgid`).
 
 ---
 
 ## Filter Pipeline Execution Hierarchy
 
-Filters execute in strict order defined by `OrderPolicy` precedence constants:
+Filters execute in strict ascending `Order()` sequence on ingress (and ascending `Order()` for responses), using well-known order constants:
 
 ```
 [Ingress Frame]
@@ -92,7 +92,7 @@ Filters execute in strict order defined by `OrderPolicy` precedence constants:
 3. Loop Protection          (Order: 15)  ── Halts repeated identical tool calls
       │
       ▼
-4. Extension / Policy Hook  (Order: 20)  ── Custom policy rules
+4. Reserved Policy Slot     (Order: 20)  ── OrderPolicy extension point
       │
       ▼
 5. JSON Schema Validation   (Order: 30)  ── Validates arguments; tracks schema changes
@@ -116,8 +116,8 @@ Any filter returning a terminal error (`*mcp.Error`) immediately aborts pipeline
 
 ## Memory & Concurrency Design (Go 1.25+)
 
-FaradAiWire is engineered in Go for minimal footprint and extreme concurrency:
-- **Zero-Allocation Hot Path:** Payload inspection reuses `sync.Pool` byte buffers and zero-copy byte slices to achieve sub-millisecond P99 response times.
+FaradAiWire is engineered in Go for minimal footprint and high concurrency:
+- **Hot-Swap Concurrency & Bounded Buffering:** Configuration updates atomically rebuild filter pipelines behind `RWMutex` read locks, while telemetry workers consume bounded async channels with fail-closed payload size and preview caps.
 - **Context Propagation:** All filters and upstream dials honor `context.Context` cancellation and deadline timeouts. When an agent client disconnects, running subprocesses and inference HTTP calls terminate immediately without leaking goroutines.
 - **Atomic Pipeline Swapping:** Hot-reloading (`config.yaml`) updates use atomic pointers (`sync/atomic`), ensuring in-flight requests complete against the existing configuration while new requests immediately use the reloaded rules.
 - **Embedded DuckDB Analytics:** Telemetry is batched in an in-memory queue and committed to DuckDB in background worker goroutines, decoupling database write latency from request processing.

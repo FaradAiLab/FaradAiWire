@@ -1,52 +1,45 @@
 # FaradAiWire Codebase Review Guide
 
-This guide outlines the recommended sequence and logical flow for reviewing the **FaradAiWire** codebase. Follow this order to understand the architecture step-by-step.
+This guide outlines the recommended sequence and logical flow for reviewing the **FaradAiWire** codebase (`v0.1.8`). Follow this order to understand the architecture step-by-step.
 
 ---
 
 ## 1. Entrypoint & Protocol Basics
 Start here to understand how the gateway boots up and how messages are formatted.
 * **[cmd/faradaiwire/main.go](cmd/faradaiwire/main.go)**
-  - The CLI entrypoint. Review the `run` (stdio/sse proxy runner), `audit` (static scanner), and `version` subcommands. Pay attention to how OS signals are handled for graceful shutdown.
+  - The CLI entrypoint and subcommands: `run` (stdio/sse proxy runner), `adopt` (IDE MCP importer), `connect` (MCP stdio-to-HTTP bridge), `export` (Direct Native MCP Exporter), `doctor` (host diagnostics), `guard` (AI Guard model lifecycle), `token` (Admin key inspector/rotator), `skill-audit` (static skill scanner), `audit` (`audit verify` DuckDB/JSONL verifier), and `version`.
 * **[pkg/mcp/protocol.go](pkg/mcp/protocol.go)**
-  - Defines the core JSON-RPC 2.0 structures and standard security error codes (`-32000` through `-32009`, including `ErrPolicyDenied = -32003`) used to report gateway violations back to the LLM agent.
+  - Defines the core JSON-RPC 2.0 structures and standard security error codes (`-32000` through `-32010`, including `ErrPolicyDenied = -32003` and `ErrSSRFBlocked = -32010`) used to report gateway violations back to the LLM agent.
 
 ## 2. Configuration & Filter Pipeline Orchestration
-Understand how rules are loaded, hot-reloaded dynamically, and executed sequentially.
+Understand how rules are loaded, overlaid via DuckDB, hot-reloaded dynamically, and executed sequentially.
 * **[internal/config/provider.go](internal/config/provider.go) & [yaml.go](internal/config/yaml.go)**
-  - Code abstraction for config loading. Allows easy swapping from file-based config to dynamic configurations.
+  - Configuration loading, `~/` home-directory expansion, env/CLI precedence, and standalone baseline generation.
+* **[internal/settings/registry.go](internal/settings/registry.go) & [filters.go](internal/settings/filters.go)**
+  - Live DuckDB `system_settings` overlay (24 operational settings, 4 `guard.discovery.*` keys, and 7 `filters.*` switches) layered atop read-only `config.yaml`.
 * **[internal/config/watcher.go](internal/config/watcher.go)**
-  - Employs `fsnotify` to monitor the config YAML, automatically hot-reloading changes in memory without gateway downtime.
+  - Employs `fsnotify` (with a 500ms debounce) to monitor `config.yaml` and hot-reload atomically without gateway downtime.
 * **[pkg/filter/filter.go](pkg/filter/filter.go) & [internal/filter/pipeline.go](internal/filter/pipeline.go)**
-  - Defines the `SecurityFilter` interface and canonical execution ordering (`OrderPrefill`, `OrderRateLimit`, `OrderLoopProtection`, `OrderPolicy`, `OrderSchemaValidation`, `OrderDLP`, `OrderGuard`, `OrderInjectionScanner`, `OrderHITL`). The `Pipeline` class chains these filters together and executes them sequentially. External filters can be registered dynamically via `pipeline.RegisterFilter(f)`.
+  - Defines the `SecurityFilter` interface and canonical execution ordering (`OrderPrefill`, `OrderRateLimit`, `OrderLoopProtection`, `OrderPolicy`, `OrderSchemaValidation`, `OrderDLP`, `OrderGuard`, `OrderInjectionScanner`, `OrderHITL`). The `Pipeline` chains filters sequentially in ascending order for both requests and responses, routed by **[internal/filter/adaptive/router.go](internal/filter/adaptive/router.go)**.
 
-## 3. Security Filters (Core Guardrails)
-Review the individual security filters. Each implements specific logic for preventing AI/LLM attacks.
-* **[prefill.go](internal/filter/prefill/prefill.go)**
-  - Prefill / Sockpuppeting block. Inspects the end of message history arrays to ensure they don't terminate with an assistant role block.
-* **[ratelimit.go](internal/filter/ratelimit/ratelimit.go)**
-  - Token-bucket rate limiting per agent/client to prevent resource exhaustion and denial of service.
-* **[loop.go](internal/filter/loop/loop.go)**
-  - Autonomous loop protection. Detects recursive or repeating tool invocations within sliding execution windows.
-* **[schema.go](internal/filter/schema/schema.go)**
-  - Parameter validation and baseline drift defense. Caches tools' JSON Schemas, validates client argument payloads, and pins/warns if schema drift is detected.
-* **[injection.go](internal/filter/injection/injection.go)**
-  - Response payload scanner. Intercepts tool execution outputs to block indirect prompt injection patterns.
-* **[dlp.go](internal/filter/dlp/dlp.go)**
-  - Data Loss Prevention. Matches and masks sensitive PII (like credit card patterns) before forwarding them to the LLM agent.
-* **[hitl.go](internal/filter/hitl/hitl.go)**
-  - Human-in-the-Loop gate. Intercepts destructive tool calls (like sending email) and blocks them unless manual CLI or webhook confirmation is received.
+## 3. Security Filters & Supporting Guardrails
+Review the individual security filters and boundary guards:
+* **[internal/filter/prefill/prefill.go](internal/filter/prefill/prefill.go)** — Prefill / sockpuppeting block.
+* **[internal/filter/limit/limit.go](internal/filter/limit/limit.go)** — Both Token-Bucket `RateLimitFilter` and sliding-window `LoopFilter` (backed by [store.go](internal/filter/limit/store.go)).
+* **[internal/filter/schema/schema.go](internal/filter/schema/schema.go)** — JSON Schema parameter validation and drift logging (`baseline_pinning` / `dynamic_capture`).
+* **[internal/filter/dlp/dlp.go](internal/filter/dlp/dlp.go)** — Data Loss Prevention (`block`, `mask`, `hitl`, `audit`), RFC 3986 URL canonicalization pre-scan, and per-agent Policy Pack compilation.
+* **[internal/guard/filter.go](internal/guard/filter.go) & [filter_pipeline.go](internal/guard/filter_pipeline.go)** — Two-tier AI Guard (`L1` regex + `L2` neural HTTP/MLX/Ollama/Docker inference) protecting requests and scanning tool responses for indirect prompt injection.
+* **[internal/filter/hitl/hitl.go](internal/filter/hitl/hitl.go)** — Human-in-the-Loop gate honoring live `guard.hitl_timeout_sec` across CLI, Web Console WebSocket, macOS UserNotifications ([internal/notify/](internal/notify/)), and SSRF-checked webhooks.
+* **Boundary Guards:** **[internal/transport/](internal/transport/)** (SSRF-safe HTTP dialing & redirect verification), **[internal/pathguard/path_guard.go](internal/pathguard/path_guard.go)** (workspace path sandboxing), and **[internal/processguard/guard.go](internal/processguard/guard.go)** (stdio command sanitization).
 
-## 4. Communication Proxy Layer
-Inspect how client connections are intercepted and mapped to user context headers.
-* **[internal/proxy/stdio.go](internal/proxy/stdio.go)**
-  - Redirection logic for command-line spawned stdio sub-processes.
-* **[internal/proxy/sse.go](internal/proxy/sse.go)**
-  - SSE & Streamable HTTP Reverse Proxy. Enforces fail-closed `Authorization: Bearer` authentication, canonical URL path routing (`/sse/{profile}`, `/mcp/{profile}`, `/sse/{profile}/{tool_source}`, `/mcp/{profile}/{tool_source}`), and asynchronous request-response correlation over HTTP streams.
+## 4. Gateway, Control Plane, Storage & Web Console
+* **[internal/gateway/](internal/gateway/)** — Gateway server lifecycle, Phased Ingress Draining, and bootstrap provisioning (`keys/api_keys.json` & default profile seeding).
+* **[internal/proxy/sse.go](internal/proxy/sse.go), [stdio.go](internal/proxy/stdio.go) & [internal/session/](internal/session/)** — SSE, Streamable HTTP, and stdio transports; Bearer-only auth; canonical URL routing (`/sse/{profile}`, `/mcp/{profile}`); SSRF/outage JSON-RPC error mapping (`-32010` / `-32603`); and correlation store.
+* **[internal/middleware/ratelimit.go](internal/middleware/ratelimit.go) & [security.go](internal/middleware/security.go)** — Per-IP HTTP rate limiting (active by default unless `enabled: false`, exempting `GET`/`HEAD /health`) and CORS header exposition (`Mcp-Session-Id`, `Retry-After`).
+* **[internal/admin/server.go](internal/admin/server.go) & [handlers_auth.go](internal/admin/handlers_auth.go)** — Admin REST & `/ws` plane, CSRF/CSWSH Origin enforcement, `faw_admin_session` cookies, and flat brute-force lockout (`Retry-After`, `TOO_MANY_ATTEMPTS`).
+* **Domain Persistence & Telemetry:** **[internal/agent/](internal/agent/)** (Security Profiles & archives), **[internal/protocol/](internal/protocol/)** (Tool Sources & 20 presets), **[internal/policy/](internal/policy/)** (10 Policy Packs, 47 rules, RE2 simulator), **[internal/telemetry/duckdb/](internal/telemetry/duckdb/)** & **[internal/logger/auditlog.go](internal/logger/auditlog.go)** (4-field invocations, `security_audit_logs`, v2 integrity hashing, segment-anchored JSONL logs), **[internal/metrics/](internal/metrics/)** (OpenMetrics), **[internal/mcpconfig/](internal/mcpconfig/)** & **[internal/mcpexport/](internal/mcpexport/)** (IDE adoption, array/map `mcp_tools.json` migration, and native export), and **[web/](web/)** (React/Tailwind embedded Web Console).
 
 ## 5. Integration Suite & Testing
-Review the automated test suite and benchmarks to see how all the filters interact.
-* **Go Unit & Race Tests (`go test -race ./...`)**
-  - Runs all unit tests, adaptive routing benchmarks, and pipeline concurrency safety checks.
-* **[verify/mock_server/main.go](verify/mock_server/main.go)**
-  - Standalone mock MCP server supporting both `stdio` and `sse` transports for end-to-end proxy verification.
+* **Go Unit & Race Tests (`make test && make lint`):** Runs `go test -race ./...` and `go vet ./...` across all packages.
+* **Web Console Suite (`cd web && npx tsc --noEmit && node --test ... && npm run build`):** Type-checks, tests audit utilities, and builds the Vite bundle embedded via `internal/web/`.
+* **[verify/mock_server/main.go](verify/mock_server/main.go):** Standalone mock MCP server supporting `stdio` and `sse` transports for end-to-end verification.

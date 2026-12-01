@@ -67,13 +67,15 @@ export class ProbeError extends Error {
   errorCode?: string
   statusCode?: number
   remediation?: string
+  retryAfterSec?: number
 
-  constructor(message: string, errorCode?: string, statusCode?: number, remediation?: string) {
+  constructor(message: string, errorCode?: string, statusCode?: number, remediation?: string, retryAfterSec?: number) {
     super(message)
     this.name = 'ProbeError'
     this.errorCode = errorCode
     this.statusCode = statusCode
     this.remediation = remediation
+    this.retryAfterSec = retryAfterSec
   }
 }
 
@@ -109,9 +111,9 @@ function dispatchUnauthorizedIfNeeded(status: number): void {
   }
 }
 
-function toProbeError(data: unknown, fallbackMsg: string, httpStatus?: number): ProbeError {
+function toProbeError(data: unknown, fallbackMsg: string, httpStatus?: number, retryAfterSec?: number): ProbeError {
   if (!data || typeof data !== 'object') {
-    return new ProbeError(fallbackMsg, undefined, httpStatus)
+    return new ProbeError(fallbackMsg, undefined, httpStatus, undefined, retryAfterSec)
   }
   const obj = data as Record<string, unknown>
   let errMsg = fallbackMsg
@@ -123,7 +125,14 @@ function toProbeError(data: unknown, fallbackMsg: string, httpStatus?: number): 
   const errorCode = typeof obj.error === 'string' ? obj.error : undefined
   const statusCode = typeof obj.status_code === 'number' ? obj.status_code : httpStatus
   const remediation = typeof obj.remediation === 'string' ? obj.remediation : undefined
-  return new ProbeError(errMsg, errorCode, statusCode, remediation)
+  return new ProbeError(errMsg, errorCode, statusCode, remediation, retryAfterSec)
+}
+
+function parseRetryAfterHeader(res: Response): number | undefined {
+  const raw = res.headers.get('Retry-After')
+  if (!raw) return undefined
+  const parsed = Number.parseInt(raw.trim(), 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
 }
 
 interface RequestOptions extends RequestInit {
@@ -145,13 +154,14 @@ async function request<T>(url: string, options?: RequestOptions): Promise<T> {
       dispatchUnauthorizedIfNeeded(res.status)
     }
     const fallback = `Request failed: ${res.status} ${res.statusText}`
+    const retryAfterSec = parseRetryAfterHeader(res)
     let parsed: unknown = null
     try {
       parsed = await res.json()
     } catch {
       // ignore
     }
-    throw toProbeError(parsed, fallback, res.status)
+    throw toProbeError(parsed, fallback, res.status, retryAfterSec)
   }
 
   return res.json()
@@ -399,9 +409,6 @@ export const api = {
       body: JSON.stringify(payload),
       signal,
     }),
-
-  // MCP Tools
-  getMCPTools: (signal?: AbortSignal) => request<{ tools: ToolMetadata[] }>('/admin/mcp/tools', { signal }),
 
   // Audit Logs, Analytics, Security Events & Integrity Verification
   getAuditLogs: (params?: AuditLogsQueryParams, signal?: AbortSignal) => {

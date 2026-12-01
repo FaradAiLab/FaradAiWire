@@ -22,7 +22,7 @@ graph TD
 
 ## 1. Defining Agent Profiles
 
-In your project's `agents/` folder (configured via `agents_dir: "./agents"` in `config.yaml`), create a YAML file for each agent persona:
+In your workspace's `agents/` directory (configured via `agents_dir: "~/.faradaiwire/agents"` in `config.yaml`), profiles can be managed either as versioned Web Console manifests (`agents/<profile>/current/config.json`) or standalone YAML files (`agents/<profile>.yaml`). See [Profile Studio](/docs/wire/08-web-console/profile-studio/) for visual profile authoring and version rollback.
 
 ### Example: `agents/code-reviewer.yaml`
 ```yaml

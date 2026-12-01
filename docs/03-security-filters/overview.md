@@ -12,7 +12,7 @@ graph LR
     Frame["Inbound JSON-RPC Frame"] --> F1["Prefill Guard\n(Order: 5)"]
     F1 --> F2["Rate Limiting\n(Order: 10)"]
     F2 --> F3["Loop Protection\n(Order: 15)"]
-    F3 --> F4["Policy Hook\n(Order: 20)"]
+    F3 --> F4["Policy Hook Slot\n(Reserved Order: 20)"]
     F4 --> F5["Schema Validation\n(Order: 30)"]
     F5 --> F6["DLP Engine\n(Order: 50)"]
     F6 --> F7["Semantic Guard\n(Order: 55)"]
@@ -43,6 +43,14 @@ Each control has its own page with the exact behavior, every configurable value 
 | Data Loss Prevention | `dlp` | [DLP](/docs/wire/03-security-filters/dlp/) |
 | AI Guard | `guard` | [AI Guard](/docs/wire/03-security-filters/prompt-guard/) |
 | Human-In-The-Loop | `hitl` | [HITL](/docs/wire/03-security-filters/hitl/) |
+
+---
+
+## Response Pipeline & Adaptive Routing
+
+- **Response execution order:** `ProcessResponse` runs registered filters implementing `SecurityFilter` or `ResponseFilter` in the **same ascending `Order()` sequence** (`schema_validation` captures `tools/list` results -> `dlp` redacts/blocks/`hitl`s sensitive data -> `guard` inspects tool results for indirect prompt injection).
+- **Adaptive routing (`filters.adaptive`):** When `filters.adaptive.enabled` is `true`, calls classified as `FAST_PATH` execute `FastPathFilterNames` (`prefill_block`, `rate_limiting`, `loop_protection`, `schema_validation`, `dlp`, `guard`), skipping `DEEP_PATH`-only filters such as `hitl`. By default, tools remain on `DEEP_PATH` unless matched by `fast_path_tools` (with `deep_path_tools` always winning on overlap).
+- **Additional Gateway Guards:** HTTP/SSE/Streamable targets also pass through SSRF egress validation ([config.yaml](/docs/wire/04-configuration/config-yaml/)), stdio subprocess commands pass `ProcessGuard` & workspace boundary `PathGuard`, compiled rule bundles are managed in [Policy Packs](/docs/wire/08-web-console/policy-packs/), and skill packages can be audited with [`faradaiwire audit`](/docs/wire/05-cli-reference/audit/).
 
 ---
 
@@ -78,11 +86,15 @@ A filter does not return a verdict enum. The outcome is expressed through the re
 | :--- | :--- | :--- |
 | `-32001` | `ErrPrefillInjection` | Prefill Guard |
 | `-32002` | `ErrSchemaValidation` | Schema Validation |
+| `-32003` | `ErrPolicyDenied` | Policy Hook / Custom Policy Filters |
 | `-32004` | `ErrDLPViolation` | DLP, Guard |
 | `-32006` | `ErrIndirectInjection` | Guard (response path) |
+| `-32007` | `ErrToolSchemaDrift` | Schema Drift Detection (reserved) |
 | `-32008` | `ErrLoopDetected` | Loop Protection |
 | `-32009` | `ErrRateLimitExceeded` | Rate Limiting |
+| `-32010` | `ErrSSRFBlocked` | SSRF Egress Guardrail / Upstream Redirect Guard |
 | `-32000` | `ErrHITLDenied` | HITL, DLP, Guard |
+| `-32603` | `ErrInternalError` | Upstream MCP server unreachable or internal filter failure |
 
 ---
 

@@ -674,6 +674,8 @@ func normalizeFilter(f string) string {
 		return "pipeline"
 	case "upstream":
 		return "upstream"
+	case "ssrf_guard", "ssrf":
+		return "ssrf_guard"
 	default:
 		return "other"
 	}
@@ -754,7 +756,7 @@ func normalizeAuthReason(reason string) string {
 		return "admin_role_required"
 	case "too_many_attempts", "too_many_failed_attempts":
 		return "too_many_attempts"
-	case "invalid_api_key", "invalid_or_missing_credentials":
+	case "invalid_api_key", "invalid_or_missing_credentials", "invalid_credentials":
 		return "invalid_api_key"
 	case "agent_access_denied":
 		return "agent_access_denied"

@@ -13,10 +13,13 @@ FaradAiWire supports comprehensive configuration through environment variables. 
 
 Settings are resolved in the following order (highest precedence first):
 
-1. **CLI Flags** (e.g. `--port 9000`, `--host 0.0.0.0`)
+1. **CLI Flags** (e.g. `--port 9000`, `--host 0.0.0.0`, `--admin-host 0.0.0.0`, `--admin-port 19415`)
 2. **Configuration File** (`config.yaml` or `~/.faradaiwire/config.yaml`) for explicit host/port bindings (`listen_host`, `admin_host`, `listen_port`, `admin_port` — leave commented out when using env overrides)
-3. **Environment Variables** (also takes precedence over `config.yaml` for `FARADAI_WIRE_ALLOW_STDIO`, `FARADAI_WIRE_ALLOW_LOCAL_TARGETS`, `FARADAI_WIRE_LOG_LEVEL`, and `FARADAI_WIRE_GUARD_*_URL`)
+3. **Environment Variables** (also takes precedence over `config.yaml` for `FARADAI_WIRE_ALLOW_STDIO`, `FARADAI_WIRE_ALLOW_LOCAL_TARGETS`, `FARADAI_WIRE_LOG_LEVEL`, `FARADAI_WIRE_GUARD_*_URL`, and `FARADAI_ALERT_*`)
 4. **Hardcoded Defaults** (defined in Go package `internal/config`)
+
+> [!NOTE]
+> The legacy `FARADAI_WIRE_ADMIN_TOKEN` environment variable is ignored. Gateway Admin authentication exclusively validates persistent hashed keys from `keys/api_keys.json` (`faradaiwire token [--rotate]`) and Web Console session cookies (`/admin/auth/session`).
 
 ---
 
@@ -37,11 +40,16 @@ Settings are resolved in the following order (highest precedence first):
 | **`FARADAI_WIRE_AUDIT_HMAC_KEY`** | *(None)* | Optional key that signs the audit hash chain with HMAC-SHA256 (`v2-hmac`). Must match when running `faradaiwire audit verify` / `GET /admin/audit/verify`. |
 | **`FARADAI_WIRE_ALLOW_STDIO`** | `true` | Highest-precedence switch for local stdio MCP subprocesses; `false` disables stdio upstreams (and local-target SSRF relaxation). The official Docker image sets `false`, so containers support **only Remote SSE and Streamable HTTP** upstreams; use a native install for local stdio MCP servers (`npx`, `python`, `git`). |
 | **`FARADAI_WIRE_ALLOW_INSECURE_HTTP`** | `false` | Allows `faradaiwire connect` to send a Bearer token over plain `http://` to untrusted non-loopback hosts (not recommended). |
-| **`FARADAI_WIRE_GUARDS_DIR`** | *(built-in default)* | Base directory for installed AI Guard model artifacts used by `faradaiwire guard`. |
-| **`FARADAI_WIRE_GUARD_OLLAMA_URL`** / **`FARADAI_WIRE_GUARD_DOCKER_URL`** | *(auto-discovery)* | Override AI Guard discovery endpoints for Ollama and the FaradAiGuard Docker sidecar. |
-| **`FARADAI_WIRE_NO_BANNER`** | `false` | Set `true` to suppress the terminal startup banner (also suppressed when `CI=true`). |
-| **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic. |
-| **`ADMIN_PORT`** | `19415` | Admin Console and REST API port. |
+| **`FARADAI_WIRE_GUARDS_DIR`** | `~/.faradaiwire/guards` | Base directory for installed AI Guard model artifacts used by `faradaiwire guard`. |
+| **`FARADAI_WIRE_GUARD_OLLAMA_URL`** / **`FARADAI_WIRE_GUARD_DOCKER_URL`** | *(auto-discovery)* | Override AI Guard discovery endpoints for Ollama (`http://127.0.0.1:11434`) and the FaradAiGuard Docker sidecar (`http://127.0.0.1:8088`). |
+| **`FARADAI_ALERT_DESKTOP_ENABLED`** | `true` | Enable/disable native macOS UserNotifications desktop alerts on start. |
+| **`FARADAI_ALERT_COOLDOWN_SEC`** | `60` | Minimum cooldown seconds between repeat desktop alerts of the same type. |
+| **`FARADAI_WIRE_DEFAULT_AGENT`** | *(None)* | Optional fallback Security Profile name when connecting without an explicit URL segment. |
+| **`FARADAI_WIRE_NO_BANNER`** | `false` | Set `true` to suppress the terminal startup banner (also suppressed when `CI=true` / `GITHUB_ACTIONS=true`, and colors disabled when `NO_COLOR` is set). |
+| **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic (`FARADAI_WIRE_PORT` and `PORT` are also honored when `LISTEN_PORT` is unset). |
+| **`ADMIN_PORT`** | `19415` | Admin Console and REST API port (`FARADAI_WIRE_ADMIN_PORT` also honored). |
+| **`FARADAI_WIRE_WEB_DEV_PORT`** | *(None)* | Adds a local Vite dev origin (`http://localhost:<port>`) to CORS origins during frontend development. |
+| **`CLINE_MCP_SETTINGS_PATH`** / **`CLINE_DATA_DIR`** | *(OS default)* | Optional path overrides used by `faradaiwire adopt` / `faradaiwire export` when locating Cline MCP settings outside default IDE paths. |
 
 ---
 
@@ -56,21 +64,24 @@ Settings are resolved in the following order (highest precedence first):
 
 ## Example `.env` File
 
-Copy the starter template from `.env.example`:
+Copy the starter template from `.env.example` (which includes optional overrides for `GATEWAY_ID`, `FARADAI_WIRE_HOME`, `FARADAI_WIRE_ALLOW_STDIO`, `FARADAI_WIRE_LOG_LEVEL`, `FARADAI_WIRE_AUDIT_HMAC_KEY`, `FARADAI_WIRE_GUARD_*_URL`, and `FARADAI_ALERT_*`):
 
 ```bash
-# Security Credentials
-AGENT_API_KEY=
-ADMIN_API_KEY=
+# Client-Side CLI Credentials
+# AGENT_API_KEY=
+# ADMIN_API_KEY=
 
 # Network Binding
 FARADAI_WIRE_HOST=127.0.0.1
 LISTEN_PORT=19410
+FARADAI_WIRE_ADMIN_HOST=127.0.0.1
 ADMIN_PORT=19415
 
-# Runtime Environment
-FARADAI_WIRE_ENV=development
+# Runtime Environment & Security Posture
+FARADAI_WIRE_ENV=production
+FARADAI_WIRE_ALLOW_STDIO=true
 FARADAI_WIRE_ALLOW_LOCAL_TARGETS=false
+FARADAI_WIRE_LOG_LEVEL=info
 ```
 
 Load environment variables automatically:

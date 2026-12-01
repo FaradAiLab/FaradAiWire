@@ -14,6 +14,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
+	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 )
 
@@ -23,6 +24,7 @@ func applyGuardFilterDependencies(
 	cat guard.CatalogStore,
 	sc *settings.Cache,
 	repo agent.Repository,
+	dn notify.DesktopNotifier,
 ) {
 	if hitl != nil {
 		gf.SetHITLDispatcher(hitl)
@@ -35,6 +37,9 @@ func applyGuardFilterDependencies(
 	}
 	if repo != nil {
 		gf.SetAgentRepository(repo)
+	}
+	if dn != nil {
+		gf.SetDesktopNotifier(dn)
 	}
 }
 
@@ -66,13 +71,14 @@ func (a *AdminServer) ensureGuardFilterRegistered(mgr guard.Manager) {
 	cat := a.getGuardCatalog()
 	sc := a.getSettingsCache()
 	repo := a.getAgentRepository()
+	dn := a.getDesktopNotifier()
 	if gf, ok := pl.GetFilter("guard").(*guard.GuardFilter); ok && gf != nil {
 		gf.SetManager(mgr)
-		applyGuardFilterDependencies(gf, hitl, cat, sc, repo)
+		applyGuardFilterDependencies(gf, hitl, cat, sc, repo, dn)
 		return
 	}
 	gf := guard.NewFilter(guardCfg, mgr)
-	applyGuardFilterDependencies(gf, hitl, cat, sc, repo)
+	applyGuardFilterDependencies(gf, hitl, cat, sc, repo, dn)
 	registerFilter(pl, gf)
 }
 

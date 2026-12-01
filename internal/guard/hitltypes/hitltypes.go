@@ -5,6 +5,7 @@ package hitltypes
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -13,11 +14,24 @@ var (
 	ErrHITLDenied = errors.New("human-in-the-loop approval denied")
 
 	// ErrHITLTimeout indicates approval timed out without operator interaction.
-	ErrHITLTimeout = errors.New("human-in-the-loop approval timed out after 60s without operator interaction")
+	ErrHITLTimeout = errors.New("human-in-the-loop approval timed out without operator interaction")
 
 	// ErrHeadlessFailClosed indicates approval failed-closed because no interactive channels are attached.
 	ErrHeadlessFailClosed = errors.New("human-in-the-loop approval denied: headless environment with neither TTY nor Web Console attached")
 )
+
+// OuterDeadlineBuffer pads caller context timeouts so HITLDispatcher's internal timer
+// expires first on genuine operator timeouts while retaining a bounded safety deadline.
+const OuterDeadlineBuffer = 5 * time.Second
+
+// FormatTimeoutError formats ErrHITLTimeout with the configured timeout duration in whole seconds.
+func FormatTimeoutError(timeout time.Duration) string {
+	secs := int(timeout.Round(time.Second).Seconds())
+	if secs <= 0 && timeout > 0 {
+		secs = int(timeout.Seconds())
+	}
+	return fmt.Sprintf("%s (after %ds)", ErrHITLTimeout.Error(), secs)
+}
 
 // HITLRequest holds the payload and semantic risk metadata for human-in-the-loop review.
 type HITLRequest struct {

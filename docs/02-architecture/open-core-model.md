@@ -41,7 +41,7 @@ graph TD
 | **Authentication** | Bearer token / Local loopback auth | Enterprise SSO (SAML 2.0, OIDC, Okta, Azure AD) |
 | **Authorization** | Regex DLP, schema pinning, HITL, AI Guard | **Open Policy Agent (OPA) & Rego** ABAC engine |
 | **Policy Distribution**| Local `config.yaml` with fsnotify hot-reload | Centralized bundle compilation & instant fleet push |
-| **Key Management** | Local keys in config / environment variables | **KMS BYOK** (AWS KMS, GCP KMS, HashiCorp Vault) |
+| **Key Management** | Local API keystore (`keys/api_keys.json` managed via `faradaiwire token` & Admin API) | **KMS BYOK** (AWS KMS, GCP KMS, HashiCorp Vault) |
 | **Crypto-Shredding** | Not applicable (Local files) | Instant cryptographic key destruction for GDPR/KVKK |
 | **Audit & Telemetry**| Embedded DuckDB & structured JSONL file | Real-time SIEM forwarding (Kafka, Splunk, Datadog) |
 | **Compliance Packs** | Developer community patterns | Curated baselines (KVKK, GDPR, QCB, HIPAA, SOC-2) |

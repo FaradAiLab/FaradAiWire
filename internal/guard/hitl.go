@@ -23,7 +23,7 @@ var (
 	// ErrHITLDenied indicates human-in-the-loop approval was denied by an operator.
 	ErrHITLDenied = hitltypes.ErrHITLDenied
 
-	// ErrHITLTimeout indicates approval timed out after 60s without operator interaction.
+	// ErrHITLTimeout indicates approval timed out without operator interaction.
 	ErrHITLTimeout = hitltypes.ErrHITLTimeout
 
 	// ErrHeadlessFailClosed indicates approval failed-closed because no interactive channels are attached.
@@ -304,7 +304,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	// 3. Await first response from either channel, or enforce 60s fail-closed expiration
+	// 3. Await first response from either channel, or enforce fail-closed timeout expiration
 	timeoutChannel := defaultTimeoutChannel(isTTYAvail, wsHub, allowRESTOnly)
 	select {
 	case dec := <-pa.respCh:

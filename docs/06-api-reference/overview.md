@@ -7,8 +7,8 @@ description: "Contract specifications for Admin REST APIs, JSON-RPC 2.0 Ingress 
 
 FaradAiWire exposes two distinct networking interfaces governed by physical port segregation:
 
-1. **Proxy Ingress API (Port 19410):** Streamed JSON-RPC 2.0 interface for AI agents (Claude Code, Cursor, Windsurf, custom SDKs).
-2. **Admin REST API (Port 19415):** Administrative control plane for configuration management, schema inspection, live telemetry, and Web Console UI.
+1. **Proxy Ingress API (Port 19410):** Streamed JSON-RPC 2.0 interface (`/sse`, `/message`, `/mcp`, plus `GET/HEAD /health`) for AI agents (Claude Code, Cursor, Windsurf, custom SDKs), authenticated with `Authorization: Bearer faw_live_...`.
+2. **Admin REST & WebSocket API (Port 19415):** Administrative control plane (`/admin/*`, `/ws`) for configuration management, Security Profiles, schema inspection, AI Guard lifecycle, live telemetry, and Web Console UI, authenticated via `Authorization: Bearer` (Admin role key from `keys/api_keys.json`) or `faw_admin_session` `HttpOnly` cookie on non-loopback binds.
 
 ---
 
@@ -22,8 +22,8 @@ graph TD
         V1 -->|"Invalid or Missing"| E401["HTTP 401 Unauthorized"]
     end
 
-    subgraph Admin Port [Port 19415: Admin Console]
-        Admin["Browser / Admin Client"] -->|"Loopback or Authorization: Bearer"| V2{"Loopback / CSRF / Auth"}
+    subgraph Admin Port [Port 19415: Admin Console & /ws]
+        Admin["Browser / Admin Client"] -->|"Loopback or Bearer / faw_admin_session"| V2{"Loopback / CSRF / Auth"}
         V2 -->|"Allowed"| AdminAPI["Admin REST Handlers"]
         V2 -->|"Denied"| E403["HTTP 403 Forbidden"]
     end

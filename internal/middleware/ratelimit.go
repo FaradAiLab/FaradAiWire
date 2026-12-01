@@ -2,11 +2,9 @@ package middleware
 
 import (
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,6 +132,7 @@ type RateLimitOptions struct {
 	WarnWindow    time.Duration
 	Counter       *atomic.Int64
 	OnRateLimited func(clientIP, path string)
+	SkipRequest   func(r *http.Request) bool
 }
 
 type rateLimitWarnBucket struct {
@@ -206,6 +205,10 @@ func HTTPRateLimitWithOptions(rate float64, burst int, opts RateLimitOptions) fu
 	agg := newRateLimitWarnAggregator(opts.WarnWindow)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if opts.SkipRequest != nil && opts.SkipRequest(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			ip := ClientIP(r)
 			if !limiter.Allow(ip) {
 				globalRateLimitDrops.Add(1)
@@ -230,116 +233,4 @@ func HTTPRateLimitWithOptions(rate float64, burst int, opts RateLimitOptions) fu
 			next.ServeHTTP(w, r)
 		})
 	}
-}
-
-// loginAttempt tracks consecutive authentication failures and lockout expirations.
-type loginAttempt struct {
-	failedCount  int
-	lockoutUntil time.Time
-	lastAttempt  time.Time
-}
-
-// LoginBruteForceProtector enforces exponential backoff and lockout thresholds against brute-force attacks.
-type LoginBruteForceProtector struct {
-	mu          sync.Mutex
-	attempts    map[string]*loginAttempt
-	maxAttempts int
-	lockoutSec  int
-	lastClean   time.Time
-}
-
-// NewLoginBruteForceProtector constructs a LoginBruteForceProtector.
-func NewLoginBruteForceProtector(maxAttempts int, lockoutSec int) *LoginBruteForceProtector {
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	if lockoutSec <= 0 {
-		lockoutSec = 60
-	}
-	return &LoginBruteForceProtector{
-		attempts:    make(map[string]*loginAttempt),
-		maxAttempts: maxAttempts,
-		lockoutSec:  lockoutSec,
-		lastClean:   time.Now(),
-	}
-}
-
-// IsLocked checks whether the IP is currently locked out or in an exponential backoff delay.
-func (p *LoginBruteForceProtector) IsLocked(ip string) (bool, int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	now := time.Now()
-	att, exists := p.attempts[ip]
-	if !exists {
-		return false, 0
-	}
-
-	if att.lockoutUntil.After(now) {
-		remaining := int(att.lockoutUntil.Sub(now).Seconds()) + 1
-		return true, remaining
-	}
-
-	return false, 0
-}
-
-// RecordFailure records a failed authentication attempt and returns whether the IP is now locked out.
-func (p *LoginBruteForceProtector) RecordFailure(ip string) (bool, int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	now := time.Now()
-
-	// Periodic cleanup of records older than 10 minutes
-	if now.Sub(p.lastClean) > 2*time.Minute {
-		for k, a := range p.attempts {
-			if now.Sub(a.lastAttempt) > 10*time.Minute && now.After(a.lockoutUntil) {
-				delete(p.attempts, k)
-			}
-		}
-		p.lastClean = now
-	}
-
-	att, exists := p.attempts[ip]
-	if !exists {
-		att = &loginAttempt{}
-		p.attempts[ip] = att
-	}
-
-	att.failedCount++
-	att.lastAttempt = now
-
-	if att.failedCount >= p.maxAttempts {
-		// Exponential backoff: 2s, 4s, 8s, 16s, 32s, up to p.lockoutSec
-		exponent := att.failedCount - p.maxAttempts
-		if exponent > 6 {
-			exponent = 6
-		}
-		backoff := 2 << exponent
-		if backoff > p.lockoutSec {
-			backoff = p.lockoutSec
-		}
-		att.lockoutUntil = now.Add(time.Duration(backoff) * time.Second)
-		return true, backoff
-	}
-
-	return false, 0
-}
-
-// RecordSuccess clears any failure records for the IP upon successful authentication.
-func (p *LoginBruteForceProtector) RecordSuccess(ip string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	delete(p.attempts, ip)
-}
-
-// WriteLockoutResponse writes standard 429 Too Many Requests response with Retry-After header.
-func WriteLockoutResponse(w http.ResponseWriter, retryAfterSec int) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
-	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error":   "TOO_MANY_FAILED_ATTEMPTS",
-		"message": fmt.Sprintf("Too many failed login attempts. Account temporarily locked for %d seconds.", retryAfterSec),
-	})
 }

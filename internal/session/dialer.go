@@ -19,6 +19,7 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
+	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -63,11 +64,23 @@ func (d *HTTPDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig,
 
 	backendURL, err := url.Parse(proto.URLOrCommand)
 	if err != nil {
+		upSess.SetLastDialError(err)
 		upSess.SetStatus("DEGRADED")
 		slog.Error("Invalid upstream URL",
 			slog.String("protocol", proto.Name),
-			slog.String("url", proto.URLOrCommand),
+			slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
 			slog.String("error", err.Error()),
+		)
+		return upSess
+	}
+	if scheme := strings.ToLower(backendURL.Scheme); scheme != "http" && scheme != "https" {
+		schemeErr := fmt.Errorf("%w: '%s'", transport.ErrSchemeNotAllowed, backendURL.Scheme)
+		upSess.SetLastDialError(schemeErr)
+		upSess.SetStatus("DEGRADED")
+		slog.Warn("Blocked upstream URL scheme",
+			slog.String("protocol", proto.Name),
+			slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
+			slog.String("error", schemeErr.Error()),
 		)
 		return upSess
 	}
@@ -111,7 +124,7 @@ func (d *HTTPDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig,
 		upSess.SetStatus("DEGRADED")
 		slog.Warn("Upstream dial timed out",
 			slog.String("protocol", proto.Name),
-			slog.String("url", proto.URLOrCommand),
+			slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
 			slog.Duration("timeout", d.dialTimeout),
 		)
 		return upSess
@@ -122,11 +135,13 @@ func (d *HTTPDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig,
 	case res := <-dialResCh:
 		if res.err != nil {
 			streamCancel()
+			safeErr := redactURLError(res.err)
+			upSess.SetLastDialError(safeErr)
 			upSess.SetStatus("DEGRADED")
 			slog.Warn("Failed to dial upstream protocol",
 				slog.String("protocol", proto.Name),
-				slog.String("url", proto.URLOrCommand),
-				slog.String("error", res.err.Error()),
+				slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
+				slog.String("error", safeErr.Error()),
 			)
 			return upSess
 		}
@@ -512,12 +527,19 @@ func (d *StreamableHTTPDialer) Dial(parentCtx context.Context, proto agent.Proto
 	}
 
 	parsed, err := url.Parse(proto.URLOrCommand)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") || parsed.Host == "" {
+		if err != nil {
+			upSess.SetLastDialError(err)
+		} else if scheme := strings.ToLower(parsed.Scheme); scheme != "http" && scheme != "https" {
+			upSess.SetLastDialError(fmt.Errorf("%w: '%s'", transport.ErrSchemeNotAllowed, parsed.Scheme))
+		} else {
+			upSess.SetLastDialError(transport.ErrEmptyHost)
+		}
 		upSess.SetStatus("DEGRADED")
 		slog.Error("Invalid upstream URL for Streamable HTTP",
 			slog.String("protocol", proto.Name),
-			slog.String("url", proto.URLOrCommand),
-			slog.Any("error", err),
+			slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
+			slog.Any("error", upSess.LastDialError()),
 		)
 		return upSess
 	}

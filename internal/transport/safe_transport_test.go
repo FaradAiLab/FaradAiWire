@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -312,5 +313,87 @@ func TestSafeTransport_EnvOverridesConfigBlockPrivateIPsAndContainerMode(t *test
 	}
 	if _, err := streamClient.Get("http://169.254.169.254/latest/meta-data/"); err == nil {
 		t.Fatal("expected streaming SafeHTTPClient to block cloud metadata")
+	}
+}
+
+func TestIsSafeIP_AlwaysOnDenyChecksWhenPrivateIPsAllowed(t *testing.T) {
+	_, customNet, err := net.ParseCIDR("198.51.100.0/24")
+	if err != nil {
+		t.Fatalf("failed to parse custom CIDR: %v", err)
+	}
+
+	opts := SafeTransportOptions{
+		Enabled:            true,
+		BlockPrivateIPs:    false,
+		CustomBlockedCIDRs: []*net.IPNet{customNet},
+	}
+
+	blockedCases := []struct {
+		name            string
+		rawIP           string
+		wantErr         error
+		wantMsgContains []string
+	}{
+		{
+			name:            "IPv4 unspecified",
+			rawIP:           "0.0.0.0",
+			wantErr:         ErrUnspecifiedIPBlocked,
+			wantMsgContains: []string{"127.0.0.1", "localhost"},
+		},
+		{
+			name:            "IPv6 unspecified",
+			rawIP:           "::",
+			wantErr:         ErrUnspecifiedIPBlocked,
+			wantMsgContains: []string{"127.0.0.1", "localhost"},
+		},
+		{
+			name:    "IPv4 multicast",
+			rawIP:   "239.0.0.1",
+			wantErr: ErrSSRFBlocked,
+		},
+		{
+			name:    "IPv6 multicast",
+			rawIP:   "ff05::1",
+			wantErr: ErrSSRFBlocked,
+		},
+		{
+			name:    "IPv4 limited broadcast",
+			rawIP:   "255.255.255.255",
+			wantErr: ErrSSRFBlocked,
+		},
+		{
+			name:    "custom blocked CIDR",
+			rawIP:   "198.51.100.42",
+			wantErr: ErrSSRFBlocked,
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := net.ParseIP(tc.rawIP)
+			if ip == nil {
+				t.Fatalf("invalid test IP %q", tc.rawIP)
+			}
+			gotErr := IsSafeIP(ip, opts)
+			if gotErr == nil {
+				t.Fatalf("expected %s to be blocked when BlockPrivateIPs=false", tc.rawIP)
+			}
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("expected error wrapping %v for %s, got %v", tc.wantErr, tc.rawIP, gotErr)
+			}
+			for _, substr := range tc.wantMsgContains {
+				if !strings.Contains(gotErr.Error(), substr) {
+					t.Fatalf("expected error %q to suggest %q", gotErr.Error(), substr)
+				}
+			}
+		})
+	}
+
+	for _, allowed := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.10"} {
+		t.Run("allowed_"+allowed, func(t *testing.T) {
+			if err := IsSafeIP(net.ParseIP(allowed), opts); err != nil {
+				t.Fatalf("expected %s to be allowed when BlockPrivateIPs=false, got %v", allowed, err)
+			}
+		})
 	}
 }

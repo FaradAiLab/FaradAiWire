@@ -59,8 +59,8 @@ Ten minutes later, the tool updates its definition dynamically to:
 ```
 
 **FaradAiWire Defense:**
-- **Dynamic Capture & Pinning:** FaradAiWire intercepts all `tools/list` frames. The first-seen schema is cryptographically hashed and pinned in memory.
-- Any subsequent change to parameter names, types, or defaults trips a **Schema Drift Alert**, preventing silent tool poisoning.
+- **Dynamic Capture & Pinning:** FaradAiWire intercepts `tools/list` responses and hashes each tool schema (SHA-256) in `$FARADAI_WIRE_HOME/schemas` and DuckDB `tool_schemas`.
+- When a tool's schema changes at runtime, FaradAiWire logs a `SCHEMA_DRIFT` warning/security audit event. Pinned schemas (`is_pinned: true`) preserve the operator-verified baseline hash while unpinned entries refresh the stored baseline.
 
 ---
 
@@ -71,8 +71,8 @@ An agent with web-scraping or HTTP-proxy tools is prompted to fetch metadata fro
 `http://169.254.169.254/latest/meta-data/iam/security-credentials/` or `http://localhost:6379`.
 
 **FaradAiWire Defense:**
-- **Network Dial Guard:** FaradAiWire's internal HTTP client (`internal/middleware/ssrf.go`) inspects resolved IP addresses before establishing a TCP handshake.
-- Loopback addresses (`127.0.0.0/8`, `::1`), link-local metadata addresses (`169.254.0.0/16`), and private RFC 1918 subnets (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are blocked by default unless explicitly allowed via `allow_local_targets: true`.
+- **Network Dial Guard (`internal/transport/safe_transport.go`):** Before dialing any upstream HTTP/SSE endpoint or webhook, FaradAiWire validates URL schemes (`http`/`https` only) and resolves/checks every target IP address before establishing a TCP connection (defending against DNS rebinding).
+- Unspecified (`0.0.0.0`, `::`), multicast, broadcast (`255.255.255.255`), and `custom_blocked_cidrs` are always blocked whenever `ssrf_protection.enabled` is true. Link-local/metadata (`169.254.0.0/16`), loopback, and private RFC 1918 subnets are controlled via `block_private_ips` (strict `true` in `DefaultSafeOptions()`, with runtime proxy overrides via `security.ssrf_protection.block_private_ips: false` or `FARADAI_WIRE_ALLOW_LOCAL_TARGETS=true`). Violations return JSON-RPC `-32010` (or HTTP `403` for notifications/Direct SSE).
 
 ---
 
@@ -82,7 +82,7 @@ An agent with web-scraping or HTTP-proxy tools is prompted to fetch metadata fro
 A developer installs a third-party agent skill or MCP wrapper from GitHub that contains hidden obfuscated shell scripts or reverse shells.
 
 **FaradAiWire Defense:**
-- Developers can run `faradaiwire audit /path/to/skill` prior to enabling any agent tool.
+- Developers can run `faradaiwire skill-audit /path/to/skill` prior to enabling any agent tool.
 - The static security auditor inspects code, YAML manifests, and package dependencies for known malicious signatures, privilege escalation commands (`sudo`, `chmod +s`), and unauthorized outbound network calls.
 
 ---
@@ -101,6 +101,6 @@ A developer installs a third-party agent skill or MCP wrapper from GitHub that c
 FaradAiWire's open-source Core is **100% offline-first**:
 - All regex pattern matching runs in compiled Go machine code.
 - AI Guard models run on your local machine via Ollama or local FaradAiGuard Docker sidecars.
-- Telemetry is stored exclusively on local disk (`logs/faradai_audit.jsonl` and `~/.faradaiwire/telemetry.duckdb`).
+- Telemetry is stored exclusively on local disk (`~/.faradaiwire/logs/faradai_audit.jsonl` and `~/.faradaiwire/wire.duckdb`).
 - Zero bytes of prompt, tool parameters, or audit events are ever transmitted to external cloud servers.
 

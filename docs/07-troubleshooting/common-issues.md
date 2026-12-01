@@ -42,10 +42,11 @@ Claude Code or Cursor reports `Connection to faradaiwire-gateway lost` after idl
 ## 3. Upstream Local Tool Blocked by SSRF Protection
 
 **Symptom:**
-An agent attempts to connect to an MCP tool on `http://127.0.0.1:5000` or `http://10.0.0.15:8080`, and FaradAiWire returns:
+An agent attempts to connect to an MCP tool on `http://127.0.0.1:5000` or `http://10.0.0.15:8080` (or an unallowed scheme/metadata IP), and FaradAiWire returns:
 ```json
-{ "code": -32004, "message": "SSRF violation: target IP belongs to private or loopback subnet" }
+{ "code": -32010, "message": "Outbound request blocked by SSRF egress policy: ..." }
 ```
+*(Or JSON-RPC `-32603` `"Upstream MCP server unreachable: ..."` when a permitted upstream fails to connect or returns an HTTP 5xx response.)*
 
 **Diagnosis & Fix:**
 FaradAiWire blocks private IP ranges by default to prevent attackers from targeting internal microservices. If your upstream tool is legitimately hosted on your local machine or LAN:
@@ -64,7 +65,7 @@ FaradAiWire blocks private IP ranges by default to prevent attackers from target
 
 **Symptom:**
 ```text
-[WARN] Guard provider Ollama timed out after 1500ms; falling back to fast-path static heuristics
+level=WARN msg="AI Guard inference timed out; falling back to L1 regex heuristics" ...
 ```
 
 **Diagnosis & Fix:**
@@ -81,11 +82,11 @@ FaradAiWire blocks private IP ranges by default to prevent attackers from target
 
 **Symptom:**
 ```text
-Error: failed to open DuckDB: IO Error: Could not set lock on file "~/.faradaiwire/telemetry.duckdb"
+Error: failed to open DuckDB: IO Error: Could not set lock on file "~/.faradaiwire/wire.duckdb"
 ```
 
 **Diagnosis & Fix:**
-DuckDB requires exclusive single-process access to its file store.
+DuckDB requires exclusive single-process access to its file store (`$FARADAI_WIRE_HOME/wire.duckdb`). For live verification while the daemon runs, query `GET http://127.0.0.1:19415/admin/audit/verify` or pass `faradaiwire audit verify --jsonl ~/.faradaiwire/logs/faradai_audit.jsonl`.
 1. Check if a zombie background `faradaiwire` process is running:
    ```bash
    pgrep -fl faradaiwire

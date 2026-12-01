@@ -128,3 +128,14 @@ func TestVerifyAuditJSONL_HMACAndLineDeletionOrReorder(t *testing.T) {
 		t.Fatalf("expected line reorder to break chain, got %+v (err=%v)", reordRep, err)
 	}
 }
+
+func TestVerifyAuditJSONL_MissingLogsDirReturnsCleanEmptyReport(t *testing.T) {
+	missingLogPath := filepath.Join(t.TempDir(), "logs", "faradai_audit.jsonl")
+	rep, err := logger.VerifyAuditJSONL(missingLogPath, nil)
+	if err != nil {
+		t.Fatalf("expected missing logs dir to succeed cleanly, got error: %v", err)
+	}
+	if rep == nil || !rep.Valid || rep.SegmentsChecked != 0 || rep.EntriesChecked != 0 {
+		t.Fatalf("expected clean empty Valid=true report, got %+v", rep)
+	}
+}

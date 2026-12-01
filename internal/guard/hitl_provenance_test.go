@@ -132,5 +132,45 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 		if len(resolved) != 1 || resolved[0].Outcome != "timeout" || resolved[0].ApprovedBy != "system:timeout" {
 			t.Fatalf("unexpected timeout resolution info: %+v", resolved)
 		}
+		if strings.Contains(hitltypes.ErrHITLTimeout.Error(), "60s") {
+			t.Fatalf("ErrHITLTimeout must not hardcode 60s, got %q", hitltypes.ErrHITLTimeout.Error())
+		}
+	})
+
+	t.Run("parent context cancellation records cancelled while dispatcher timer records timeout", func(t *testing.T) {
+		var mu sync.Mutex
+		var resolved []hitltypes.HITLResolutionInfo
+
+		d := NewHITLDispatcher(HITLDispatcherConfig{
+			Timeout:       5 * time.Second,
+			DisableTTY:    true,
+			AllowRESTOnly: true,
+			OnResolved: func(info hitltypes.HITLResolutionInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				resolved = append(resolved, info)
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		req := &HITLRequest{
+			CallID:         "prov-cancel-1",
+			ToolName:       "send_email",
+			DecisionEngine: "STRICT_HITL_GATE",
+		}
+		approved, err := d.RequestApproval(ctx, req)
+		if approved || err != context.Canceled {
+			t.Fatalf("RequestApproval = (%v, %v), want (false, context.Canceled)", approved, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(resolved) != 1 || resolved[0].Outcome != "cancelled" || resolved[0].ApprovedBy != "system:cancelled" {
+			t.Fatalf("expected cancelled resolution info, got %+v", resolved)
+		}
 	})
 }

@@ -146,13 +146,19 @@ func adminScheme(cfg *config.Config) string {
 }
 
 func resolveAdminBearerToken(allowLocalKeystore bool) string {
+	return resolveAdminBearerTokenForConfig(nil, allowLocalKeystore)
+}
+
+func resolveAdminBearerTokenForConfig(cfg *config.Config, allowLocalKeystore bool) string {
 	if tok := strings.TrimSpace(os.Getenv("ADMIN_API_KEY")); tok != "" {
 		return tok
 	}
 	if !allowLocalKeystore {
 		return ""
 	}
-	cfg := loadConfigWithoutCreating("")
+	if cfg == nil {
+		cfg = loadConfigWithoutCreating("")
+	}
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -173,6 +179,10 @@ func resolveAdminBearerToken(allowLocalKeystore bool) string {
 // attachAdminBearerAuth attaches the configured admin Bearer token to req only when
 // req targets a loopback host or uses an encrypted https:// scheme.
 func attachAdminBearerAuth(req *http.Request) {
+	attachAdminBearerAuthForConfig(req, nil)
+}
+
+func attachAdminBearerAuthForConfig(req *http.Request, cfg *config.Config) {
 	if req == nil || req.URL == nil {
 		return
 	}
@@ -181,9 +191,21 @@ func attachAdminBearerAuth(req *http.Request) {
 	if !isLoopback && !useTLS {
 		return
 	}
-	if adminKey := resolveAdminBearerToken(isLoopback); adminKey != "" {
+	if adminKey := resolveAdminBearerTokenForConfig(cfg, isLoopback); adminKey != "" {
 		req.Header.Set("Authorization", "Bearer "+adminKey)
 	}
+}
+
+func resolveCustomAdoptDBPath(agentsDir string) string {
+	parentDir := filepath.Dir(agentsDir)
+	canonicalDB := filepath.Join(parentDir, "wire.duckdb")
+	legacyDB := filepath.Join(parentDir, "data", "wire.duckdb")
+	if _, err := os.Stat(canonicalDB); os.IsNotExist(err) {
+		if _, legacyErr := os.Stat(legacyDB); legacyErr == nil {
+			return legacyDB
+		}
+	}
+	return canonicalDB
 }
 
 func queryAdminProbeTimeout(cfg *config.Config) (time.Duration, bool) {
@@ -297,10 +319,14 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 	defaultDataDir := config.DefaultFaradAiWireDir()
 	defaultProtocolsDir := filepath.Join(defaultDataDir, "protocols")
 	defaultAgentsDir := filepath.Join(defaultDataDir, "agents")
-	if strings.TrimSpace(opts.protocolsDir) == "" {
+	opts.backupDir = config.ExpandHomePath(opts.backupDir)
+	opts.protocolsDir = config.ExpandHomePath(opts.protocolsDir)
+	opts.agentsDir = config.ExpandHomePath(opts.agentsDir)
+	opts.configPath = config.ExpandHomePath(opts.configPath)
+	if opts.protocolsDir == "" {
 		opts.protocolsDir = defaultProtocolsDir
 	}
-	if strings.TrimSpace(opts.agentsDir) == "" {
+	if opts.agentsDir == "" {
 		opts.agentsDir = defaultAgentsDir
 	}
 
@@ -395,7 +421,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		if usingDefaultAgentsDir {
 			dbPath = cfg.GetTelemetryDBPath()
 		} else {
-			dbPath = filepath.Join(filepath.Dir(opts.agentsDir), "data", "wire.duckdb")
+			dbPath = resolveCustomAdoptDBPath(opts.agentsDir)
 		}
 	}
 
@@ -463,13 +489,11 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		return 1
 	}
 
-	schemasDir := strings.TrimSpace(cfg.Filters.SchemaValidation.SchemasDir)
-	if schemasDir == "" {
-		if usingDefaultAgentsDir {
-			schemasDir = filepath.Join(defaultDataDir, "schemas")
-		} else {
-			schemasDir = filepath.Join(filepath.Dir(opts.agentsDir), "schemas")
-		}
+	var schemasDir string
+	if !usingDefaultAgentsDir && strings.TrimSpace(opts.configPath) == "" {
+		schemasDir = filepath.Join(filepath.Dir(opts.agentsDir), "schemas")
+	} else {
+		schemasDir = cfg.GetSchemasDir()
 	}
 
 	if totalServers == 0 {

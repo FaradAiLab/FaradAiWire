@@ -104,21 +104,27 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Fallback to legacy file-based JSONL audit trail if configured
-	cfg := a.Config()
-	if cfg == nil || cfg.AuditLog.Path == "" || !cfg.AuditLog.Enabled {
+	auditLogPath := resolveConfiguredAuditLogPath(a.Config())
+	if auditLogPath == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"enabled": false,
 			"logs":    []string{},
 		})
 		return
 	}
-	auditLogPath := cfg.GetAuditLogPath()
 	segments, segErr := logger.ListAuditSegmentsDesc(auditLogPath)
-	if segErr != nil || len(segments) == 0 {
-		slog.WarnContext(r.Context(), "Failed to open fallback audit log file", slog.String("path", auditLogPath))
+	if segErr != nil && !errors.Is(segErr, os.ErrNotExist) {
+		slog.WarnContext(r.Context(), "Failed to open fallback audit log file", slog.String("path", auditLogPath), slog.String("error", segErr.Error()))
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"enabled": true,
 			"error":   "Failed to open audit log file",
+			"logs":    []string{},
+		})
+		return
+	}
+	if len(segments) == 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled": true,
 			"logs":    []string{},
 		})
 		return
