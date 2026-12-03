@@ -52,3 +52,9 @@ type ClientAdapter interface {
 	// RestoreBackup restores the client configuration file from a specified backup path.
 	RestoreBackup(backupPath string) error
 }
+
+// BoundProfileReader is an optional interface implemented by adapters that can inspect
+// an existing client configuration for an already-bound FaradAiWire Security Profile.
+type BoundProfileReader interface {
+	ResolveBoundProfile() (profile string, found bool, err error)
+}

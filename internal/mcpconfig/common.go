@@ -3,6 +3,7 @@ package mcpconfig
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 )
 
 // expandPath expands leading '~/' (or '~') as well as $VAR/${VAR} and %VAR% environment variables.
@@ -254,6 +256,154 @@ func readConfigFile(path string) (map[string]interface{}, []DiscoveredServer, er
 	return rawMap, servers, nil
 }
 
+func resolveBoundProfileFromFile(path string) (string, bool, error) {
+	rawMap, _, err := readConfigFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return extractBoundProfile(rawMap)
+}
+
+func extractBoundProfile(rawMap map[string]interface{}) (string, bool, error) {
+	if rawMap == nil {
+		return "", false, nil
+	}
+	mcpServers, ok := rawMap["mcpServers"].(map[string]interface{})
+	if !ok || len(mcpServers) == 0 {
+		return "", false, nil
+	}
+
+	var selfKeys []string
+	hasCanonical := false
+	for name, val := range mcpServers {
+		sMap, ok := val.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		cmd, args, urlStr := extractServerFields(sMap)
+		if !isSelfReference(name, cmd, args, urlStr) {
+			continue
+		}
+		if name == "farad-ai-wire" {
+			hasCanonical = true
+		} else {
+			selfKeys = append(selfKeys, name)
+		}
+	}
+
+	sort.Strings(selfKeys)
+	if hasCanonical {
+		selfKeys = append([]string{"farad-ai-wire"}, selfKeys...)
+	}
+
+	for _, key := range selfKeys {
+		sMap, ok := mcpServers[key].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		_, args, urlStr := extractServerFields(sMap)
+		profile, found, err := extractProfileFromArgsAndURL(args, urlStr)
+		if err != nil {
+			return "", true, fmt.Errorf("invalid bound profile in %q: %w", key, err)
+		}
+		if found {
+			if err := pathguard.ValidateSafeIdentifier(profile); err != nil {
+				return "", true, fmt.Errorf("invalid bound profile identifier %q in %q: %w", profile, key, err)
+			}
+			return profile, true, nil
+		}
+	}
+
+	return "", false, nil
+}
+
+func extractServerFields(serverMap map[string]interface{}) (string, []string, string) {
+	cmd, _ := serverMap["command"].(string)
+	var args []string
+	if aRaw, ok := serverMap["args"].([]interface{}); ok {
+		for _, a := range aRaw {
+			if aStr, ok := a.(string); ok {
+				args = append(args, aStr)
+			}
+		}
+	}
+	urlStr, _ := serverMap["url"].(string)
+	if urlStr == "" {
+		urlStr, _ = serverMap["serverUrl"].(string)
+	}
+	return cmd, args, urlStr
+}
+
+func extractProfileFromArgsAndURL(args []string, rawURL string) (string, bool, error) {
+	hasConnect := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "connect" {
+			hasConnect = true
+			continue
+		}
+		switch {
+		case arg == "--profile" || arg == "-profile":
+			if i+1 >= len(args) {
+				return "", true, fmt.Errorf("missing value after %s flag", arg)
+			}
+			val := strings.TrimSpace(args[i+1])
+			if val == "" {
+				return "", true, fmt.Errorf("empty value after %s flag", arg)
+			}
+			return val, true, nil
+		case strings.HasPrefix(arg, "--profile="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--profile="))
+			if val == "" {
+				return "", true, fmt.Errorf("empty value in --profile= flag")
+			}
+			return val, true, nil
+		case strings.HasPrefix(arg, "-profile="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "-profile="))
+			if val == "" {
+				return "", true, fmt.Errorf("empty value in -profile= flag")
+			}
+			return val, true, nil
+		}
+	}
+
+	if hasConnect {
+		return "default", true, nil
+	}
+
+	return extractProfileFromURL(rawURL)
+}
+
+func extractProfileFromURL(rawURL string) (string, bool, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", false, nil
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return "", false, nil
+	}
+	if qp := strings.TrimSpace(parsed.Query().Get("profile")); qp != "" {
+		return qp, true, nil
+	}
+	trimmedPath := strings.Trim(parsed.Path, "/")
+	if trimmedPath == "" {
+		return "", false, nil
+	}
+	segs := strings.Split(trimmedPath, "/")
+	if len(segs) >= 2 && (segs[0] == "sse" || segs[0] == "mcp") && segs[1] != "" {
+		return segs[1], true, nil
+	}
+	return "", false, nil
+}
+
 // mutateConfigFile updates the target file by removing adoptedServerNames and injecting farad-ai-wire.
 func mutateConfigFile(configPath string, profileName string, adoptedServerNames []string) error {
 	rawMap, _, err := readConfigFile(configPath)
@@ -309,10 +459,13 @@ func mutateConfigFile(configPath string, profileName string, adoptedServerNames 
 		}
 	}
 
-	// Inject FaradAiWire single connection
-	mcpServers["farad-ai-wire"] = map[string]interface{}{
-		"command": "faradaiwire",
-		"args":    []string{"connect", "--profile", profileName},
+	// Inject FaradAiWire single connection only when no farad-ai-wire entry already exists,
+	// preserving user-customized CLI flags, env, or HTTP/SSE settings verbatim.
+	if _, exists := mcpServers["farad-ai-wire"]; !exists {
+		mcpServers["farad-ai-wire"] = map[string]interface{}{
+			"command": "faradaiwire",
+			"args":    []string{"connect", "--profile", profileName},
+		}
 	}
 
 	// Write formatted JSON back to file

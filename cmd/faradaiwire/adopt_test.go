@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -976,4 +978,278 @@ func TestExecuteAdopt_CustomAgentsDirSandbox_HomeExpansion_And_DuckDBFallback(t 
 	if got := resolveCustomAdoptDBPath(filepath.Join(legacyRoot, "agents")); got != legacyDB {
 		t.Fatalf("expected legacy fallback DB path %q, got %q", legacyDB, got)
 	}
+}
+
+type adoptRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f adoptRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestExecuteAdopt_SharedBoundProfileAndNonDestructiveConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tmpDir)
+
+	agPath := filepath.Join(tmpDir, "antigravity.json")
+	agJSON := `{
+  "mcpServers": {
+    "farad-ai-wire": {
+      "command": "faradaiwire",
+      "args": ["connect", "--profile", "shared-dev", "--no-spawn"],
+      "env": {"CUSTOM_FLAG": "keep-me"}
+    },
+    "github": {
+      "command": "echo",
+      "args": ["gh-ag"]
+    }
+  }
+}`
+	if err := os.WriteFile(agPath, []byte(agJSON), 0600); err != nil {
+		t.Fatalf("write antigravity config: %v", err)
+	}
+
+	claudePath := filepath.Join(tmpDir, "claude.json")
+	claudeJSON := `{
+  "mcpServers": {
+    "farad-ai-wire": {
+      "url": "http://127.0.0.1:19410/mcp/shared-dev"
+    },
+    "slack": {
+      "command": "echo",
+      "args": ["slack-cl"]
+    }
+  }
+}`
+	if err := os.WriteFile(claudePath, []byte(claudeJSON), 0600); err != nil {
+		t.Fatalf("write claude config: %v", err)
+	}
+
+	adapters := []mcpconfig.ClientAdapter{
+		mcpconfig.NewAntigravityAdapter(agPath),
+		mcpconfig.NewClaudeDesktopAdapter(claudePath),
+	}
+
+	var out bytes.Buffer
+	code := executeAdoptWithAdapters(adoptOptions{
+		yes:          true,
+		probeTimeout: 100 * time.Millisecond,
+		backupDir:    filepath.Join(tmpDir, "backups"),
+		protocolsDir: filepath.Join(tmpDir, "custom-protocols"),
+		agentsDir:    filepath.Join(tmpDir, "custom-agents"),
+	}, strings.NewReader(""), &out, adapters)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d; output:\n%s", code, out.String())
+	}
+
+	output := out.String()
+	if !strings.Contains(output, "Using existing bound Security Profile 'shared-dev' from Google Antigravity config") {
+		t.Errorf("expected bound profile notice for Antigravity, got:\n%s", output)
+	}
+	if !strings.Contains(output, "Using existing bound Security Profile 'shared-dev' from Claude Desktop config") {
+		t.Errorf("expected bound profile notice for Claude Desktop, got:\n%s", output)
+	}
+	if !strings.Contains(output, "Refresh or reconnect MCP in your IDE") {
+		t.Errorf("expected IDE MCP refresh reminder, got:\n%s", output)
+	}
+
+	// Both Tool Sources must be attached to shared-dev profile
+	sharedCfgBytes, err := os.ReadFile(filepath.Join(tmpDir, "custom-agents", "shared-dev", "current", "config.json"))
+	if err != nil {
+		t.Fatalf("read shared-dev config.json: %v", err)
+	}
+	var sharedCfg struct {
+		Protocols []struct {
+			Name string `json:"protocol_name"`
+		} `json:"protocols"`
+	}
+	if err := json.Unmarshal(sharedCfgBytes, &sharedCfg); err != nil {
+		t.Fatalf("unmarshal shared-dev config.json: %v", err)
+	}
+	if len(sharedCfg.Protocols) != 2 {
+		t.Fatalf("expected 2 attached protocols in shared-dev, got %+v", sharedCfg.Protocols)
+	}
+
+	// Existing farad-ai-wire blocks must be preserved verbatim
+	agMutated, err := os.ReadFile(agPath)
+	if err != nil {
+		t.Fatalf("read mutated antigravity config: %v", err)
+	}
+	if !strings.Contains(string(agMutated), `"--no-spawn"`) || !strings.Contains(string(agMutated), `"CUSTOM_FLAG"`) {
+		t.Errorf("expected Antigravity farad-ai-wire custom args/env preserved, got:\n%s", string(agMutated))
+	}
+	claudeMutated, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatalf("read mutated claude config: %v", err)
+	}
+	if !strings.Contains(string(claudeMutated), `"http://127.0.0.1:19410/mcp/shared-dev"`) {
+		t.Errorf("expected Claude farad-ai-wire URL preserved, got:\n%s", string(claudeMutated))
+	}
+}
+
+func TestExecuteAdopt_RejectsInvalidBoundProfileEarly(t *testing.T) {
+	tmpDir := t.TempDir()
+	agPath := filepath.Join(tmpDir, "antigravity.json")
+	agJSON := `{
+  "mcpServers": {
+    "farad-ai-wire": {
+      "command": "faradaiwire",
+      "args": ["connect", "--profile", "../evil"]
+    },
+    "github": {
+      "command": "echo"
+    }
+  }
+}`
+	if err := os.WriteFile(agPath, []byte(agJSON), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var out bytes.Buffer
+	code := executeAdoptWithAdapters(adoptOptions{
+		dryRun:       true,
+		backupDir:    filepath.Join(tmpDir, "backups"),
+		protocolsDir: filepath.Join(tmpDir, "protocols"),
+		agentsDir:    filepath.Join(tmpDir, "agents"),
+	}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{mcpconfig.NewAntigravityAdapter(agPath)})
+	if code != 1 {
+		t.Fatalf("expected exit 1 on invalid bound profile, got %d; output:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "Invalid bound profile") {
+		t.Errorf("expected Invalid bound profile error, got:\n%s", out.String())
+	}
+}
+
+func TestExecuteAdopt_ConfigYAMLDirParity_AndGuardedReload(t *testing.T) {
+	t.Run("uses_config_yaml_dirs_and_reloads_with_bearer_auth", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", tmpDir)
+
+		cfgAgents := filepath.Join(tmpDir, "yaml-agents")
+		cfgProtocols := filepath.Join(tmpDir, "yaml-protocols")
+		keysPath := filepath.Join(tmpDir, "keys", "api_keys.json")
+		ks, err := auth.NewFileKeyStore(keysPath)
+		if err != nil {
+			t.Fatalf("NewFileKeyStore: %v", err)
+		}
+		adminRaw, _, err := ks.GenerateKey("admin-cli", "Admin", "")
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+		cfgYAML := "agents_dir: " + cfgAgents + "\nprotocols_dir: " + cfgProtocols + "\nadmin_host: 127.0.0.1\nadmin_port: 19415\nsecurity:\n  api_keys_path: " + keysPath + "\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
+			t.Fatalf("write config.yaml: %v", err)
+		}
+
+		agPath := filepath.Join(tmpDir, "antigravity.json")
+		if err := os.WriteFile(agPath, []byte(`{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile","ops"]},"tool1":{"command":"echo"}}}`), 0600); err != nil {
+			t.Fatalf("write antigravity.json: %v", err)
+		}
+
+		var reloadCalled int
+		var gotAuth, gotContentType, gotPath string
+		client := &http.Client{
+			Transport: adoptRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				reloadCalled++
+				gotPath = req.URL.Path
+				gotAuth = req.Header.Get("Authorization")
+				gotContentType = req.Header.Get("Content-Type")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"success"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+
+		var out bytes.Buffer
+		code := executeAdoptWithAdapters(adoptOptions{
+			yes:          true,
+			configPath:   cfgPath,
+			probeTimeout: 100 * time.Millisecond,
+			backupDir:    filepath.Join(tmpDir, "backups"),
+			reloadClient: client,
+		}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{mcpconfig.NewAntigravityAdapter(agPath)})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; output:\n%s", code, out.String())
+		}
+
+		if _, err := os.Stat(filepath.Join(cfgAgents, "ops", "current", "config.json")); err != nil {
+			t.Fatalf("expected adopt to write profile to config.yaml agents_dir: %v", err)
+		}
+		if reloadCalled != 1 || gotPath != "/admin/reload" {
+			t.Fatalf("expected 1 POST /admin/reload call, got count=%d path=%q", reloadCalled, gotPath)
+		}
+		if gotAuth != "Bearer "+adminRaw {
+			t.Fatalf("expected admin bearer auth header %q, got %q", "Bearer "+adminRaw, gotAuth)
+		}
+		if gotContentType != "application/json" {
+			t.Fatalf("expected Content-Type application/json, got %q", gotContentType)
+		}
+		if !strings.Contains(out.String(), "Reloaded running FaradAiWire gateway") {
+			t.Errorf("expected reload success output, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("skips_reload_for_custom_dirs_and_survives_reload_failure", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", tmpDir)
+
+		agPath := filepath.Join(tmpDir, "antigravity.json")
+		if err := os.WriteFile(agPath, []byte(`{"mcpServers":{"tool1":{"command":"echo"}}}`), 0600); err != nil {
+			t.Fatalf("write antigravity.json: %v", err)
+		}
+
+		// 1. Custom dirs must NOT fire reload
+		reloadCalled := 0
+		client := &http.Client{
+			Transport: adoptRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				reloadCalled++
+				return nil, errors.New("should not be called")
+			}),
+		}
+
+		var outCustom bytes.Buffer
+		code := executeAdoptWithAdapters(adoptOptions{
+			yes:                  true,
+			probeTimeout:         100 * time.Millisecond,
+			backupDir:            filepath.Join(tmpDir, "backups"),
+			protocolsDir:         filepath.Join(tmpDir, "isolated-protocols"),
+			protocolsDirExplicit: true,
+			agentsDir:            filepath.Join(tmpDir, "isolated-agents"),
+			agentsDirExplicit:    true,
+			reloadClient:         client,
+		}, strings.NewReader(""), &outCustom, []mcpconfig.ClientAdapter{mcpconfig.NewAntigravityAdapter(agPath)})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if reloadCalled != 0 {
+			t.Fatalf("expected reload NOT to be called for isolated custom dirs, got %d", reloadCalled)
+		}
+
+		// 2. Default dirs with unreachable reload server must succeed with notice
+		agPath2 := filepath.Join(tmpDir, "antigravity2.json")
+		if err := os.WriteFile(agPath2, []byte(`{"mcpServers":{"tool2":{"command":"echo"}}}`), 0600); err != nil {
+			t.Fatalf("write antigravity2.json: %v", err)
+		}
+		failClient := &http.Client{
+			Transport: adoptRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("connection refused")
+			}),
+		}
+		var outFail bytes.Buffer
+		code2 := executeAdoptWithAdapters(adoptOptions{
+			yes:          true,
+			probeTimeout: 100 * time.Millisecond,
+			backupDir:    filepath.Join(tmpDir, "backups2"),
+			reloadClient: failClient,
+		}, strings.NewReader(""), &outFail, []mcpconfig.ClientAdapter{mcpconfig.NewAntigravityAdapter(agPath2)})
+		if code2 != 0 {
+			t.Fatalf("expected offline adopt to exit 0 even when reload fails, got %d; output:\n%s", code2, outFail.String())
+		}
+		if !strings.Contains(outFail.String(), "Could not notify running gateway to reload") {
+			t.Errorf("expected non-fatal reload notice, got:\n%s", outFail.String())
+		}
+	})
 }

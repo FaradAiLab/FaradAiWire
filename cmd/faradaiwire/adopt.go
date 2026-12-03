@@ -19,6 +19,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/db/duckdb"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/schema"
 	"github.com/FaradAiLab/FaradAiWire/internal/mcpconfig"
+	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -26,22 +27,30 @@ import (
 )
 
 type adoptOptions struct {
-	rollback     bool
-	dryRun       bool
-	yes          bool
-	workspace    bool
-	servers      string
-	probeTimeout time.Duration
-	backupDir    string
-	protocolsDir string
-	agentsDir    string
-	configPath   string
-	keysPath     string
-	dbPath       string
+	rollback             bool
+	dryRun               bool
+	yes                  bool
+	workspace            bool
+	servers              string
+	probeTimeout         time.Duration
+	backupDir            string
+	protocolsDir         string
+	protocolsDirExplicit bool
+	agentsDir            string
+	agentsDirExplicit    bool
+	configPath           string
+	keysPath             string
+	dbPath               string
+	reloadClient         *http.Client
 }
 
 var adoptAdminHTTPClient = &http.Client{
 	Timeout:       1500 * time.Millisecond,
+	CheckRedirect: blockRedirects,
+}
+
+var adoptReloadHTTPClient = &http.Client{
+	Timeout:       5 * time.Second,
 	CheckRedirect: blockRedirects,
 }
 
@@ -150,6 +159,34 @@ func resolveAdminBearerToken(allowLocalKeystore bool) string {
 }
 
 func resolveAdminBearerTokenForConfig(cfg *config.Config, allowLocalKeystore bool) string {
+	return resolveAdminBearerTokenWithKeysPath(cfg, allowLocalKeystore, "")
+}
+
+// attachAdminBearerAuth attaches the configured admin Bearer token to req only when
+// req targets a loopback host or uses an encrypted https:// scheme.
+func attachAdminBearerAuth(req *http.Request) {
+	attachAdminBearerAuthForConfig(req, nil)
+}
+
+func attachAdminBearerAuthForConfig(req *http.Request, cfg *config.Config) {
+	attachAdminBearerAuthWithKeysPath(req, cfg, "")
+}
+
+func attachAdminBearerAuthWithKeysPath(req *http.Request, cfg *config.Config, keysPathOverride string) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	useTLS := strings.EqualFold(req.URL.Scheme, "https")
+	isLoopback := isLoopbackHost(req.URL.Hostname())
+	if !isLoopback && !useTLS {
+		return
+	}
+	if adminKey := resolveAdminBearerTokenWithKeysPath(cfg, isLoopback, keysPathOverride); adminKey != "" {
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+	}
+}
+
+func resolveAdminBearerTokenWithKeysPath(cfg *config.Config, allowLocalKeystore bool, keysPathOverride string) string {
 	if tok := strings.TrimSpace(os.Getenv("ADMIN_API_KEY")); tok != "" {
 		return tok
 	}
@@ -162,7 +199,10 @@ func resolveAdminBearerTokenForConfig(cfg *config.Config, allowLocalKeystore boo
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	keysPath := cfg.GetAPIKeysPath()
+	keysPath := strings.TrimSpace(keysPathOverride)
+	if keysPath == "" {
+		keysPath = cfg.GetAPIKeysPath()
+	}
 	if _, err := os.Stat(keysPath); err != nil {
 		return ""
 	}
@@ -176,24 +216,38 @@ func resolveAdminBearerTokenForConfig(cfg *config.Config, allowLocalKeystore boo
 	return ""
 }
 
-// attachAdminBearerAuth attaches the configured admin Bearer token to req only when
-// req targets a loopback host or uses an encrypted https:// scheme.
-func attachAdminBearerAuth(req *http.Request) {
-	attachAdminBearerAuthForConfig(req, nil)
-}
+func triggerAdoptGatewayReload(cfg *config.Config, keysPath string, client *http.Client) error {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if client == nil {
+		client = adoptReloadHTTPClient
+	}
+	host := resolveAdminEndpointHost(cfg)
+	adminPort := cfg.GetAdminPort()
+	scheme := adminScheme(cfg)
+	reloadURL := fmt.Sprintf("%s://%s/admin/reload", scheme, net.JoinHostPort(host, strconv.Itoa(adminPort)))
 
-func attachAdminBearerAuthForConfig(req *http.Request, cfg *config.Config) {
-	if req == nil || req.URL == nil {
-		return
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reloadURL, strings.NewReader("{}"))
+	if err != nil {
+		return fmt.Errorf("build reload request: %w", err)
 	}
-	useTLS := strings.EqualFold(req.URL.Scheme, "https")
-	isLoopback := isLoopbackHost(req.URL.Hostname())
-	if !isLoopback && !useTLS {
-		return
+	req.Header.Set("Content-Type", "application/json")
+	attachAdminBearerAuthWithKeysPath(req, cfg, keysPath)
+
+	resp, reqErr := client.Do(req)
+	if reqErr != nil {
+		return fmt.Errorf("request failed: %w", reqErr)
 	}
-	if adminKey := resolveAdminBearerTokenForConfig(cfg, isLoopback); adminKey != "" {
-		req.Header.Set("Authorization", "Bearer "+adminKey)
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("admin reload returned HTTP %d", resp.StatusCode)
 	}
+	return nil
 }
 
 func resolveCustomAdoptDBPath(agentsDir string) string {
@@ -407,7 +461,21 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		return rejectAdoptStdioDisabled(out)
 	}
 
-	usingDefaultAgentsDir := filepath.Clean(opts.agentsDir) == filepath.Clean(defaultAgentsDir)
+	if !opts.protocolsDirExplicit && (opts.protocolsDir == "" || filepath.Clean(opts.protocolsDir) == filepath.Clean(defaultProtocolsDir)) {
+		if cfgDir := strings.TrimSpace(cfg.GetProtocolsDir()); cfgDir != "" {
+			opts.protocolsDir = config.ExpandHomePath(cfgDir)
+		}
+	}
+	if !opts.agentsDirExplicit && (opts.agentsDir == "" || filepath.Clean(opts.agentsDir) == filepath.Clean(defaultAgentsDir)) {
+		if cfgDir := strings.TrimSpace(cfg.GetAgentsDir()); cfgDir != "" {
+			opts.agentsDir = config.ExpandHomePath(cfgDir)
+		}
+	}
+
+	configuredAgentsDir := filepath.Clean(config.ExpandHomePath(cfg.GetAgentsDir()))
+	configuredProtocolsDir := filepath.Clean(config.ExpandHomePath(cfg.GetProtocolsDir()))
+	usingDefaultAgentsDir := filepath.Clean(opts.agentsDir) == configuredAgentsDir
+	usingConfiguredGatewayDirs := usingDefaultAgentsDir && filepath.Clean(opts.protocolsDir) == configuredProtocolsDir
 	keysPath := opts.keysPath
 	if keysPath == "" {
 		if usingDefaultAgentsDir {
@@ -434,9 +502,10 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 	ssrfOpts := transport.OptionsFromConfig(cfg.Security.SSRFProtection)
 
 	type clientCandidate struct {
-		adapter mcpconfig.ClientAdapter
-		profile string
-		servers []mcpconfig.DiscoveredServer
+		adapter         mcpconfig.ClientAdapter
+		profile         string
+		boundFromConfig bool
+		servers         []mcpconfig.DiscoveredServer
 	}
 
 	var candidates []clientCandidate
@@ -453,6 +522,20 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		if err != nil {
 			fmt.Fprintf(out, "[!] Warning: Error reading %s config: %v\n", adapter.DisplayName(), err)
 			continue
+		}
+
+		targetProfile := profileNameForAdapter(adapter)
+		boundFromConfig := false
+		if bpr, ok := adapter.(mcpconfig.BoundProfileReader); ok {
+			boundProfile, found, bErr := bpr.ResolveBoundProfile()
+			if bErr != nil {
+				fmt.Fprintf(out, "[X] Invalid bound profile in %s config: %v\n", adapter.DisplayName(), bErr)
+				return 1
+			}
+			if found && boundProfile != "" {
+				targetProfile = boundProfile
+				boundFromConfig = true
+			}
 		}
 
 		filtered := make([]mcpconfig.DiscoveredServer, 0, len(servers))
@@ -475,10 +558,15 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		}
 
 		if len(filtered) > 0 {
+			if idErr := pathguard.ValidateSafeIdentifier(targetProfile); idErr != nil {
+				fmt.Fprintf(out, "[X] Invalid target Security Profile %q for %s: %v\n", targetProfile, adapter.DisplayName(), idErr)
+				return 1
+			}
 			candidates = append(candidates, clientCandidate{
-				adapter: adapter,
-				profile: profileNameForAdapter(adapter),
-				servers: filtered,
+				adapter:         adapter,
+				profile:         targetProfile,
+				boundFromConfig: boundFromConfig,
+				servers:         filtered,
 			})
 			totalServers += len(filtered)
 		}
@@ -554,7 +642,11 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 	counter := 1
 
 	for _, c := range candidates {
-		fmt.Fprintf(out, "\n📁 %s:\n", c.adapter.DisplayName())
+		if c.boundFromConfig {
+			fmt.Fprintf(out, "\n📁 %s (profile: %s — existing bound profile):\n", c.adapter.DisplayName(), c.profile)
+		} else {
+			fmt.Fprintf(out, "\n📁 %s (profile: %s):\n", c.adapter.DisplayName(), c.profile)
+		}
 		for _, s := range c.servers {
 			match := mcpconfig.MatchPreset(s, presets)
 			typeLabel := "Stdio"
@@ -587,9 +679,12 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		fmt.Fprintln(out, "[DRY-RUN] Planned changes:")
 		for _, c := range candidates {
 			p, _ := c.adapter.ConfigPath()
+			if c.boundFromConfig {
+				fmt.Fprintf(out, "  • Use existing bound Security Profile '%s' from %s config\n", c.profile, c.adapter.DisplayName())
+			}
 			fmt.Fprintf(out, "  • Backup %s to %s\n", p, backupMgr.BackupPathForConfig(c.adapter.ID(), p))
 			fmt.Fprintf(out, "  • Register %d Tool Source(s) in %s\n", len(c.servers), opts.protocolsDir)
-			fmt.Fprintf(out, "  • Initialize Security Profile '%s' and DLP/HITL rules in %s/%s\n", c.profile, opts.agentsDir, c.profile)
+			fmt.Fprintf(out, "  • Initialize/update Security Profile '%s' and DLP/HITL rules in %s/%s\n", c.profile, opts.agentsDir, c.profile)
 			fmt.Fprintf(out, "  • Ensure scoped local API key in %s\n", keysPath)
 			fmt.Fprintf(out, "  • Mutate %s to route through FaradAiWire Gateway\n", p)
 		}
@@ -696,6 +791,9 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 			continue
 		}
 		fmt.Fprintf(out, "[✓] Created backup: %s\n", backupPath)
+		if c.boundFromConfig {
+			fmt.Fprintf(out, "[✓] Using existing bound Security Profile '%s' from %s config\n", c.profile, c.adapter.DisplayName())
+		}
 
 		// 2. Persist Tool Sources via FSStore and Security Profile
 		if err := mcpconfig.PersistAdoptedProtocols(c.profile, c.servers, protoStore, opts.protocolsDir, opts.agentsDir); err != nil {
@@ -773,11 +871,20 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		return 1
 	}
 
+	if usingConfiguredGatewayDirs && !cfg.AdminDisabled {
+		if reloadErr := triggerAdoptGatewayReload(cfg, keysPath, opts.reloadClient); reloadErr != nil {
+			fmt.Fprintf(out, "[!] Notice: Could not notify running gateway to reload (%v); changes will apply on next reload or restart.\n", reloadErr)
+		} else {
+			fmt.Fprintln(out, "[✓] Reloaded running FaradAiWire gateway to apply updated Security Profile(s)")
+		}
+	}
+
 	fmt.Fprintln(out, "\n🎉 FaradAiWire adoption completed successfully!")
 	fmt.Fprintln(out, "All client tool calls are now shielded by FaradAiWire's Zero-Trust guardrails.")
 	fmt.Fprintln(out, "\n💡 Useful commands:")
 	adminEndpoint := fmt.Sprintf("%s://%s", adminScheme(cfg), net.JoinHostPort(resolveAdminEndpointHost(cfg), strconv.Itoa(cfg.GetAdminPort())))
 	fmt.Fprintf(out, "  • View live traffic and audit logs : faradaiwire run (then open %s)\n", adminEndpoint)
+	fmt.Fprintln(out, "  • Active IDE sessions              : Refresh or reconnect MCP in your IDE to see newly added tools")
 	fmt.Fprintln(out, "  • Revert back to original configs  : faradaiwire adopt --rollback")
 	return 0
 }

@@ -787,7 +787,13 @@ func (s *Server) reloadWithConfigLocked(newCfg *config.Config) error {
 	guardInst := s.guardInstaller
 	desktopNotifier := s.desktopNotifier
 	adminSrv := s.adminServer
+	agentRepo := s.agentRepo
 	s.mu.Unlock()
+
+	if agentRepo != nil {
+		agentRepo.ClearCache()
+		slog.Debug("Cleared agent repository caches during reload")
+	}
 
 	if du, ok := guardMgr.(guard.DiscoveryUpdater); ok && du != nil {
 		baseURL, useOllama := bootstrap.ResolveGuardDiscoveryEndpoint(newCfg.Filters.Guard.Discovery)

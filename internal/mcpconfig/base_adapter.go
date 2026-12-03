@@ -82,3 +82,13 @@ func (b *baseClientAdapter) RestoreBackup(backupPath string) error {
 	}
 	return nil
 }
+
+// ResolveBoundProfile inspects the client's existing MCP configuration file and returns
+// any already-bound FaradAiWire Security Profile identifier.
+func (b *baseClientAdapter) ResolveBoundProfile() (string, bool, error) {
+	p, err := b.ConfigPath()
+	if err != nil {
+		return "", false, fmt.Errorf("resolve config path: %w", err)
+	}
+	return resolveBoundProfileFromFile(p)
+}

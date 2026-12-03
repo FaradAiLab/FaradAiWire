@@ -2424,3 +2424,102 @@ func TestServer_HotReload_PropagatesGuardDiscoveryAndSecurityAuditLogger(t *test
 		t.Fatal("expected GuardInstaller to expose OllamaURL()")
 	}
 }
+
+type spyAgentRepo struct {
+	agent.Repository
+	clearCalls int
+}
+
+func (s *spyAgentRepo) ClearCache() {
+	s.clearCalls++
+	s.Repository.ClearCache()
+}
+
+func TestServer_Reload_ClearsAgentRepoCacheAndRefreshesDLP(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tempHome)
+
+	agentDir := setupTestAgentDir(t, "antigravity")
+	currentDir := filepath.Join(agentDir, "antigravity", "current")
+	initialManifest := `[{"name":"initial__ping","raw_name":"ping","protocol_id":"initial","protocol_name":"initial"}]`
+	if err := os.WriteFile(filepath.Join(currentDir, "tools_manifest.json"), []byte(initialManifest), 0600); err != nil {
+		t.Fatalf("write initial tools_manifest.json: %v", err)
+	}
+	listenPort := getFreePort(t)
+	adminPort := getFreePort(t)
+
+	cfg := &config.Config{
+		Mode:       "sse",
+		ListenHost: "127.0.0.1",
+		ListenPort: listenPort,
+		AdminHost:  "127.0.0.1",
+		AdminPort:  adminPort,
+		AgentsDir:  agentDir,
+		Telemetry: config.TelemetryConfig{
+			DBPath: filepath.Join(tempHome, "wire.duckdb"),
+		},
+		Security: config.SecurityConfig{
+			APIKeysPath: filepath.Join(tempHome, "keys", "api_keys.json"),
+		},
+		Filters: config.FiltersConfig{
+			DLP: config.DLPConfig{
+				Enabled: true,
+			},
+		},
+	}
+
+	spy := &spyAgentRepo{Repository: agent.NewFSRepository(agentDir)}
+	provider := &mockConfigProvider{cfg: cfg}
+	deps, err := bootstrap.Build(cfg, provider, bootstrap.Callbacks{})
+	if err != nil {
+		t.Fatalf("bootstrap.Build: %v", err)
+	}
+	deps.AgentRepo = spy
+	srv, err := gateway.NewServerWithDependencies(deps)
+	if err != nil {
+		t.Fatalf("NewServerWithDependencies: %v", err)
+	}
+	defer func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer sCancel()
+		_ = srv.Shutdown(sCtx)
+	}()
+
+	// Prime manifest & config cache before external update
+	if _, err := spy.GetAgentConfig("antigravity"); err != nil {
+		t.Fatalf("prime GetAgentConfig: %v", err)
+	}
+	if _, err := spy.GetAgentManifest("antigravity"); err != nil {
+		t.Fatalf("prime GetAgentManifest: %v", err)
+	}
+
+	// Simulate external `adopt` writing updated config.json, tools_manifest.json, and dlp.json
+	updatedCfg := `{"agent_id":"antigravity","agent_name":"antigravity","routing_mode":"aggregated","protocols":[{"protocol_id":"github_1234","protocol_name":"github (antigravity)","type":"stdio","command":"npx"}]}`
+	if err := os.WriteFile(filepath.Join(currentDir, "config.json"), []byte(updatedCfg), 0600); err != nil {
+		t.Fatalf("write updated config.json: %v", err)
+	}
+	updatedManifest := `[{"name":"github_1234__create_issue","raw_name":"create_issue","protocol_id":"github_1234","protocol_name":"github (antigravity)"}]`
+	if err := os.WriteFile(filepath.Join(currentDir, "tools_manifest.json"), []byte(updatedManifest), 0600); err != nil {
+		t.Fatalf("write updated tools_manifest.json: %v", err)
+	}
+	updatedDLP := `{"enabled":true,"patterns":[{"name":"test_secret","pattern":"SECRET_[0-9]+","action":"block"}]}`
+	if err := os.WriteFile(filepath.Join(currentDir, "dlp.json"), []byte(updatedDLP), 0600); err != nil {
+		t.Fatalf("write updated dlp.json: %v", err)
+	}
+
+	if err := srv.Reload(); err != nil {
+		t.Fatalf("srv.Reload: %v", err)
+	}
+	if spy.clearCalls == 0 {
+		t.Fatalf("expected Server.Reload() to call agentRepo.ClearCache()")
+	}
+
+	gotCfg, err := spy.GetAgentConfig("antigravity")
+	if err != nil || len(gotCfg.Protocols) != 1 || gotCfg.Protocols[0].ID != "github_1234" {
+		t.Fatalf("expected refreshed config with github_1234 after reload, got (%+v, %v)", gotCfg, err)
+	}
+	gotManifest, err := spy.GetAgentManifest("antigravity")
+	if err != nil || len(gotManifest) != 1 || gotManifest[0].Name != "github_1234__create_issue" {
+		t.Fatalf("expected refreshed manifest after reload, got (%+v, %v)", gotManifest, err)
+	}
+}

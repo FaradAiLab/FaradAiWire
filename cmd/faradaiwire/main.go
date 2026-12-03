@@ -149,17 +149,28 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			return 1
 		}
+		var protocolsDirExplicit, agentsDirExplicit bool
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "protocols-dir":
+				protocolsDirExplicit = true
+			case "agents-dir":
+				agentsDirExplicit = true
+			}
+		})
 		return executeAdopt(adoptOptions{
-			configPath:   *cfgPath,
-			rollback:     *rollback,
-			dryRun:       *dryRun,
-			yes:          *yes,
-			workspace:    *workspace,
-			servers:      *servers,
-			probeTimeout: *probeTimeout,
-			backupDir:    *backupDir,
-			protocolsDir: *protocolsDir,
-			agentsDir:    *agentsDir,
+			configPath:           *cfgPath,
+			rollback:             *rollback,
+			dryRun:               *dryRun,
+			yes:                  *yes,
+			workspace:            *workspace,
+			servers:              *servers,
+			probeTimeout:         *probeTimeout,
+			backupDir:            *backupDir,
+			protocolsDir:         *protocolsDir,
+			protocolsDirExplicit: protocolsDirExplicit,
+			agentsDir:            *agentsDir,
+			agentsDirExplicit:    agentsDirExplicit,
 		}, stdin, stdout)
 
 	case "connect":

@@ -354,3 +354,176 @@ func TestReadBoundedRegularFile_ExceedsLimit(t *testing.T) {
 		t.Fatalf("expected error when file exceeds byte limit, got nil")
 	}
 }
+
+func TestResolveBoundProfile(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		content     string
+		wantProfile string
+		wantFound   bool
+		wantErr     bool
+	}{
+		{
+			name:        "double_dash_profile_space",
+			content:     `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile","shared-dev"]}}}`,
+			wantProfile: "shared-dev",
+			wantFound:   true,
+		},
+		{
+			name:        "single_dash_profile_space",
+			content:     `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","-profile","claude-ops"]}}}`,
+			wantProfile: "claude-ops",
+			wantFound:   true,
+		},
+		{
+			name:        "double_dash_profile_equals",
+			content:     `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile=antigravity"]}}}`,
+			wantProfile: "antigravity",
+			wantFound:   true,
+		},
+		{
+			name:        "single_dash_profile_equals",
+			content:     `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","-profile=cursor_main"]}}}`,
+			wantProfile: "cursor_main",
+			wantFound:   true,
+		},
+		{
+			name:        "parameterless_connect_resolves_default",
+			content:     `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--port","19410"]}}}`,
+			wantProfile: "default",
+			wantFound:   true,
+		},
+		{
+			name:        "url_sse_profile",
+			content:     `{"mcpServers":{"farad-ai-wire":{"url":"http://127.0.0.1:19410/sse/sec-team"}}}`,
+			wantProfile: "sec-team",
+			wantFound:   true,
+		},
+		{
+			name:        "url_mcp_direct_mode",
+			content:     `{"mcpServers":{"farad-ai-wire":{"serverUrl":"http://localhost:19410/mcp/prod-profile/github"}}}`,
+			wantProfile: "prod-profile",
+			wantFound:   true,
+		},
+		{
+			name:        "url_sse_direct_mode",
+			content:     `{"mcpServers":{"farad-ai-wire":{"url":"http://127.0.0.1:19410/sse/direct-prof/postgres"}}}`,
+			wantProfile: "direct-prof",
+			wantFound:   true,
+		},
+		{
+			name:        "url_query_param_profile",
+			content:     `{"mcpServers":{"farad-ai-wire":{"url":"http://127.0.0.1:19410/message?profile=legacy-prof"}}}`,
+			wantProfile: "legacy-prof",
+			wantFound:   true,
+		},
+		{
+			name:        "canonical_farad_ai_wire_wins_over_other_self_refs",
+			content:     `{"mcpServers":{"aaa-faradaimcp":{"command":"faradaiwire","args":["connect","--profile","old"]},"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile","preferred"]}}}`,
+			wantProfile: "preferred",
+			wantFound:   true,
+		},
+		{
+			name:        "sorted_precedence_when_no_canonical_key",
+			content:     `{"mcpServers":{"faradaiwire-b":{"command":"faradaiwire","args":["connect","--profile","second"]},"faradaiwire-a":{"command":"faradaiwire","args":["connect","--profile","first"]}}}`,
+			wantProfile: "first",
+			wantFound:   true,
+		},
+		{
+			name:      "no_self_reference_returns_not_found",
+			content:   `{"mcpServers":{"github":{"command":"npx","args":["-y","@modelcontextprotocol/server-github"]}}}`,
+			wantFound: false,
+		},
+		{
+			name:      "traversal_profile_rejected",
+			content:   `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile","../evil"]}}}`,
+			wantFound: true,
+			wantErr:   true,
+		},
+		{
+			name:      "empty_profile_flag_rejected",
+			content:   `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire","args":["connect","--profile="]}}}`,
+			wantFound: true,
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := filepath.Join(t.TempDir(), "mcp_config.json")
+			if err := os.WriteFile(p, []byte(tc.content), 0600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			adapter := NewAntigravityAdapter(p)
+			var reader BoundProfileReader = adapter
+			got, found, err := reader.ResolveBoundProfile()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got profile=%q found=%v", got, found)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if found != tc.wantFound || got != tc.wantProfile {
+				t.Fatalf("ResolveBoundProfile() = (%q, %v); want (%q, %v)", got, found, tc.wantProfile, tc.wantFound)
+			}
+		})
+	}
+}
+
+func TestMutateConfigFile_PreservesExistingFaradAiWire(t *testing.T) {
+	t.Parallel()
+
+	p := filepath.Join(t.TempDir(), "mcp_config.json")
+	orig := `{
+  "mcpServers": {
+    "farad-ai-wire": {
+      "command": "faradaiwire",
+      "args": ["connect", "--profile", "shared-dev", "--host", "127.0.0.1", "--port", "19410", "--no-spawn"],
+      "env": {
+        "FARADAI_TOKEN": "tok_custom"
+      }
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"]
+    }
+  }
+}`
+	if err := os.WriteFile(p, []byte(orig), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	if err := mutateConfigFile(p, "shared-dev", []string{"github"}); err != nil {
+		t.Fatalf("mutateConfigFile: %v", err)
+	}
+
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read mutated file: %v", err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	mcpServers := parsed["mcpServers"].(map[string]interface{})
+	if _, exists := mcpServers["github"]; exists {
+		t.Fatalf("expected adopted server github to be removed")
+	}
+	faw := mcpServers["farad-ai-wire"].(map[string]interface{})
+	argsRaw := faw["args"].([]interface{})
+	if len(argsRaw) != 8 || argsRaw[2] != "shared-dev" || argsRaw[7] != "--no-spawn" {
+		t.Fatalf("expected custom args to be preserved verbatim, got %v", argsRaw)
+	}
+	envMap := faw["env"].(map[string]interface{})
+	if envMap["FARADAI_TOKEN"] != "tok_custom" {
+		t.Fatalf("expected custom env to be preserved verbatim, got %v", envMap)
+	}
+}

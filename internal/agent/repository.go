@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,13 +51,38 @@ type Repository interface {
 	Manager
 }
 
+const (
+	maxAgentFileBytes   int64 = 10 << 20 // 10 MiB safety ceiling for agent config/manifest JSON
+	defaultCacheStatTTL       = 500 * time.Millisecond
+)
+
+type fileStamp struct {
+	path    string
+	modNano int64
+	size    int64
+}
+
+type cachedRouteConfig struct {
+	cfg       *RouteConfig
+	stamp     fileStamp
+	checkedAt time.Time
+}
+
+type cachedManifest struct {
+	tools     []ToolMetadata
+	stamp     fileStamp
+	checkedAt time.Time
+}
+
 // FSRepository implements Repository with filesystem lookups, pathguard sandboxing, and in-memory caching.
 type FSRepository struct {
 	baseDirs      []string
+	statTTL       time.Duration
 	cacheMu       sync.RWMutex
 	writeMu       sync.Mutex
-	cfgCache      map[string]*RouteConfig
-	manifestCache map[string][]ToolMetadata
+	cfgCache      map[string]cachedRouteConfig
+	manifestCache map[string]cachedManifest
+	cacheGen      uint64
 }
 
 // NewFSRepository initializes an FSRepository.
@@ -72,8 +99,9 @@ func NewFSRepository(baseDirs ...string) *FSRepository {
 
 	return &FSRepository{
 		baseDirs:      validDirs,
-		cfgCache:      make(map[string]*RouteConfig),
-		manifestCache: make(map[string][]ToolMetadata),
+		statTTL:       defaultCacheStatTTL,
+		cfgCache:      make(map[string]cachedRouteConfig),
+		manifestCache: make(map[string]cachedManifest),
 	}
 }
 
@@ -81,8 +109,108 @@ func NewFSRepository(baseDirs ...string) *FSRepository {
 func (r *FSRepository) ClearCache() {
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
-	r.cfgCache = make(map[string]*RouteConfig)
-	r.manifestCache = make(map[string][]ToolMetadata)
+	r.cfgCache = make(map[string]cachedRouteConfig)
+	r.manifestCache = make(map[string]cachedManifest)
+	r.cacheGen++
+}
+
+func (r *FSRepository) evictConfigIfPresent(agentName string) {
+	r.cacheMu.RLock()
+	_, exists := r.cfgCache[agentName]
+	r.cacheMu.RUnlock()
+	if !exists {
+		return
+	}
+	r.cacheMu.Lock()
+	if _, still := r.cfgCache[agentName]; still {
+		delete(r.cfgCache, agentName)
+		r.cacheGen++
+	}
+	r.cacheMu.Unlock()
+}
+
+func (r *FSRepository) evictManifestIfPresent(agentName string) {
+	r.cacheMu.RLock()
+	_, exists := r.manifestCache[agentName]
+	r.cacheMu.RUnlock()
+	if !exists {
+		return
+	}
+	r.cacheMu.Lock()
+	if _, still := r.manifestCache[agentName]; still {
+		delete(r.manifestCache, agentName)
+		r.cacheGen++
+	}
+	r.cacheMu.Unlock()
+}
+
+func (r *FSRepository) resolveAgentFile(agentName, filename string) (string, os.FileInfo, bool) {
+	candidates := [2]string{
+		filepath.Join(agentName, "current", filename),
+		filepath.Join(agentName, filename),
+	}
+	for _, baseDir := range r.baseDirs {
+		if _, statErr := os.Stat(baseDir); statErr != nil {
+			continue
+		}
+		for _, rel := range candidates {
+			p, err := pathguard.ResolveSandboxedPath(baseDir, rel)
+			if err != nil {
+				continue
+			}
+			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() {
+				return p, fi, true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+func readStatVerifiedFile(path string) ([]byte, fileStamp, error) {
+	return readStatVerifiedFileWithLimit(path, maxAgentFileBytes)
+}
+
+func readStatVerifiedFileWithLimit(path string, maxBytes int64) ([]byte, fileStamp, error) {
+	// Stat before open so non-regular files (FIFOs/devices) cannot block on open().
+	preInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fileStamp{}, fmt.Errorf("not a regular file (mode %s)", preInfo.Mode().Type())
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fileStamp{}, fmt.Errorf("not a regular file (mode %s)", fi.Mode().Type())
+	}
+	if fi.Size() > maxBytes {
+		return nil, fileStamp{}, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", fi.Size(), maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fileStamp{}, fmt.Errorf("file size exceeds maximum allowed %d bytes", maxBytes)
+	}
+	return data, fileStamp{
+		path:    path,
+		modNano: fi.ModTime().UnixNano(),
+		size:    fi.Size(),
+	}, nil
 }
 
 // GetAgentConfig retrieves the RouteConfig for a given agent.
@@ -92,48 +220,60 @@ func (r *FSRepository) GetAgentConfig(agentName string) (*RouteConfig, error) {
 	}
 
 	r.cacheMu.RLock()
-	if cached, ok := r.cfgCache[agentName]; ok && cached != nil {
-		r.cacheMu.RUnlock()
-		return cached, nil
+	if cached, ok := r.cfgCache[agentName]; ok && cached.cfg != nil {
+		if r.statTTL > 0 && time.Since(cached.checkedAt) < r.statTTL {
+			r.cacheMu.RUnlock()
+			return cached.cfg, nil
+		}
 	}
 	r.cacheMu.RUnlock()
 
-	var data []byte
-	var foundPath string
-
-	for _, baseDir := range r.baseDirs {
-		if _, statErr := os.Stat(baseDir); statErr != nil {
-			continue
-		}
-
-		// Try 1: agents/{agent}/current/config.json
-		p1, err1 := pathguard.ResolveSandboxedPath(baseDir, filepath.Join(agentName, "current", "config.json"))
-		if err1 == nil {
-			if d, readErr := os.ReadFile(p1); readErr == nil {
-				data = d
-				foundPath = p1
-				break
-			}
-		}
-
-		// Try 2: agents/{agent}/config.json
-		p2, err2 := pathguard.ResolveSandboxedPath(baseDir, filepath.Join(agentName, "config.json"))
-		if err2 == nil {
-			if d, readErr := os.ReadFile(p2); readErr == nil {
-				data = d
-				foundPath = p2
-				break
-			}
-		}
+	targetPath, fi, found := r.resolveAgentFile(agentName, "config.json")
+	if !found {
+		r.evictConfigIfPresent(agentName)
+		return nil, NewAgentNotFoundError(agentName)
 	}
 
+	wantStamp := fileStamp{
+		path:    targetPath,
+		modNano: fi.ModTime().UnixNano(),
+		size:    fi.Size(),
+	}
+
+	r.cacheMu.RLock()
+	startGen := r.cacheGen
+	if cached, ok := r.cfgCache[agentName]; ok && cached.cfg != nil && cached.stamp == wantStamp {
+		r.cacheMu.RUnlock()
+		if r.statTTL > 0 {
+			r.cacheMu.Lock()
+			if r.cacheGen == startGen {
+				if cur, still := r.cfgCache[agentName]; still && cur.stamp == wantStamp {
+					cur.checkedAt = time.Now()
+					r.cfgCache[agentName] = cur
+				}
+			}
+			r.cacheMu.Unlock()
+		}
+		return cached.cfg, nil
+	}
+	r.cacheMu.RUnlock()
+
+	data, actualStamp, readErr := readStatVerifiedFile(targetPath)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			r.evictConfigIfPresent(agentName)
+			return nil, NewAgentNotFoundError(agentName)
+		}
+		return nil, fmt.Errorf("failed to read agent config at '%s': %w", targetPath, readErr)
+	}
 	if len(data) == 0 {
+		r.evictConfigIfPresent(agentName)
 		return nil, NewAgentNotFoundError(agentName)
 	}
 
 	var cfg RouteConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse agent config at '%s': %w", foundPath, err)
+		return nil, fmt.Errorf("failed to parse agent config at '%s': %w", targetPath, err)
 	}
 
 	if cfg.AgentName == "" {
@@ -143,10 +283,17 @@ func (r *FSRepository) GetAgentConfig(agentName string) (*RouteConfig, error) {
 		cfg.RoutingMode = "aggregated"
 	}
 
+	now := time.Now()
 	r.cacheMu.Lock()
-	r.cfgCache[agentName] = &cfg
+	if r.cacheGen == startGen {
+		existing, exists := r.cfgCache[agentName]
+		if !exists || existing.stamp.path != actualStamp.path || existing.stamp.modNano <= actualStamp.modNano {
+			r.cfgCache[agentName] = cachedRouteConfig{cfg: &cfg, stamp: actualStamp, checkedAt: now}
+		}
+	}
 	r.cacheMu.Unlock()
 
+	slog.Debug("Reloaded agent config from disk", slog.String("agent", agentName), slog.String("path", targetPath))
 	return &cfg, nil
 }
 
@@ -158,36 +305,53 @@ func (r *FSRepository) GetAgentManifest(agentName string) ([]ToolMetadata, error
 
 	r.cacheMu.RLock()
 	if cached, ok := r.manifestCache[agentName]; ok {
-		r.cacheMu.RUnlock()
-		return cached, nil
+		if r.statTTL > 0 && time.Since(cached.checkedAt) < r.statTTL {
+			r.cacheMu.RUnlock()
+			return cached.tools, nil
+		}
 	}
 	r.cacheMu.RUnlock()
 
-	var data []byte
-
-	for _, baseDir := range r.baseDirs {
-		if _, statErr := os.Stat(baseDir); statErr != nil {
-			continue
-		}
-
-		p1, err1 := pathguard.ResolveSandboxedPath(baseDir, filepath.Join(agentName, "current", "tools_manifest.json"))
-		if err1 == nil {
-			if d, readErr := os.ReadFile(p1); readErr == nil {
-				data = d
-				break
-			}
-		}
-
-		p2, err2 := pathguard.ResolveSandboxedPath(baseDir, filepath.Join(agentName, "tools_manifest.json"))
-		if err2 == nil {
-			if d, readErr := os.ReadFile(p2); readErr == nil {
-				data = d
-				break
-			}
-		}
+	targetPath, fi, found := r.resolveAgentFile(agentName, "tools_manifest.json")
+	if !found {
+		r.evictManifestIfPresent(agentName)
+		return nil, ErrManifestNotFound
 	}
 
+	wantStamp := fileStamp{
+		path:    targetPath,
+		modNano: fi.ModTime().UnixNano(),
+		size:    fi.Size(),
+	}
+
+	r.cacheMu.RLock()
+	startGen := r.cacheGen
+	if cached, ok := r.manifestCache[agentName]; ok && cached.stamp == wantStamp {
+		r.cacheMu.RUnlock()
+		if r.statTTL > 0 {
+			r.cacheMu.Lock()
+			if r.cacheGen == startGen {
+				if cur, still := r.manifestCache[agentName]; still && cur.stamp == wantStamp {
+					cur.checkedAt = time.Now()
+					r.manifestCache[agentName] = cur
+				}
+			}
+			r.cacheMu.Unlock()
+		}
+		return cached.tools, nil
+	}
+	r.cacheMu.RUnlock()
+
+	data, actualStamp, readErr := readStatVerifiedFile(targetPath)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			r.evictManifestIfPresent(agentName)
+			return nil, ErrManifestNotFound
+		}
+		return nil, fmt.Errorf("failed to read tools manifest for agent '%s': %w", agentName, readErr)
+	}
 	if len(data) == 0 {
+		r.evictManifestIfPresent(agentName)
 		return nil, ErrManifestNotFound
 	}
 
@@ -196,10 +360,17 @@ func (r *FSRepository) GetAgentManifest(agentName string) ([]ToolMetadata, error
 		return nil, fmt.Errorf("failed to parse tools manifest for agent '%s': %w", agentName, err)
 	}
 
+	now := time.Now()
 	r.cacheMu.Lock()
-	r.manifestCache[agentName] = tools
+	if r.cacheGen == startGen {
+		existing, exists := r.manifestCache[agentName]
+		if !exists || existing.stamp.path != actualStamp.path || existing.stamp.modNano <= actualStamp.modNano {
+			r.manifestCache[agentName] = cachedManifest{tools: tools, stamp: actualStamp, checkedAt: now}
+		}
+	}
 	r.cacheMu.Unlock()
 
+	slog.Debug("Reloaded agent manifest from disk", slog.String("agent", agentName), slog.String("path", targetPath))
 	return tools, nil
 }
 
@@ -513,6 +684,7 @@ func (r *FSRepository) SaveAgentManifest(agentName string, tools interface{}) er
 
 	r.cacheMu.Lock()
 	delete(r.manifestCache, agentName)
+	r.cacheGen++
 	r.cacheMu.Unlock()
 	return nil
 }
@@ -605,6 +777,7 @@ func (r *FSRepository) RollbackAgent(agentName, timestamp string) error {
 		r.cacheMu.Lock()
 		delete(r.cfgCache, agentName)
 		delete(r.manifestCache, agentName)
+		r.cacheGen++
 		r.cacheMu.Unlock()
 		return nil
 	}
@@ -797,6 +970,7 @@ func (r *FSRepository) SaveAgentConfig(agentName string, cfg *RouteConfig) error
 	r.cacheMu.Lock()
 	delete(r.cfgCache, agentName)
 	delete(r.manifestCache, agentName)
+	r.cacheGen++
 	r.cacheMu.Unlock()
 
 	return nil
@@ -834,6 +1008,7 @@ func (r *FSRepository) DeleteAgent(agentName string) error {
 	r.cacheMu.Lock()
 	delete(r.cfgCache, agentName)
 	delete(r.manifestCache, agentName)
+	r.cacheGen++
 	r.cacheMu.Unlock()
 
 	return nil

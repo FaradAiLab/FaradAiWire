@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -910,4 +911,194 @@ func TestFSRepository_ResolveToolProtocol_WireBudgetAndCompaction(t *testing.T) 
 			t.Errorf("ResolveToolProtocol(%q) = %+v; want ProtocolID=%q RawToolName=%q", tc.wireName, target, tc.wantID, tc.wantRaw)
 		}
 	}
+}
+
+func TestFSRepository_CacheFreshness_EditsShadowingDeletionAndConcurrency(t *testing.T) {
+	t.Run("external_edit_same_tick_and_deletion_eviction", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		currentDir := filepath.Join(tmpDir, "antigravity", "current")
+		if err := os.MkdirAll(currentDir, 0755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		cfgPath := filepath.Join(currentDir, "config.json")
+		manifestPath := filepath.Join(currentDir, "tools_manifest.json")
+
+		initialCfg := `{"agent_id":"antigravity","agent_name":"antigravity","routing_mode":"aggregated","protocols":[{"protocol_id":"p1","protocol_name":"p1","type":"stdio","command":"npx"}]}`
+		if err := os.WriteFile(cfgPath, []byte(initialCfg), 0600); err != nil {
+			t.Fatalf("write initial cfg: %v", err)
+		}
+		initialManifest := `[{"name":"p1__t1","raw_name":"t1","protocol_id":"p1","protocol_name":"p1"}]`
+		if err := os.WriteFile(manifestPath, []byte(initialManifest), 0600); err != nil {
+			t.Fatalf("write initial manifest: %v", err)
+		}
+
+		repo := NewFSRepository(tmpDir)
+		repo.statTTL = 0
+		cfg1, err := repo.GetAgentConfig("antigravity")
+		if err != nil || len(cfg1.Protocols) != 1 {
+			t.Fatalf("initial GetAgentConfig = (%+v, %v); want 1 protocol", cfg1, err)
+		}
+		m1, err := repo.GetAgentManifest("antigravity")
+		if err != nil || len(m1) != 1 {
+			t.Fatalf("initial GetAgentManifest = (%+v, %v); want 1 tool", m1, err)
+		}
+
+		// Preserve identical mtime to simulate same-tick external write with different size
+		fiCfg, _ := os.Stat(cfgPath)
+		fiMan, _ := os.Stat(manifestPath)
+		updatedCfg := `{"agent_id":"antigravity","agent_name":"antigravity","routing_mode":"aggregated","protocols":[{"protocol_id":"p1","protocol_name":"p1","type":"stdio","command":"npx"},{"protocol_id":"p2","protocol_name":"p2","type":"stdio","command":"uvx"}]}`
+		if err := os.WriteFile(cfgPath, []byte(updatedCfg), 0600); err != nil {
+			t.Fatalf("write updated cfg: %v", err)
+		}
+		_ = os.Chtimes(cfgPath, fiCfg.ModTime(), fiCfg.ModTime())
+
+		updatedManifest := `[{"name":"p1__t1","raw_name":"t1","protocol_id":"p1","protocol_name":"p1"},{"name":"p2__t2","raw_name":"t2","protocol_id":"p2","protocol_name":"p2"}]`
+		if err := os.WriteFile(manifestPath, []byte(updatedManifest), 0600); err != nil {
+			t.Fatalf("write updated manifest: %v", err)
+		}
+		_ = os.Chtimes(manifestPath, fiMan.ModTime(), fiMan.ModTime())
+
+		cfg2, err := repo.GetAgentConfig("antigravity")
+		if err != nil || len(cfg2.Protocols) != 2 {
+			t.Fatalf("updated GetAgentConfig = (%+v, %v); want 2 protocols", cfg2, err)
+		}
+		m2, err := repo.GetAgentManifest("antigravity")
+		if err != nil || len(m2) != 2 {
+			t.Fatalf("updated GetAgentManifest = (%+v, %v); want 2 tools", m2, err)
+		}
+
+		// External deletion must evict stale cache entries
+		_ = os.Remove(cfgPath)
+		_ = os.Remove(manifestPath)
+		if _, err := repo.GetAgentConfig("antigravity"); !errors.Is(err, ErrAgentNotFound) {
+			t.Fatalf("expected ErrAgentNotFound after delete, got %v", err)
+		}
+		if _, err := repo.GetAgentManifest("antigravity"); !errors.Is(err, ErrManifestNotFound) {
+			t.Fatalf("expected ErrManifestNotFound after delete, got %v", err)
+		}
+	})
+
+	t.Run("higher_priority_basedir_and_current_shadowing", func(t *testing.T) {
+		primaryDir := t.TempDir()
+		fallbackDir := t.TempDir()
+
+		fbAgentDir := filepath.Join(fallbackDir, "shared")
+		if err := os.MkdirAll(fbAgentDir, 0755); err != nil {
+			t.Fatalf("mkdir fallback: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(fbAgentDir, "config.json"), []byte(`{"agent_id":"shared","agent_name":"shared","description":"fallback"}`), 0600); err != nil {
+			t.Fatalf("write fallback: %v", err)
+		}
+
+		repo := NewFSRepository(primaryDir, fallbackDir)
+		repo.statTTL = 0
+		cfg1, err := repo.GetAgentConfig("shared")
+		if err != nil || cfg1.Description != "fallback" {
+			t.Fatalf("expected fallback config, got (%+v, %v)", cfg1, err)
+		}
+
+		// Introduce higher-priority current/config.json in primaryDir
+		primCurrent := filepath.Join(primaryDir, "shared", "current")
+		if err := os.MkdirAll(primCurrent, 0755); err != nil {
+			t.Fatalf("mkdir primary: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(primCurrent, "config.json"), []byte(`{"agent_id":"shared","agent_name":"shared","description":"primary-shadow"}`), 0600); err != nil {
+			t.Fatalf("write primary: %v", err)
+		}
+
+		cfg2, err := repo.GetAgentConfig("shared")
+		if err != nil || cfg2.Description != "primary-shadow" {
+			t.Fatalf("expected primary-shadow config, got (%+v, %v)", cfg2, err)
+		}
+	})
+
+	t.Run("concurrent_reads_and_writes_race_safe", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		repo := NewFSRepository(tmpDir)
+		if err := repo.SaveAgentConfig("concurrent-prof", &RouteConfig{
+			AgentID:     "concurrent-prof",
+			AgentName:   "concurrent-prof",
+			RoutingMode: "aggregated",
+		}); err != nil {
+			t.Fatalf("initial SaveAgentConfig: %v", err)
+		}
+		if err := repo.SaveAgentManifest("concurrent-prof", []ToolMetadata{{Name: "a__b", RawName: "b", ProtocolID: "a"}}); err != nil {
+			t.Fatalf("initial SaveAgentManifest: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for j := 0; j < 15; j++ {
+					_, _ = repo.GetAgentConfig("concurrent-prof")
+					_, _ = repo.GetAgentManifest("concurrent-prof")
+					if j%5 == 0 {
+						_ = repo.SaveAgentManifest("concurrent-prof", []ToolMetadata{{Name: "a__b", RawName: "b", ProtocolID: "a"}})
+					}
+					if worker == 0 && j%7 == 0 {
+						_ = repo.SaveAgentConfig("concurrent-prof", &RouteConfig{
+							AgentID:     "concurrent-prof",
+							AgentName:   "concurrent-prof",
+							RoutingMode: "aggregated",
+						})
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+
+	t.Run("ttl_zero_io_and_clear_cache", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		currentDir := filepath.Join(tmpDir, "ttl-agent", "current")
+		if err := os.MkdirAll(currentDir, 0755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		cfgPath := filepath.Join(currentDir, "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"agent_id":"ttl-agent","agent_name":"ttl-agent","description":"v1"}`), 0600); err != nil {
+			t.Fatalf("write v1: %v", err)
+		}
+
+		repo := NewFSRepository(tmpDir)
+		repo.statTTL = 2 * time.Second
+
+		cfg1, err := repo.GetAgentConfig("ttl-agent")
+		if err != nil || cfg1.Description != "v1" {
+			t.Fatalf("expected v1, got (%+v, %v)", cfg1, err)
+		}
+
+		if err := os.WriteFile(cfgPath, []byte(`{"agent_id":"ttl-agent","agent_name":"ttl-agent","description":"v2"}`), 0600); err != nil {
+			t.Fatalf("write v2: %v", err)
+		}
+
+		// Within statTTL, hot path serves cached v1 with zero disk I/O
+		cfgCached, err := repo.GetAgentConfig("ttl-agent")
+		if err != nil || cfgCached.Description != "v1" {
+			t.Fatalf("expected cached v1 within TTL, got (%+v, %v)", cfgCached, err)
+		}
+
+		// Explicit ClearCache() immediately surfaces v2
+		repo.ClearCache()
+		cfg2, err := repo.GetAgentConfig("ttl-agent")
+		if err != nil || cfg2.Description != "v2" {
+			t.Fatalf("expected v2 after ClearCache, got (%+v, %v)", cfg2, err)
+		}
+	})
+
+	t.Run("bounded_regular_file_checks", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if _, _, err := readStatVerifiedFileWithLimit(tmpDir, 64); err == nil {
+			t.Fatalf("expected error for directory non-regular file")
+		}
+
+		oversized := filepath.Join(tmpDir, "big.json")
+		if err := os.WriteFile(oversized, []byte(`{"agent_id":"too-big-for-limit"}`), 0600); err != nil {
+			t.Fatalf("write oversized: %v", err)
+		}
+		if _, _, err := readStatVerifiedFileWithLimit(oversized, 8); err == nil {
+			t.Fatalf("expected error when file exceeds maxBytes limit")
+		}
+	})
 }
