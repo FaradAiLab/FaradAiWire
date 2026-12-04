@@ -7,7 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
@@ -15,12 +18,36 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/telemetry/duckdb"
 )
 
+func emitAuditVerifyError(jsonOutput bool, stdout, stderr io.Writer, errCode, msg string, exitCode int) int {
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"valid": false,
+			"error": errCode,
+			"hint":  msg,
+		})
+	} else {
+		fmt.Fprintf(stderr, "Error: %s\n", msg)
+	}
+	return exitCode
+}
+
 func executeAuditCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printAuditUsage(stderr)
 		return 1
 	}
 	if isHelpArg(args[0]) {
+		if args[0] == "help" && len(args) == 2 && args[1] == "verify" {
+			printAuditUsage(stdout)
+			return 0
+		}
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "Error: unexpected argument(s): %s\n\n", strings.Join(args[1:], " "))
+			printAuditUsage(stderr)
+			return 1
+		}
 		printAuditUsage(stdout)
 		return 0
 	}
@@ -36,13 +63,13 @@ func executeAuditCommand(args []string, stdout, stderr io.Writer) int {
 }
 
 func executeAuditVerify(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 && isHelpArg(args[0]) {
-		printAuditUsage(stdout)
-		return 0
+	if stdout == nil {
+		stdout = os.Stdout
 	}
-
+	if stderr == nil {
+		stderr = os.Stderr
+	}
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var cfgPath string
 	var dbPath string
@@ -53,25 +80,31 @@ func executeAuditVerify(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&jsonlPath, "jsonl", "", "Path to primary audit JSONL file")
 	fs.BoolVar(&jsonOutput, "json", false, "Output structured JSON report")
 
-	if err := fs.Parse(args); err != nil {
-		return 1
+	if handledHelp, code := parseStrictFlags(fs, args, printAuditUsage, stdout, stderr); handledHelp || code != 0 {
+		return code
+	}
+	if err := validateExplicitFlagNonEmpty(fs, "config", cfgPath); err != nil {
+		return emitAuditVerifyError(jsonOutput, stdout, stderr, "invalid_config_flag", err.Error(), 1)
+	}
+	if err := validateExplicitFlagNonEmpty(fs, "db", dbPath); err != nil {
+		return emitAuditVerifyError(jsonOutput, stdout, stderr, "invalid_db_flag", err.Error(), 1)
+	}
+	if err := validateExplicitFlagNonEmpty(fs, "jsonl", jsonlPath); err != nil {
+		return emitAuditVerifyError(jsonOutput, stdout, stderr, "invalid_jsonl_flag", err.Error(), 1)
 	}
 
 	// Load defaults from config only for flags not explicitly overridden on CLI
-	explicitDB := false
-	explicitJSONL := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "db":
-			explicitDB = true
-		case "jsonl":
-			explicitJSONL = true
-		}
-	})
+	explicitDB := isFlagSet(fs, "db")
+	explicitJSONL := isFlagSet(fs, "jsonl")
 
-	if (!explicitDB && !explicitJSONL) || cfgPath != "" {
-		prov := config.NewYAMLConfigProvider(cfgPath)
-		if cfg, err := prov.Load(); err == nil && cfg != nil {
+	var loadedCfg *config.Config
+	if (!explicitDB && !explicitJSONL) || strings.TrimSpace(cfgPath) != "" {
+		cfg, _, cfgErr := loadCLIReadOnlyConfig(cfgPath)
+		if cfgErr != nil {
+			return emitAuditVerifyError(jsonOutput, stdout, stderr, "config_load_failed", fmt.Sprintf("failed to load config: %v", cfgErr), 1)
+		}
+		loadedCfg = cfg
+		if cfg != nil {
 			if !explicitDB && cfg.IsTelemetryEnabled() {
 				dbPath = cfg.GetTelemetryDBPath()
 			}
@@ -82,8 +115,13 @@ func executeAuditVerify(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if dbPath == "" && jsonlPath == "" {
-		fmt.Fprintln(stderr, "Error: specify --db and/or --jsonl, or configure telemetry/audit_log in config.yaml")
-		return 1
+		return emitAuditVerifyError(jsonOutput, stdout, stderr, "missing_audit_sources", "specify --db and/or --jsonl, or configure telemetry/audit_log in config.yaml", 1)
+	}
+
+	if explicitJSONL {
+		if _, statErr := os.Stat(jsonlPath); statErr != nil {
+			return emitAuditVerifyError(jsonOutput, stdout, stderr, "jsonl_not_found", fmt.Sprintf("audit JSONL path %q is not accessible: %v", jsonlPath, statErr), 1)
+		}
 	}
 
 	hmacKey := duckdb.ResolveAuditHMACKey()
@@ -93,28 +131,29 @@ func executeAuditVerify(args []string, stdout, stderr io.Writer) int {
 	var dbReport *duckdb.IntegrityReport
 	var jsonlReport *logger.JSONLVerifyReport
 	overallValid := true
+	dbLocked := false
+	var lockedHint string
 
 	if dbPath != "" {
 		rep, err := duckdb.VerifyDuckDBFile(ctx, dbPath, hmacKey)
 		if err != nil {
 			if errors.Is(err, duckdb.ErrDatabaseLocked) {
-				msg := fmt.Sprintf("DuckDB database %q is locked by a running FaradAiWire daemon. Query GET http://127.0.0.1:19415/admin/audit/verify for live in-process verification or pass --jsonl.", dbPath)
-				if jsonOutput {
-					enc := json.NewEncoder(stdout)
-					enc.SetIndent("", "  ")
-					_ = enc.Encode(map[string]any{
-						"valid": false,
-						"error": "database_locked",
-						"hint":  msg,
-					})
-				} else {
-					fmt.Fprintln(stderr, "Error:", msg)
+				dbLocked = true
+				hintCfg := loadedCfg
+				if hintCfg == nil {
+					hintCfg = &config.Config{}
 				}
-				return 2
-			}
-			if !os.IsNotExist(err) || explicitDB {
-				fmt.Fprintf(stderr, "Error verifying DuckDB %q: %v\n", dbPath, err)
-				return 1
+				hintURL := fmt.Sprintf("%s://%s/admin/audit/verify",
+					adminScheme(hintCfg),
+					net.JoinHostPort(resolveAdminEndpointHost(hintCfg), strconv.Itoa(hintCfg.GetAdminPort())),
+				)
+				if jsonlPath == "" {
+					lockedHint = fmt.Sprintf("DuckDB database %q is locked by a running FaradAiWire daemon. Query GET %s for live in-process verification or pass --jsonl.", dbPath, hintURL)
+				} else {
+					lockedHint = fmt.Sprintf("DuckDB database %q is locked by a running FaradAiWire daemon. Query GET %s for live in-process verification (JSONL verification still executed).", dbPath, hintURL)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) || explicitDB {
+				return emitAuditVerifyError(jsonOutput, stdout, stderr, "duckdb_verify_failed", fmt.Sprintf("verifying DuckDB %q: %v", dbPath, err), 1)
 			}
 		} else {
 			dbReport = rep
@@ -127,13 +166,38 @@ func executeAuditVerify(args []string, stdout, stderr io.Writer) int {
 	if jsonlPath != "" {
 		rep, err := logger.VerifyAuditJSONL(jsonlPath, hmacKey)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error verifying JSONL %q: %v\n", jsonlPath, err)
-			return 1
+			return emitAuditVerifyError(jsonOutput, stdout, stderr, "jsonl_verify_failed", fmt.Sprintf("verifying JSONL %q: %v", jsonlPath, err), 1)
 		}
 		jsonlReport = rep
 		if !rep.Valid {
 			overallValid = false
 		}
+	}
+
+	if dbLocked {
+		if jsonOutput {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{
+				"valid": false,
+				"error": "database_locked",
+				"hint":  lockedHint,
+				"jsonl": jsonlReport,
+			})
+		} else {
+			fmt.Fprintln(stderr, "Error:", lockedHint)
+			if jsonlReport != nil {
+				printHumanVerifyReport(stdout, jsonlReport.Valid, dbPath, jsonlPath, nil, jsonlReport)
+			}
+		}
+		if jsonlReport != nil && !jsonlReport.Valid {
+			return 1
+		}
+		return 2
+	}
+
+	if dbReport == nil && jsonlReport == nil {
+		return emitAuditVerifyError(jsonOutput, stdout, stderr, "no_audit_sources_verified", "no existing DuckDB or JSONL audit sources found to verify", 1)
 	}
 
 	if jsonOutput {

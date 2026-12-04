@@ -41,8 +41,8 @@ When neither `--db` nor `--jsonl` is given, paths come from `config.yaml` (when 
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Integrity verified (`PASSED`). |
-| `1` | Tampering detected, or invalid arguments / unreadable files. |
-| `2` | The DuckDB file is locked by a running daemon. |
+| `1` | Tampering detected, invalid/missing explicit `--db`/`--jsonl` target, 0 verified sources, or runtime error. |
+| `2` | The DuckDB file is locked by a running daemon (if `--jsonl` is also provided, JSONL verification still executes and exits `1` if tampered). |
 
 > [!TIP]
-> While the daemon is running, DuckDB is locked. Use the live endpoint `GET http://127.0.0.1:19415/admin/audit/verify` (see [Admin API](/docs/wire/06-api-reference/admin-endpoints/)) or pass only `--jsonl`.
+> While the daemon is running, DuckDB is locked. Query the gateway's `/admin/audit/verify` endpoint (`GET <scheme>://<admin_host>:<admin_port>/admin/audit/verify`, see [Admin API](/docs/wire/06-api-reference/admin-endpoints/)) or pass only `--jsonl`.

@@ -5,37 +5,64 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/audit"
 )
+
+func emitAuditJSONError(out io.Writer, target, errMsg string) {
+	if out == nil {
+		out = os.Stdout
+	}
+	payload := map[string]string{
+		"status": "ERROR",
+		"error":  errMsg,
+	}
+	if strings.TrimSpace(target) != "" {
+		payload["target"] = target
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(payload)
+}
 
 // executeAudit audits a local directory or remote repository and renders results.
 // If jsonOutput is true, serializes audit.AuditReport as formatted JSON.
 // Returns exit code 0 for clean, 2 for security issues, 1 for execution/system errors.
 func executeAudit(target string, jsonOutput bool, out io.Writer) int {
+	return executeAuditWithStreams(target, jsonOutput, out, out)
+}
+
+func executeAuditWithStreams(target string, jsonOutput bool, out, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	var report *audit.AuditReport
 	var err error
 
 	if audit.IsRemoteTarget(target) {
-		report, err = audit.AuditRemoteTarget(context.Background(), target)
+		sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stopSignals()
+		remoteCtx, cancel := context.WithTimeout(sigCtx, 60*time.Second)
+		defer cancel()
+		report, err = audit.AuditRemoteTarget(remoteCtx, target)
 	} else {
 		report, err = audit.AuditDirectory(target)
 	}
 
 	if err != nil {
 		if jsonOutput {
-			errReport := map[string]interface{}{
-				"target": target,
-				"error":  err.Error(),
-				"status": "ERROR",
-			}
-			enc := json.NewEncoder(out)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(errReport)
+			emitAuditJSONError(out, target, err.Error())
 		} else {
-			fmt.Fprintf(out, "Scanning skill directory: %s\n", target)
-			fmt.Fprintf(out, "Error: Audit scan failed: %v\n", err)
+			fmt.Fprintf(errOut, "Scanning skill target: %s\n", target)
+			fmt.Fprintf(errOut, "Error: Audit scan failed: %v\n", err)
 		}
 		return 1
 	}
@@ -44,7 +71,7 @@ func executeAudit(target string, jsonOutput bool, out io.Writer) int {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			fmt.Fprintf(out, `{"error": "failed to encode json: %v"}`+"\n", err)
+			emitAuditJSONError(out, target, fmt.Sprintf("failed to encode json: %v", err))
 			return 1
 		}
 		if len(report.Issues) > 0 {
@@ -53,7 +80,7 @@ func executeAudit(target string, jsonOutput bool, out io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(out, "Scanning skill directory: %s\n", target)
+	fmt.Fprintf(out, "Scanning skill target: %s\n", target)
 
 	// Output scanned files and language summary
 	langBreakdown := report.FormatLanguageBreakdown()

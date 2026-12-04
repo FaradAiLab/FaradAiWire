@@ -24,9 +24,9 @@ faradaiwire adopt [flags]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| **`--config <path>`** | Auto-discovered (`~/.faradaiwire/config.yaml`) | Explicit YAML config path (resolves TLS/ports, keystore, DuckDB, and `schemas_dir`). |
-| **`--rollback`** | `false` | Restore pre-adoption client configuration files from backups and exit. |
-| **`--dry-run`** | `false` | Preview discovered servers, legacy ID migrations, and planned changes without mutating disk. |
+| **`--config <path>`** | `~/.faradaiwire/config.yaml` → `./config.yaml` | Explicit YAML config path (resolves TLS/ports, keystore, DuckDB, and `schemas_dir`). |
+| **`--rollback`** | `false` | Restore pre-adoption client configuration files from backups and exit (can be combined with `--dry-run`; rejects `--servers`, `--probe-timeout`, `--protocols-dir`, `--agents-dir`, `--workspace`). |
+| **`--dry-run`** | `false` | Preview discovered servers, legacy ID migrations, or `--rollback` targets without creating directories or mutating disk/DuckDB. |
 | **`--yes` (`-y`)** | `false` | Accept interactive confirmation prompts automatically (e.g. non-interactive CI/scripting). |
 | **`--workspace`** | `false` | Also scan workspace-local `./.cursor/mcp.json` (inspect untrusted repo commands carefully before confirming). |
 | **`--servers <list>`** | All discovered | Comma-separated subset of server names to adopt. |
@@ -41,7 +41,8 @@ faradaiwire adopt [flags]
 
 - When `--agents-dir` is customized (and `--config` is omitted), `adopt` keeps keys (`<parent>/keys/api_keys.json`), schemas (`<parent>/schemas`), and DuckDB storage sandboxed relative to `filepath.Dir(agentsDir)` rather than writing into `~/.faradaiwire/`.
 - Custom `--agents-dir` runs resolve `<parent>/wire.duckdb` by default, falling back to `<parent>/data/wire.duckdb` only if that legacy file already exists on disk.
-- Discovered remote MCP URLs are validated against `security.ssrf_protection` before probing or importing.
+- Discovered remote MCP URLs are validated against `security.ssrf_protection` before probing or importing (aborting with exit code `1` in both live and `--dry-run` modes).
+- Sensitive values embedded in stdio command arguments and remote URLs (userinfo credentials, sensitive query parameters such as `?api_key=` / `?token=`, `--api-key`, `--token`, `--*-token`, `--secret`, `Authorization` headers, `KEY=secret`) are redacted in stdout discovery output.
 
 ---
 

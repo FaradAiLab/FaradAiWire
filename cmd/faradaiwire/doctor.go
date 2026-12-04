@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
@@ -15,84 +19,224 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/guardprobe"
 )
 
-// checkPortStatus checks if a local TCP port is already bound or available.
-func checkPortStatus(host string, port int) (inUse bool, err error) {
+type portCheckResult struct {
+	inUse        bool
+	faradai      bool
+	inconclusive bool
+	err          error
+}
+
+func isConnRefusedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
+// checkPortStatus checks if a local TCP port is free, occupied by FaradAiWire, or held by another process.
+func checkPortStatus(ctx context.Context, cfg *config.Config, transport *http.Transport, scheme, host string, port int, probePath string) portCheckResult {
+	if port < 1 || port > 65535 {
+		return portCheckResult{err: fmt.Errorf("invalid port %d (must be 1..65535)", port)}
+	}
 	host = normalizeGatewayHost(host)
 	target := net.JoinHostPort(host, strconv.Itoa(port))
-	conn, dialErr := net.DialTimeout("tcp", target, 60*time.Millisecond)
-	if dialErr == nil {
-		conn.Close()
-		return true, nil // Port is currently bound by a process
+	conn, dialErr := net.DialTimeout("tcp", target, 120*time.Millisecond)
+	if dialErr != nil {
+		if isConnRefusedErr(dialErr) {
+			return portCheckResult{inUse: false}
+		}
+		return portCheckResult{inconclusive: true, err: dialErr}
 	}
-	return false, nil // Port is free
+	_ = conn.Close()
+
+	if scheme == "" {
+		scheme = "http"
+	}
+	client := &http.Client{
+		Timeout:       250 * time.Millisecond,
+		Transport:     transport,
+		CheckRedirect: blockRedirects,
+	}
+	probeURL := fmt.Sprintf("%s://%s%s", scheme, target, probePath)
+	reqCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return portCheckResult{inUse: true}
+	}
+	if strings.HasPrefix(probePath, "/admin") {
+		attachAdminBearerAuthForConfig(req, cfg)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return portCheckResult{inUse: true, faradai: false}
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		return portCheckResult{inUse: true, faradai: true}
+	}
+	if strings.HasPrefix(probePath, "/admin") && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		// Authenticated Admin API returning 401/403 JSON confirms a FaradAiWire Admin listener
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") || strings.Contains(string(body), "error") {
+			return portCheckResult{inUse: true, faradai: true}
+		}
+	}
+	return portCheckResult{inUse: true, faradai: false}
 }
 
-// checkStorageWritable verifies write permissions in the target directory.
-func checkStorageWritable(dir string) error {
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+func collectDoctorStorageDirs(cfg *config.Config) []string {
+	candidates := []string{config.DefaultFaradAiWireDir()}
+	if cfg != nil {
+		if db := strings.TrimSpace(cfg.GetTelemetryDBPath()); db != "" && db != ":memory:" {
+			candidates = append(candidates, filepath.Dir(db))
+		}
+		if ad := strings.TrimSpace(cfg.GetAgentsDir()); ad != "" {
+			candidates = append(candidates, ad)
+		}
+		if pd := strings.TrimSpace(cfg.GetProtocolsDir()); pd != "" {
+			candidates = append(candidates, pd)
+		}
+		if al := strings.TrimSpace(cfg.GetAuditLogPath()); al != "" {
+			candidates = append(candidates, filepath.Dir(al))
+		}
+		if ak := strings.TrimSpace(cfg.GetAPIKeysPath()); ak != "" {
+			candidates = append(candidates, filepath.Dir(ak))
+		}
 	}
-	probeFile := filepath.Join(dir, fmt.Sprintf(".faradai_probe_%d", time.Now().UnixNano()))
-	if err := os.WriteFile(probeFile, []byte("ok"), 0600); err != nil {
-		return err
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		cleaned := filepath.Clean(c)
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if _, ok := seen[cleaned]; !ok {
+			seen[cleaned] = struct{}{}
+			out = append(out, cleaned)
+		}
 	}
-	_ = os.Remove(probeFile)
-	return nil
+	return out
 }
 
-// executeDoctor runs all system and AI Guard diagnostic checks, writing human-readable output to out.
+// executeDoctor runs all system and AI Guard diagnostic checks in strict read-only mode.
 func executeDoctor(configPath string, out io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
 	fmt.Fprintln(out, "FaradAiWire Diagnostic Report (Doctor)")
 	fmt.Fprintln(out, "==========================================")
 
 	allOK := true
 
-	// 1. Config Discovery & Validation
-	provider := config.NewYAMLConfigProvider(configPath)
-	cfg, err := provider.Load()
-	if err != nil {
-		fmt.Fprintf(out, "[✗] Configuration: Failed to load config (%v)\n", err)
+	// 1. Read-Only Config Discovery & Validation
+	cfg, foundCfg, cfgErr := loadCLIReadOnlyConfig(configPath)
+	if cfgErr != nil {
+		fmt.Fprintf(out, "[✗] Configuration: Failed to load config (%v)\n", cfgErr)
 		return 1
 	}
-	fmt.Fprintf(out, "[✓] Configuration: %s\n", cfg.ConfigPath)
+	if cfg == nil || !foundCfg {
+		cfg = &config.Config{}
+		fmt.Fprintln(out, "[!] Configuration: No config.yaml found (using built-in defaults)")
+	} else {
+		fmt.Fprintf(out, "[✓] Configuration: %s\n", cfg.ConfigPath)
+	}
 
-	// 2. Port Availability / Status
+	sharedTransport := newAdminHTTPTransport(cfg, true)
+	defer sharedTransport.CloseIdleConnections()
+
+	// 2. Port Validation & Availability / Status
 	ingressPort := cfg.GetListenPort()
 	adminPort := cfg.GetAdminPort()
+	if ingressPort == adminPort {
+		fmt.Fprintf(out, "[✗] Ports        : listen_port (%d) and admin_port (%d) collide\n", ingressPort, adminPort)
+		allOK = false
+	}
 
-	inUseIngress, errIngress := checkPortStatus(cfg.GetListenHost(), ingressPort)
-	if errIngress != nil {
-		fmt.Fprintf(out, "[!] Ingress Port :%d: Check skipped (%v)\n", ingressPort, errIngress)
-	} else if inUseIngress {
-		fmt.Fprintf(out, "[✓] Ingress Port :%d: In use / active\n", ingressPort)
+	ingressRes := checkPortStatus(context.Background(), cfg, sharedTransport, "http", cfg.GetListenHost(), ingressPort, "/health")
+	if ingressRes.err != nil && !ingressRes.inconclusive {
+		fmt.Fprintf(out, "[✗] Ingress Port :%d: Invalid (%v)\n", ingressPort, ingressRes.err)
+		allOK = false
+	} else if ingressRes.inconclusive {
+		fmt.Fprintf(out, "[!] Ingress Port :%d: Check inconclusive (%v)\n", ingressPort, ingressRes.err)
+	} else if ingressRes.inUse {
+		if ingressRes.faradai {
+			fmt.Fprintf(out, "[✓] Ingress Port :%d: In use / active (FaradAiWire)\n", ingressPort)
+		} else {
+			fmt.Fprintf(out, "[✗] Ingress Port :%d: Port conflict (occupied by another process)\n", ingressPort)
+			allOK = false
+		}
 	} else {
 		fmt.Fprintf(out, "[✓] Ingress Port :%d: Available\n", ingressPort)
 	}
 
-	inUseAdmin, errAdmin := checkPortStatus(cfg.GetAdminHost(), adminPort)
-	if errAdmin != nil {
-		fmt.Fprintf(out, "[!] Admin Port   :%d: Check skipped (%v)\n", adminPort, errAdmin)
-	} else if inUseAdmin {
-		fmt.Fprintf(out, "[✓] Admin Port   :%d: In use / active\n", adminPort)
+	adminSchemeVal := adminScheme(cfg)
+	adminRes := checkPortStatus(context.Background(), cfg, sharedTransport, adminSchemeVal, cfg.GetAdminHost(), adminPort, "/admin/readyz")
+	if adminRes.err != nil && !adminRes.inconclusive {
+		fmt.Fprintf(out, "[✗] Admin Port   :%d: Invalid (%v)\n", adminPort, adminRes.err)
+		allOK = false
+	} else if adminRes.inconclusive {
+		fmt.Fprintf(out, "[!] Admin Port   :%d: Check inconclusive (%v)\n", adminPort, adminRes.err)
+	} else if adminRes.inUse {
+		if adminRes.faradai {
+			fmt.Fprintf(out, "[✓] Admin Port   :%d: In use / active (FaradAiWire)\n", adminPort)
+		} else {
+			fmt.Fprintf(out, "[✗] Admin Port   :%d: Port conflict (occupied by another process)\n", adminPort)
+			allOK = false
+		}
 	} else {
 		fmt.Fprintf(out, "[✓] Admin Port   :%d: Available\n", adminPort)
 	}
 
-	// 3. Storage & Directory Permissions
-	storageDir := config.DefaultFaradAiWireDir()
-	if err := checkStorageWritable(storageDir); err != nil {
-		fmt.Fprintf(out, "[✗] Storage      : Directory not writable (%s: %v)\n", storageDir, err)
+	// Validate Admin TLS files when enabled
+	if cfg.AdminTLS.Enabled {
+		certPath := config.ExpandHomePath(strings.TrimSpace(cfg.AdminTLS.CertFile))
+		keyPath := config.ExpandHomePath(strings.TrimSpace(cfg.AdminTLS.KeyFile))
+		if certPath != "" {
+			if _, err := os.Stat(certPath); err != nil {
+				fmt.Fprintf(out, "[✗] Admin TLS    : Cert file inaccessible (%s: %v)\n", certPath, err)
+				allOK = false
+			}
+		}
+		if keyPath != "" {
+			if _, err := os.Stat(keyPath); err != nil {
+				fmt.Fprintf(out, "[✗] Admin TLS    : Key file inaccessible (%s: %v)\n", keyPath, err)
+				allOK = false
+			}
+		}
+	}
+
+	// 3. Read-Only Storage & Directory Permissions (checks configured --config paths)
+	storageDirs := collectDoctorStorageDirs(cfg)
+	var storageErrs []string
+	for _, dir := range storageDirs {
+		if err := checkDirWritableReadOnly(dir); err != nil {
+			storageErrs = append(storageErrs, fmt.Sprintf("%s (%v)", dir, err))
+		}
+	}
+	if len(storageErrs) > 0 {
+		fmt.Fprintf(out, "[✗] Storage      : Directory not writable (%s)\n", strings.Join(storageErrs, "; "))
 		allOK = false
 	} else {
-		fmt.Fprintf(out, "[✓] Storage      : Writable at %s\n", storageDir)
+		fmt.Fprintf(out, "[✓] Storage      : Writable (%s)\n", strings.Join(storageDirs, ", "))
 	}
 
 	// 4. AI Guard Discovery & Diagnosis
-	customURL := ""
-	if cfg.Filters.Guard.Enabled {
-		customURL = cfg.Filters.Guard.Discovery.CustomURL
+	if !cfg.Filters.Guard.Enabled {
+		fmt.Fprintln(out, "------------------------------------------")
+		fmt.Fprintln(out, "[-] AI Guard     : DISABLED (filters.guard.enabled is false)")
+		fmt.Fprintln(out, "==========================================")
+		if !allOK {
+			return 1
+		}
+		return 0
 	}
 
+	customURL := cfg.Filters.Guard.Discovery.CustomURL
 	probeCtx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 
@@ -104,14 +248,14 @@ func executeDoctor(configPath string, out io.Writer) int {
 	)
 
 	adminHostVal := resolveAdminEndpointHost(cfg)
-	adminSchemeVal := adminScheme(cfg)
 
 	var models []*guard.Model
 	var catErr error
 	var catUnavailable bool
-	if inUseAdmin {
+	if adminRes.inUse && adminRes.faradai {
 		httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		models, catErr = fetchModelsFromGatewayForConfig(httpCtx, cfg, adminSchemeVal, adminHostVal, adminPort)
+		sharedClient := &http.Client{Timeout: 2 * time.Second, Transport: sharedTransport, CheckRedirect: blockRedirects}
+		models, catErr = fetchModelsFromGatewayForConfig(httpCtx, cfg, adminSchemeVal, adminHostVal, adminPort, sharedClient)
 		httpCancel()
 		if catErr != nil {
 			catUnavailable = true
@@ -125,7 +269,7 @@ func executeDoctor(configPath string, out io.Writer) int {
 			}
 		} else {
 			duckCtx, duckCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			models, catErr = fetchModelsFromDuckDB(duckCtx, dbPath)
+			models, catErr = fetchModelsFromDuckDBReadOnly(duckCtx, dbPath)
 			duckCancel()
 			if catErr != nil {
 				catUnavailable = true
@@ -136,6 +280,9 @@ func executeDoctor(configPath string, out io.Writer) int {
 	var activeGuardModel *guard.Model
 	var installedModels []*guard.Model
 	for _, m := range models {
+		if m == nil {
+			continue
+		}
 		if m.IsActive {
 			activeGuardModel = m
 		}
@@ -145,7 +292,10 @@ func executeDoctor(configPath string, out io.Writer) int {
 	}
 
 	fmt.Fprintln(out, "------------------------------------------")
-	if activeGuardModel != nil {
+	if catUnavailable {
+		fmt.Fprintf(out, "[✗] AI Guard     : Catalog unavailable (%v)\n", catErr)
+		allOK = false
+	} else if activeGuardModel != nil {
 		runtimeLabel := activeGuardModel.RuntimeType
 		if activeGuardModel.EndpointURL != "" {
 			runtimeLabel = activeGuardModel.EndpointURL
@@ -160,8 +310,6 @@ func executeDoctor(configPath string, out io.Writer) int {
 		if probeRes.ConfiguredActive {
 			fmt.Fprintf(out, "    ↳ External    : %s (%dms)\n", probeRes.ConfiguredURL, probeRes.LatencyMs)
 		}
-	} else if catUnavailable {
-		fmt.Fprintf(out, "[!] AI Guard     : Catalog unavailable (%v)\n", catErr)
 	} else if probeRes.ConfiguredActive {
 		fmt.Fprintf(out, "[✓] AI Guard     : ACTIVE (connected to %s)\n", probeRes.ConfiguredURL)
 		if probeRes.ModelName != "" {

@@ -1253,3 +1253,97 @@ func TestExecuteAdopt_ConfigYAMLDirParity_AndGuardedReload(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteAdopt_RollbackDryRun_ArgsRedaction_AndReAdoptSnapshot(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	// 1. --rollback --dry-run must NOT mutate files on disk and must reject incompatible flags
+	bakDir := filepath.Join(tmpDir, "backups")
+	bm, err := mcpconfig.NewBackupManager(bakDir)
+	if err != nil {
+		t.Fatalf("NewBackupManager: %v", err)
+	}
+	clientCfg := filepath.Join(tmpDir, "cursor.json")
+	originalContent := `{"mcpServers":{"orig":{"command":"echo"}}}`
+	adoptedContent := `{"mcpServers":{"farad-ai-wire":{"command":"faradaiwire"}}}`
+	if err := os.WriteFile(clientCfg, []byte(originalContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bm.CreateBackup(mcpconfig.ClientCursor, clientCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clientCfg, []byte(adoptedContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &mockClientAdapter{
+		id:          mcpconfig.ClientCursor,
+		displayName: "Cursor",
+		cfgPath:     clientCfg,
+		detected:    true,
+	}
+
+	var out bytes.Buffer
+	code := executeAdoptWithAdapters(adoptOptions{
+		rollback:  true,
+		dryRun:    true,
+		backupDir: bakDir,
+	}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{adapter})
+	if code != 0 {
+		t.Fatalf("expected --rollback --dry-run exit 0, got %d:\n%s", code, out.String())
+	}
+	afterDryRun, _ := os.ReadFile(clientCfg)
+	if string(afterDryRun) != adoptedContent {
+		t.Fatalf("expected --rollback --dry-run NOT to modify %s, got %s", clientCfg, string(afterDryRun))
+	}
+	if !strings.Contains(out.String(), "[DRY-RUN]") {
+		t.Fatalf("expected [DRY-RUN] notice in output:\n%s", out.String())
+	}
+
+	// Incompatible flag with --rollback fails closed
+	out.Reset()
+	codeIncompat := executeAdoptWithAdapters(adoptOptions{
+		rollback:  true,
+		servers:   "github",
+		backupDir: bakDir,
+	}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{adapter})
+	if codeIncompat != 1 {
+		t.Fatalf("expected --rollback --servers to exit 1, got %d", codeIncompat)
+	}
+
+	// 2. Stdio s.Args secret redaction in dry-run output
+	secretAdapter := &mockClientAdapter{
+		id:          mcpconfig.ClientCursor,
+		displayName: "Cursor",
+		cfgPath:     clientCfg,
+		detected:    true,
+		servers: []mcpconfig.DiscoveredServer{
+			{
+				ClientID:   mcpconfig.ClientCursor,
+				ClientName: "Cursor",
+				Name:       "pg-secret",
+				Command:    "npx",
+				Args:       []string{"-y", "@modelcontextprotocol/server-postgres", "postgresql://alice:supersecret99@db.example.com/prod", "--api-key", "sk-live-secret123", "--header", "Authorization: Bearer tok_secret_xyz"},
+			},
+		},
+	}
+	out.Reset()
+	dryBak := filepath.Join(tmpDir, "never-created-bak")
+	codeRed := executeAdoptWithAdapters(adoptOptions{
+		dryRun:       true,
+		backupDir:    dryBak,
+		protocolsDir: filepath.Join(tmpDir, "p"),
+		agentsDir:    filepath.Join(tmpDir, "a"),
+	}, strings.NewReader(""), &out, []mcpconfig.ClientAdapter{secretAdapter})
+	if codeRed != 0 {
+		t.Fatalf("expected dry-run exit 0, got %d:\n%s", codeRed, out.String())
+	}
+	if _, statErr := os.Stat(dryBak); !os.IsNotExist(statErr) {
+		t.Fatalf("expected --dry-run NOT to create backupDir %s", dryBak)
+	}
+	if strings.Contains(out.String(), "supersecret99") || strings.Contains(out.String(), "sk-live-secret123") || strings.Contains(out.String(), "tok_secret_xyz") {
+		t.Fatalf("expected secrets in s.Args to be redacted, got:\n%s", out.String())
+	}
+}

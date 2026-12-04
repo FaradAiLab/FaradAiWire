@@ -179,3 +179,21 @@ func TestCLI_AuditVerify_ConfigPathExpansionAndDefault(t *testing.T) {
 		t.Fatalf("audit verify --config failed (%d): stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLI_AuditVerify_MissingJSONLFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "does-not-exist.jsonl")
+
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{"audit", "verify", "--jsonl", missing, "--json"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for nonexistent explicit --jsonl, got %d (stdout=%s stderr=%s)", code, out.String(), errBuf.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("expected valid JSON error output, got err=%v raw=%q", err, out.String())
+	}
+	if valid, _ := payload["valid"].(bool); valid {
+		t.Fatalf("expected valid=false for nonexistent --jsonl, got %+v", payload)
+	}
+}

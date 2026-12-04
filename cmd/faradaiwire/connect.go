@@ -14,11 +14,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/auth"
@@ -47,28 +49,72 @@ func normalizeGatewayHost(host string) string {
 	}
 }
 
-func isLoopbackHost(host string) bool {
-	h := normalizeGatewayHost(host)
-	if strings.EqualFold(h, "localhost") {
-		return true
+func parseConnectTarget(rawHost string, useTLS bool) (host string, scheme string, err error) {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" {
+		if useTLS {
+			return "127.0.0.1", "https", nil
+		}
+		return "127.0.0.1", "http", nil
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", "", fmt.Errorf("invalid --host %q: contains whitespace", rawHost)
+	}
+
+	scheme = "http"
+	if useTLS {
+		scheme = "https"
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		parsed, pErr := url.Parse(trimmed)
+		if pErr != nil || parsed.Host == "" {
+			return "", "", fmt.Errorf("invalid --host URL %q", rawHost)
+		}
+		if parsed.User != nil {
+			return "", "", fmt.Errorf("invalid --host %q: must not embed credentials", rawHost)
+		}
+		if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return "", "", fmt.Errorf("invalid --host %q: must not include path or query", rawHost)
+		}
+		if parsed.Port() != "" {
+			return "", "", fmt.Errorf("invalid --host %q: specify port via --port instead", rawHost)
+		}
+		if strings.EqualFold(parsed.Scheme, "https") {
+			scheme = "https"
+		}
+		trimmed = parsed.Hostname()
+	} else {
+		if strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, "/?#") {
+			return "", "", fmt.Errorf("invalid --host %q: unsupported scheme or path", rawHost)
+		}
+		if _, _, splitErr := net.SplitHostPort(trimmed); splitErr == nil {
+			return "", "", fmt.Errorf("invalid --host %q: specify port via --port instead", rawHost)
+		}
+	}
+
+	unbracketed := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(trimmed), "]"), "[")
+	if unbracketed == "" || unbracketed == "0.0.0.0" || unbracketed == "::" {
+		return "", "", fmt.Errorf("invalid --host %q: unspecified bind address cannot be used as an outbound target", rawHost)
+	}
+
+	return normalizeGatewayHost(trimmed), scheme, nil
 }
 
 // isTrustedHTTPTarget reports whether host is safe for plaintext HTTP bearer transport
 // without TLS (loopback, RFC1918/ULA private container networks, single-label internal DNS,
-// .local/.internal/.localhost hostnames, or explicit FARADAI_WIRE_ALLOW_INSECURE_HTTP=true).
+// .internal/.localhost hostnames, or explicit FARADAI_WIRE_ALLOW_INSECURE_HTTP=true).
 func isTrustedHTTPTarget(host string) bool {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("FARADAI_WIRE_ALLOW_INSECURE_HTTP")), "true") {
 		return true
 	}
-	if isLoopbackHost(host) {
+	if isStrictLoopbackHost(host) {
 		return true
 	}
-	h := strings.Trim(strings.TrimSpace(normalizeGatewayHost(host)), "[]")
+	h := strings.Trim(strings.TrimSpace(host), "[]")
 	h = strings.TrimSuffix(h, ".")
-	if h == "" {
+	if h == "" || h == "0.0.0.0" || h == "::" {
 		return false
 	}
 	if ip := net.ParseIP(h); ip != nil {
@@ -80,65 +126,126 @@ func isTrustedHTTPTarget(host string) bool {
 		return true
 	}
 	return strings.HasSuffix(lower, ".internal") ||
-		strings.HasSuffix(lower, ".local") ||
 		strings.HasSuffix(lower, ".localhost")
 }
 
 func resolveDefaultConnectPort() int {
-	cfgPath := filepath.Join(config.DefaultFaradAiWireDir(), "config.yaml")
-	if _, err := os.Stat(cfgPath); err == nil {
-		if cfg, loadErr := config.NewYAMLConfigProvider(cfgPath).Load(); loadErr == nil && cfg != nil {
-			return cfg.GetListenPort()
-		}
+	return resolveDefaultConnectPortWithErr(nil)
+}
+
+func resolveDefaultConnectPortWithErr(errOut io.Writer) int {
+	cfg, _, err := loadCLIHomeOnlyReadOnlyConfig()
+	if err != nil && errOut != nil {
+		fmt.Fprintf(errOut, "[faradaiwire connect] warning: ignoring unreadable home config: %v\n", err)
+	}
+	if err == nil && cfg != nil {
+		return cfg.GetListenPort()
 	}
 	return (&config.Config{}).GetListenPort()
+}
+
+type connectOptions struct {
+	profile string
+	host    string
+	port    int
+	token   string
+	noSpawn bool
+	useTLS  bool
+	in      io.Reader
+	out     io.Writer
+	errOut  io.Writer
 }
 
 // executeConnect establishes a thin stdio-to-HTTP/SSE bridge to the FaradAiWire gateway daemon.
 // It binds no ports, acquires no locks, and auto-spawns the daemon detachedly if offline.
 func executeConnect(profile string, host string, port int, token string, noSpawn bool, in io.Reader, out io.Writer) int {
-	slog.SetDefault(buildRuntimeLogger(&config.Config{Mode: "stdio"}, os.Stderr, os.Stderr))
+	return executeConnectWithOptions(connectOptions{
+		profile: profile,
+		host:    host,
+		port:    port,
+		token:   token,
+		noSpawn: noSpawn,
+		in:      in,
+		out:     out,
+		errOut:  os.Stderr,
+	})
+}
+
+func executeConnectWithOptions(opts connectOptions) int {
+	errOut := opts.errOut
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	// Only override the process-global default logger for real CLI execution (stderr)
+	// so parallel tests using in-memory buffers do not race on slog.SetDefault.
+	if opts.errOut == nil || opts.errOut == os.Stderr {
+		slog.SetDefault(buildRuntimeLogger(&config.Config{Mode: "stdio"}, errOut, errOut))
+	}
+
+	profile := strings.TrimSpace(opts.profile)
 	if profile == "" {
 		profile = "default"
 	}
-	host = normalizeGatewayHost(host)
-	if port <= 0 {
-		port = resolveDefaultConnectPort()
+
+	host, scheme, targetErr := parseConnectTarget(opts.host, opts.useTLS)
+	if targetErr != nil {
+		fmt.Fprintf(errOut, "Error: %v\n", targetErr)
+		return 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	port := opts.port
+	if port <= 0 {
+		port = resolveDefaultConnectPortWithErr(errOut)
+	}
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
 	// 1. Healthcheck to verify if daemon is active
-	if !isDaemonHealthy(host, port) {
-		if noSpawn {
-			fmt.Fprintf(os.Stderr, "Error: FaradAiWire daemon is not running on %s\n", net.JoinHostPort(host, strconv.Itoa(port)))
+	if !isDaemonHealthyContext(ctx, scheme, host, port) {
+		if !isStrictLoopbackHost(host) {
+			fmt.Fprintf(errOut, "Error: remote FaradAiWire gateway is unreachable at %s://%s\n", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
+			return 1
+		}
+		if opts.noSpawn {
+			fmt.Fprintf(errOut, "Error: FaradAiWire daemon is not running on %s\n", net.JoinHostPort(host, strconv.Itoa(port)))
 			return 1
 		}
 
-		if err := spawnDetachedDaemon(ctx, host, port); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: Failed to auto-spawn FaradAiWire daemon: %v\n", err)
+		if err := spawnDetachedDaemonWithWriter(ctx, host, port, errOut); err != nil {
+			fmt.Fprintf(errOut, "Error: Failed to auto-spawn FaradAiWire daemon: %v\n", err)
 			return 1
 		}
 	}
 
 	// 2. Resolve token if not explicitly provided
+	token := opts.token
 	if token == "" {
 		var tokErr error
-		token, tokErr = resolveActiveToken(profile, host)
+		token, tokErr = resolveActiveTokenWithErr(profile, host, errOut)
 		if tokErr != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", tokErr)
+			fmt.Fprintf(errOut, "Error: %v\n", tokErr)
 			return 1
 		}
 	}
-	if token != "" && !isTrustedHTTPTarget(host) {
-		fmt.Fprintf(os.Stderr, "Error: refusing to send bearer token over unencrypted http:// to untrusted non-loopback host %q (set FARADAI_WIRE_ALLOW_INSECURE_HTTP=true to override)\n", host)
+	if token != "" && scheme != "https" && !isTrustedHTTPTarget(host) {
+		fmt.Fprintf(errOut, "Error: refusing to send bearer token over unencrypted http:// to untrusted non-loopback host %q (use --tls or set FARADAI_WIRE_ALLOW_INSECURE_HTTP=true to override)\n", host)
 		return 1
 	}
 
 	// 3. Run the stdio <-> SSE bidirectional bridge
-	if err := runBridge(ctx, profile, host, port, token, in, out); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(os.Stderr, "Bridge error: %v\n", err)
+	err := runBridgeWithOptions(ctx, bridgeOptions{
+		profile: profile,
+		scheme:  scheme,
+		host:    host,
+		port:    port,
+		token:   token,
+		in:      opts.in,
+		out:     opts.out,
+		errOut:  errOut,
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(errOut, "Bridge error: %v\n", err)
 		return 1
 	}
 
@@ -146,8 +253,19 @@ func executeConnect(profile string, host string, port int, token string, noSpawn
 }
 
 func isDaemonHealthy(host string, port int) bool {
+	return isDaemonHealthyContext(context.Background(), "http", host, port)
+}
+
+func isDaemonHealthyContext(ctx context.Context, scheme, host string, port int) bool {
+	if scheme == "" {
+		scheme = "http"
+	}
 	target := net.JoinHostPort(normalizeGatewayHost(host), strconv.Itoa(port))
-	resp, err := healthCheckHTTPClient.Get("http://" + target + "/health")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+target+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := healthCheckHTTPClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -202,20 +320,28 @@ func buildDetachedDaemonCmd(opts detachedDaemonOptions) *exec.Cmd {
 }
 
 func spawnDetachedDaemon(ctx context.Context, host string, port int) error {
+	return spawnDetachedDaemonWithWriter(ctx, host, port, os.Stderr)
+}
+
+func spawnDetachedDaemonWithWriter(ctx context.Context, host string, port int, errOut io.Writer) error {
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	binPath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
 
-	// Ensure logs directory exists
+	// Ensure logs directory exists without polluting workspace CWD
 	homeDir := config.DefaultFaradAiWireDir()
 	logsDir := filepath.Join(homeDir, "logs")
 	if err := os.MkdirAll(logsDir, 0700); err != nil {
-		fmt.Fprintf(os.Stderr, "[faradaiwire connect] warning: failed to create logs dir %q (%v); falling back to ./logs\n", logsDir, err)
-		logsDir = "./logs"
-		if fallbackErr := os.MkdirAll(logsDir, 0700); fallbackErr != nil {
-			return fmt.Errorf("create logs dir (%w) and fallback %q (%w)", err, logsDir, fallbackErr)
+		fallbackLogsDir, mkErr := os.MkdirTemp("", "faradaiwire-logs-*")
+		if mkErr != nil {
+			return fmt.Errorf("create logs dir %q (%w) and temp fallback (%w)", logsDir, err, mkErr)
 		}
+		fmt.Fprintf(errOut, "[faradaiwire connect] warning: failed to create logs dir %q (%v); falling back to %q\n", logsDir, err, fallbackLogsDir)
+		logsDir = fallbackLogsDir
 	}
 
 	logFilePath := filepath.Join(logsDir, "daemon.log")
@@ -231,7 +357,7 @@ func spawnDetachedDaemon(ctx context.Context, host string, port int) error {
 		host:    host,
 		port:    port,
 		logFile: logFile,
-		errOut:  os.Stderr,
+		errOut:  errOut,
 	})
 
 	if err := cmd.Start(); err != nil {
@@ -255,7 +381,7 @@ func spawnDetachedDaemon(ctx context.Context, host string, port int) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if isDaemonHealthy(host, port) {
+			if isDaemonHealthyContext(ctx, "http", host, port) {
 				return nil
 			}
 		}
@@ -265,14 +391,31 @@ func spawnDetachedDaemon(ctx context.Context, host string, port int) error {
 }
 
 func resolveActiveToken(profile, host string) (string, error) {
-	cfg := loadConfigWithoutCreating("")
+	return resolveActiveTokenWithErr(profile, host, nil)
+}
+
+func resolveActiveTokenWithErr(profile, host string, errOut io.Writer) (string, error) {
+	envTok := strings.TrimSpace(os.Getenv("AGENT_API_KEY"))
+
+	// Remote hosts must NEVER read or auto-provision keys from the local workstation keystore.
+	if !isStrictLoopbackHost(host) {
+		if envTok != "" {
+			return envTok, nil
+		}
+		return "", fmt.Errorf("no Agent ingress API key configured for remote host %q; pass --token <AGENT_API_KEY> or set AGENT_API_KEY", host)
+	}
+
+	cfg, _, cfgErr := loadCLIHomeOnlyReadOnlyConfig()
+	if cfgErr != nil && errOut != nil {
+		fmt.Fprintf(errOut, "[faradaiwire connect] warning: ignoring unreadable home config: %v\n", cfgErr)
+	}
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
 	keyStorePath := cfg.GetAPIKeysPath()
 	ks, ksErr := auth.NewFileKeyStore(keyStorePath)
 
-	if envTok := strings.TrimSpace(os.Getenv("AGENT_API_KEY")); envTok != "" {
+	if envTok != "" {
 		isLocalAdmin := false
 		if ks != nil {
 			if rec, ok := ks.ValidateKeyWithoutUsage(envTok); ok && rec != nil && auth.IsAdminRole(rec.Role) {
@@ -284,7 +427,14 @@ func resolveActiveToken(profile, host string) (string, error) {
 		}
 	}
 
-	if ksErr == nil && ks != nil {
+	if ksErr != nil {
+		if _, statErr := os.Stat(keyStorePath); statErr == nil {
+			return "", fmt.Errorf("load keystore %s: %w", keyStorePath, ksErr)
+		}
+		return "", fmt.Errorf("open keystore %s: %w", keyStorePath, ksErr)
+	}
+
+	if ks != nil {
 		keys := ks.ListKeys()
 		sort.Slice(keys, func(i, j int) bool {
 			if !keys[i].CreatedAt.Equal(keys[j].CreatedAt) {
@@ -304,18 +454,13 @@ func resolveActiveToken(profile, host string) (string, error) {
 			}
 		}
 
-		if isLoopbackHost(host) {
-			rawTok, _, genErr := ks.GenerateKey("connect-"+profile, auth.DefaultIngressRole, profile)
-			if genErr != nil {
-				return "", fmt.Errorf("auto-provision Agent ingress key: %w", genErr)
-			}
-			return rawTok, nil
+		rawTok, _, genErr := ks.GenerateKey("connect-"+profile, auth.DefaultIngressRole, profile)
+		if genErr != nil {
+			return "", fmt.Errorf("auto-provision Agent ingress key: %w", genErr)
 		}
+		return rawTok, nil
 	}
 
-	if !isLoopbackHost(host) {
-		return "", fmt.Errorf("no Agent ingress API key configured for remote host %q; pass --token <AGENT_API_KEY> or set AGENT_API_KEY", host)
-	}
 	return "", nil
 }
 
@@ -339,24 +484,105 @@ func extractGatewayErrorDetail(raw []byte) string {
 	return strings.Join(strings.Fields(string(trimmed)), " ")
 }
 
+type bridgeOptions struct {
+	profile string
+	scheme  string
+	host    string
+	port    int
+	token   string
+	in      io.Reader
+	out     io.Writer
+	errOut  io.Writer
+}
+
 func runBridge(ctx context.Context, profile, host string, port int, token string, in io.Reader, out io.Writer) error {
+	return runBridgeWithOptions(ctx, bridgeOptions{
+		profile: profile,
+		scheme:  "http",
+		host:    host,
+		port:    port,
+		token:   token,
+		in:      in,
+		out:     out,
+		errOut:  os.Stderr,
+	})
+}
+
+const maxSSEEventBytes = 10 << 20
+
+var errSSEFrameTooLarge = errors.New("SSE frame exceeds maximum allowed 10MiB size")
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", errSSEFrameTooLarge
+		}
+		if len(buf) == 0 && !errors.Is(err, bufio.ErrBufferFull) {
+			return string(frag), err
+		}
+		buf = append(buf, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return string(buf), err
+		}
+	}
+}
+
+func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
+	in := opts.in
 	if in == nil {
 		in = os.Stdin
 	}
+	out := opts.out
 	if out == nil {
 		out = os.Stdout
 	}
-	host = normalizeGatewayHost(host)
-	if token != "" && !isTrustedHTTPTarget(host) {
-		return fmt.Errorf("refusing to send bearer token over unencrypted http:// to untrusted non-loopback host %q (set FARADAI_WIRE_ALLOW_INSECURE_HTTP=true to override)", host)
+	errOut := opts.errOut
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	scheme := strings.ToLower(strings.TrimSpace(opts.scheme))
+	if scheme == "" {
+		scheme = "http"
+	}
+	host := normalizeGatewayHost(opts.host)
+	token := opts.token
+	if token != "" && scheme != "https" && !isTrustedHTTPTarget(host) {
+		return fmt.Errorf("refusing to send bearer token over unencrypted http:// to untrusted non-loopback host %q (use --tls or set FARADAI_WIRE_ALLOW_INSECURE_HTTP=true to override)", host)
 	}
 
 	bridgeCtx, bridgeCancel := context.WithCancel(ctx)
-	defer bridgeCancel()
+	var (
+		ioMu       sync.Mutex
+		ioClosed   bool
+		sseDone    chan struct{}
+		closerDone chan struct{}
+		resp       *http.Response
+	)
+	var shutdownOnce sync.Once
+	shutdownBridge := func() {
+		shutdownOnce.Do(func() {
+			bridgeCancel()
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if closerDone != nil {
+				<-closerDone
+			}
+			if sseDone != nil {
+				<-sseDone
+			}
+			ioMu.Lock()
+			ioClosed = true
+			ioMu.Unlock()
+		})
+	}
+	defer shutdownBridge()
 
-	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	baseURLStr := "http://" + hostPort
-	sseURL := fmt.Sprintf("%s/sse/%s", baseURLStr, url.PathEscape(profile))
+	hostPort := net.JoinHostPort(host, strconv.Itoa(opts.port))
+	baseURLStr := scheme + "://" + hostPort
+	sseURL := fmt.Sprintf("%s/sse/%s", baseURLStr, url.PathEscape(opts.profile))
 	req, err := http.NewRequestWithContext(bridgeCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
 		return fmt.Errorf("create SSE request: %w", err)
@@ -372,11 +598,10 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 		Timeout:       0,
 		CheckRedirect: blockRedirects,
 	}
-	resp, err := sseClient.Do(req)
+	resp, err = sseClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect to gateway SSE: %w", err)
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -386,61 +611,143 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 		return fmt.Errorf("gateway returned HTTP %d on %s", resp.StatusCode, sseURL)
 	}
 
-	// Guarantee that closing the response unblocks any blocking read when bridgeCtx cancels
+	// Guarantee that closing the response unblocks any blocking read when bridgeCtx cancels.
+	closerDone = make(chan struct{})
 	go func() {
+		defer close(closerDone)
 		<-bridgeCtx.Done()
 		_ = resp.Body.Close()
 	}()
 
-	var outMu sync.Mutex
-	writeOutputLine := func(line string) {
-		outMu.Lock()
-		defer outMu.Unlock()
-		_, _ = fmt.Fprintln(out, line)
-		if flusher, ok := out.(interface{ Flush() error }); ok {
-			_ = flusher.Flush()
+	writeOutputRaw := func(raw []byte) error {
+		ioMu.Lock()
+		defer ioMu.Unlock()
+		if ioClosed {
+			return bridgeCtx.Err()
 		}
+		if _, wErr := out.Write(raw); wErr != nil {
+			return wErr
+		}
+		if flusher, ok := out.(interface{ Flush() error }); ok {
+			if fErr := flusher.Flush(); fErr != nil {
+				return fErr
+			}
+		}
+		return nil
+	}
+	writeOutputLine := func(line string) error {
+		ioMu.Lock()
+		defer ioMu.Unlock()
+		if ioClosed {
+			return bridgeCtx.Err()
+		}
+		if _, wErr := fmt.Fprintln(out, line); wErr != nil {
+			return wErr
+		}
+		if flusher, ok := out.(interface{ Flush() error }); ok {
+			if fErr := flusher.Flush(); fErr != nil {
+				return fErr
+			}
+		}
+		return nil
+	}
+	writeErrf := func(format string, args ...any) {
+		ioMu.Lock()
+		defer ioMu.Unlock()
+		if ioClosed {
+			return
+		}
+		_, _ = fmt.Fprintf(errOut, format, args...)
 	}
 
-	reader := bufio.NewReader(resp.Body)
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	endpointCh := make(chan string, 1)
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 4)
+	sseDone = make(chan struct{})
 
-	// Goroutine 1: Read SSE stream and write messages to out
+	// Goroutine 1: Read SSE stream, assemble multi-line data events, and write messages to out.
 	go func() {
+		defer close(sseDone)
 		var currentEvent string
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
+		var dataLines []string
+		var eventBytes int
+
+		dispatchEvent := func() error {
+			if len(dataLines) == 0 {
+				currentEvent = ""
+				eventBytes = 0
+				return nil
+			}
+			payload := strings.Join(dataLines, "\n")
+			ev := currentEvent
+			currentEvent = ""
+			clear(dataLines)
+			dataLines = dataLines[:0]
+			eventBytes = 0
+
+			if ev == "endpoint" {
 				select {
-				case <-bridgeCtx.Done():
-					return
+				case endpointCh <- payload:
 				default:
-					errCh <- err
-					return
+				}
+			} else if ev == "shutdown" {
+				// Internal gateway shutdown notification must not pollute JSON-RPC stdout
+			} else if ev == "message" || (ev == "" && strings.HasPrefix(payload, "{")) {
+				if wErr := writeOutputLine(payload); wErr != nil {
+					return fmt.Errorf("write stdout: %w", wErr)
 				}
 			}
+			return nil
+		}
 
-			trimmed := strings.TrimRight(line, "\r\n")
+		processLine := func(raw string) error {
+			trimmed := strings.TrimRight(raw, "\r\n")
 			if trimmed == "" {
-				currentEvent = ""
-				continue
+				return dispatchEvent()
+			}
+			if strings.HasPrefix(trimmed, ":") {
+				return nil
 			}
 			if strings.HasPrefix(trimmed, "event:") {
 				currentEvent = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
 			} else if strings.HasPrefix(trimmed, "data:") {
-				dataVal := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if currentEvent == "endpoint" {
-					select {
-					case endpointCh <- dataVal:
-					default:
-					}
-				} else if currentEvent == "shutdown" {
-					// Internal gateway shutdown notification must not pollute JSON-RPC stdout
-				} else if currentEvent == "message" || (currentEvent == "" && strings.HasPrefix(dataVal, "{")) {
-					writeOutputLine(dataVal)
+				val := strings.TrimPrefix(trimmed, "data:")
+				val = strings.TrimPrefix(val, " ")
+				addedBytes := len(val)
+				if len(dataLines) > 0 {
+					addedBytes++
 				}
-				currentEvent = ""
+				if eventBytes+addedBytes > maxSSEEventBytes {
+					return errSSEFrameTooLarge
+				}
+				eventBytes += addedBytes
+				dataLines = append(dataLines, val)
+			}
+			return nil
+		}
+
+		for {
+			line, readErr := readBoundedLine(reader, maxSSEEventBytes)
+			if len(line) > 0 {
+				if pErr := processLine(line); pErr != nil {
+					errCh <- pErr
+					return
+				}
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) && len(dataLines) > 0 {
+					if pErr := dispatchEvent(); pErr != nil {
+						errCh <- pErr
+						return
+					}
+				}
+				select {
+				case <-bridgeCtx.Done():
+					return
+				default:
+					errCh <- readErr
+					return
+				}
 			}
 		}
 	}()
@@ -475,10 +782,14 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 	}
 
 	// Setup dedicated connection-pooled HTTP client with 30s timeout for POST requests
-	postTransport := &http.Transport{
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     90 * time.Second,
+	var postTransport *http.Transport
+	if baseTr, ok := http.DefaultTransport.(*http.Transport); ok && baseTr != nil {
+		postTransport = baseTr.Clone()
+	} else {
+		postTransport = &http.Transport{}
 	}
+	postTransport.MaxIdleConnsPerHost = 16
+	postTransport.IdleConnTimeout = 90 * time.Second
 	defer postTransport.CloseIdleConnections()
 	postClient := &http.Client{
 		Transport:     postTransport,
@@ -494,7 +805,11 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 
 	go func() {
 		defer close(stdinDone)
+		var compact bytes.Buffer
 		for stdinScanner.Scan() {
+			if bridgeCtx.Err() != nil {
+				return
+			}
 			line := stdinScanner.Bytes()
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
@@ -503,7 +818,7 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 			// Forward JSON-RPC call to gateway
 			pReq, pErr := http.NewRequestWithContext(bridgeCtx, http.MethodPost, postURLStr, bytes.NewReader(line))
 			if pErr != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "[faradaiwire connect] failed to construct POST request: %v\n", pErr)
+				writeErrf("[faradaiwire connect] failed to construct POST request: %v\n", pErr)
 				continue
 			}
 			pReq.Header.Set("Content-Type", "application/json")
@@ -516,7 +831,7 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 				if bridgeCtx.Err() != nil {
 					return
 				}
-				_, _ = fmt.Fprintf(os.Stderr, "[faradaiwire connect] gateway POST error: %v\n", pErr)
+				writeErrf("[faradaiwire connect] gateway POST error: %v\n", pErr)
 				continue
 			}
 
@@ -524,33 +839,46 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 			if pResp.StatusCode == http.StatusUnauthorized || pResp.StatusCode == http.StatusForbidden {
 				_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
 				_ = pResp.Body.Close()
-				select {
-				case errCh <- fmt.Errorf("gateway rejected POST message with HTTP %d", pResp.StatusCode):
-				default:
-				}
+				errCh <- fmt.Errorf("gateway rejected POST message with HTTP %d", pResp.StatusCode)
 				return
 			}
-			if strings.Contains(ct, "application/json") {
-				rawBody, readErr := io.ReadAll(io.LimitReader(pResp.Body, 10<<20))
+			if pResp.StatusCode >= http.StatusOK && pResp.StatusCode < http.StatusMultipleChoices && strings.Contains(ct, "application/json") {
+				rawBody, readErr := io.ReadAll(io.LimitReader(pResp.Body, maxSSEEventBytes))
 				_ = pResp.Body.Close()
 				if readErr != nil {
-					_, _ = fmt.Fprintf(os.Stderr, "[faradaiwire connect] failed to read gateway JSON response: %v\n", readErr)
+					writeErrf("[faradaiwire connect] failed to read gateway JSON response: %v\n", readErr)
 					continue
 				}
 				trimmedBody := bytes.TrimSpace(rawBody)
 				if len(trimmedBody) > 0 && (trimmedBody[0] == '{' || trimmedBody[0] == '[') {
-					var compact bytes.Buffer
+					compact.Reset()
+					if compact.Cap() > 256*1024 && len(trimmedBody) <= 64*1024 {
+						compact = bytes.Buffer{}
+					}
+					compact.Grow(len(trimmedBody) + 1)
 					if cErr := json.Compact(&compact, trimmedBody); cErr == nil {
-						writeOutputLine(compact.String())
+						compact.WriteByte('\n')
+						if wErr := writeOutputRaw(compact.Bytes()); wErr != nil {
+							if bridgeCtx.Err() == nil {
+								errCh <- fmt.Errorf("write stdout: %w", wErr)
+							}
+							return
+						}
 					} else {
-						_, _ = fmt.Fprintf(os.Stderr, "[faradaiwire connect] invalid JSON response from gateway: %v\n", cErr)
+						writeErrf("[faradaiwire connect] invalid JSON response from gateway: %v\n", cErr)
 					}
 				}
 			} else {
 				if pResp.StatusCode >= http.StatusBadRequest {
-					_, _ = fmt.Fprintf(os.Stderr, "[faradaiwire connect] gateway POST returned HTTP %d\n", pResp.StatusCode)
+					rawErrBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4096))
+					if detail := extractGatewayErrorDetail(rawErrBody); detail != "" {
+						writeErrf("[faradaiwire connect] gateway POST returned HTTP %d: %s\n", pResp.StatusCode, detail)
+					} else {
+						writeErrf("[faradaiwire connect] gateway POST returned HTTP %d\n", pResp.StatusCode)
+					}
+				} else {
+					_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
 				}
-				_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
 				_ = pResp.Body.Close()
 			}
 		}
@@ -567,9 +895,14 @@ func runBridge(ctx context.Context, profile, host string, port int, token string
 	select {
 	case <-bridgeCtx.Done():
 		return bridgeCtx.Err()
-	case <-stdinDone:
-		return nil
 	case err := <-errCh:
 		return err
+	case <-stdinDone:
+		select {
+		case err := <-errCh:
+			return err
+		default:
+			return nil
+		}
 	}
 }

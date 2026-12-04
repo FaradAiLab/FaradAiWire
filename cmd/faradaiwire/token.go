@@ -2,13 +2,12 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,22 +25,29 @@ func executeToken(args []string, out, errOut io.Writer) int {
 	}
 
 	fs := flag.NewFlagSet("token", flag.ContinueOnError)
-	fs.SetOutput(errOut)
-	fs.Usage = func() { printTokenUsage(errOut) }
 	cfgPath := fs.String("config", "", "Path to YAML configuration file")
 	jsonOutput := fs.Bool("json", false, "Emit JSON formatted token metadata and Magic Link")
 	rotate := fs.Bool("rotate", false, "Atomically revoke existing Admin keys and generate a fresh Bootstrap Master Key")
 	hostOverride := fs.String("host", "", "Host name for Magic Link URL (defaults to localhost when bound to 0.0.0.0)")
 	portOverride := fs.Int("port", 0, "Admin port override for Magic Link URL")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
+	if handledHelp, code := parseStrictFlags(fs, args, printTokenUsage, out, errOut); handledHelp || code != 0 {
+		return code
+	}
+	if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+		fmt.Fprintf(errOut, "Error: %v\n", err)
+		return 1
+	}
+	if err := validateExplicitPort(fs, "port", *portOverride); err != nil {
+		fmt.Fprintf(errOut, "Error: %v\n", err)
 		return 1
 	}
 
-	cfg := loadConfigWithoutCreating(*cfgPath)
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(*cfgPath)
+	if cfgErr != nil {
+		fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+		return 1
+	}
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -74,7 +80,14 @@ func executeToken(args []string, out, errOut io.Writer) int {
 		scheme = "https"
 	}
 	host := strings.TrimSpace(*hostOverride)
-	if host == "" {
+	if host != "" {
+		var hostErr error
+		host, hostErr = validateAndNormalizeTokenHost(host)
+		if hostErr != nil {
+			fmt.Fprintf(errOut, "Error: %v\n", hostErr)
+			return 1
+		}
+	} else {
 		host = normalizePublicAdminHost(cfg.GetAdminHost())
 	}
 	port := cfg.GetAdminPort()
@@ -82,7 +95,7 @@ func executeToken(args []string, out, errOut io.Writer) int {
 		port = *portOverride
 	}
 
-	magicLink := fmt.Sprintf("%s://%s/admin/dashboard?token=%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)), adminMeta.RawKey)
+	magicLink := fmt.Sprintf("%s://%s/admin/dashboard?token=%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)), url.QueryEscape(adminMeta.RawKey))
 
 	if *jsonOutput {
 		payload := map[string]string{
@@ -120,24 +133,19 @@ func executeToken(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-func loadConfigWithoutCreating(explicitPath string) *config.Config {
-	p := strings.TrimSpace(explicitPath)
-	if p == "" {
-		candidate := filepath.Join(config.DefaultFaradAiWireDir(), "config.yaml")
-		if _, err := os.Stat(candidate); err == nil {
-			p = candidate
-		} else if _, err := os.Stat("config.yaml"); err == nil {
-			p = "config.yaml"
-		}
+func validateAndNormalizeTokenHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, " \t\r\n/?#@") || strings.Contains(trimmed, "://") {
+		return "", fmt.Errorf("invalid --host %q: expected hostname or IP address without scheme, userinfo, or path", raw)
 	}
-	if p == "" {
-		return nil
+	normalized := normalizePublicAdminHost(trimmed)
+	if strings.ContainsAny(normalized, "[]") {
+		return "", fmt.Errorf("invalid --host %q: malformed brackets", raw)
 	}
-	cfg, err := config.NewYAMLConfigProvider(p).Load()
-	if err != nil {
-		return nil
+	if strings.Contains(normalized, ":") && net.ParseIP(normalized) == nil {
+		return "", fmt.Errorf("invalid --host %q: specify port via --port instead", raw)
 	}
-	return cfg
+	return normalized, nil
 }
 
 func findActiveAdminKey(ks auth.KeyStore) *auth.KeyMetadata {

@@ -47,11 +47,13 @@ Diagnostics:
 
 ## Configuration Auto-Discovery
 
-Config-aware commands (`run`, `adopt`, `export`, `token`, `doctor`, `audit verify`, `guard`) accept `-config <path>` / `--config <path>` (`connect`, `skill-audit`, and `version` do not take `--config`). When omitted, FaradAiWire searches:
-1. `./config.yaml` (Current working directory)
-2. `$FARADAI_WIRE_HOME/config.yaml` (Defaults to `~/.faradaiwire/config.yaml`)
+Config-aware commands (`run`, `adopt`, `export`, `token`, `doctor`, `audit verify`, `guard`) accept `-config <path>` / `--config <path>` (`connect`, `skill-audit`, and `version` do not take `--config`). When `--config` is explicitly provided, missing files or invalid YAML fail closed with exit code `1` (never falling back to default paths). When omitted, FaradAiWire searches uniformly across config-aware commands:
+1. `$FARADAI_WIRE_HOME/config.yaml` (Defaults to `~/.faradaiwire/config.yaml`)
+2. `./config.yaml` (Current working directory fallback; `connect` ignores CWD `./config.yaml` to prevent IDE workspace hijacking)
 
-On `faradaiwire run`, if neither file exists, FaradAiWire initializes `$FARADAI_WIRE_HOME/config.yaml` with secure defaults.
+On `faradaiwire run`, if neither file exists, FaradAiWire initializes `$FARADAI_WIRE_HOME/config.yaml` with secure defaults. Read-only commands (`doctor`, `export`, `token` without `--rotate`, `guard list`, `guard status`, `audit verify`, and `adopt --dry-run`) never create `config.yaml`, directories, or DuckDB schemas on disk.
+
+All commands enforce strict argument validation: unexpected positional arguments, out-of-range ports (`1..65535`), and empty flag values fail with exit code `1`, while `-h` / `--help` always prints usage once to `stdout` and exits `0`.
 
 ---
 

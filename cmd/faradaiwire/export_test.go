@@ -227,18 +227,34 @@ func TestExecuteExport_RemoteAdminCompanionAndRedirects(t *testing.T) {
 		t.Fatalf("expected HTTP redirect to be rejected")
 	}
 
-	// Verify protected companion path is rejected.
+	// Verify protected companion path is rejected AND --out is not orphaned.
 	out.Reset()
 	errBuf.Reset()
+	p2Out := filepath.Join(home, "exports", "p2.json")
 	protectedComp := filepath.Join(home, "proj", ".claude", "settings.json")
 	if code := runCLI([]string{
 		"export",
 		"--profile", "remote-prof",
 		"--client", "claude-code",
 		"--admin-url", apiSrv.URL,
-		"--out", filepath.Join(home, "exports", "p2.json"),
+		"--out", p2Out,
 		"--companion-out", protectedComp,
 	}, nil, &out, &errBuf); code == 0 {
 		t.Fatalf("expected protected companion-out path %q to be refused", protectedComp)
+	}
+	if _, statErr := os.Stat(p2Out); !os.IsNotExist(statErr) {
+		t.Fatalf("expected --out %q not to be orphaned when --companion-out fails", p2Out)
+	}
+
+	// Verify unspecified wildcard http://0.0.0.0:19415 is NOT treated as loopback.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{
+		"export",
+		"--profile", "remote-prof",
+		"--client", "generic",
+		"--admin-url", "http://0.0.0.0:19415",
+	}, nil, &out, &errBuf); code == 0 {
+		t.Fatalf("expected http://0.0.0.0:19415 to be refused as non-loopback plaintext HTTP")
 	}
 }

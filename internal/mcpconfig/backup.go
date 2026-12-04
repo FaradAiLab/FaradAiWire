@@ -38,6 +38,18 @@ func NewBackupManager(baseDir ...string) (*BackupManager, error) {
 	return &BackupManager{baseDir: dir}, nil
 }
 
+// NewReadOnlyBackupManager creates a BackupManager without creating directories on disk.
+// Suitable for --dry-run inspection paths.
+func NewReadOnlyBackupManager(baseDir ...string) *BackupManager {
+	var dir string
+	if len(baseDir) > 0 && baseDir[0] != "" {
+		dir = baseDir[0]
+	} else {
+		dir = filepath.Join(config.DefaultFaradAiWireDir(), "backups")
+	}
+	return &BackupManager{baseDir: dir}
+}
+
 // BackupPath returns the legacy single-file backup path for client.
 func (m *BackupManager) BackupPath(client ClientID) string {
 	return filepath.Join(m.baseDir, fmt.Sprintf("%s_mcp_config.json.bak", client))

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,23 +37,42 @@ func isHelpArg(arg string) bool {
 }
 
 // parseAuditArgs extracts target path/URL and JSON flag independently of argument ordering.
-// It allocates zero heap memory on typical invocations (stack-evaluated comparisons).
+// It supports --json=true/--json=false and the -- end-of-flags delimiter.
 func parseAuditArgs(args []string) (target string, jsonOutput bool, showHelp bool, err error) {
+	endOfFlags := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "-h" || arg == "--help" || arg == "-help" {
-			return "", false, true, nil
-		}
-		if arg == "help" && i == 0 && !jsonOutput {
-			if _, statErr := os.Stat(arg); statErr != nil {
+		if !endOfFlags {
+			if arg == "--" {
+				endOfFlags = true
+				continue
+			}
+			if arg == "-h" || arg == "--help" || arg == "-help" {
 				return "", false, true, nil
 			}
+			if arg == "help" && i == 0 && !jsonOutput {
+				if _, statErr := os.Stat(arg); statErr != nil {
+					return "", false, true, nil
+				}
+			}
+			if arg == "-json" || arg == "--json" {
+				jsonOutput = true
+				continue
+			}
+			if strings.HasPrefix(arg, "-json=") || strings.HasPrefix(arg, "--json=") {
+				parts := strings.SplitN(arg, "=", 2)
+				parsedBool, bErr := strconv.ParseBool(parts[1])
+				if bErr != nil {
+					return "", false, false, fmt.Errorf("invalid boolean value %q for %s", parts[1], parts[0])
+				}
+				jsonOutput = parsedBool
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return "", false, false, fmt.Errorf("unknown flag: %s", arg)
+			}
 		}
-		if arg == "-json" || arg == "--json" {
-			jsonOutput = true
-		} else if strings.HasPrefix(arg, "-") {
-			return "", false, false, fmt.Errorf("unknown flag: %s", arg)
-		} else if target == "" {
+		if target == "" {
 			target = arg
 		} else {
 			return "", false, false, fmt.Errorf("unexpected argument: %s", arg)
@@ -62,20 +82,30 @@ func parseAuditArgs(args []string) (target string, jsonOutput bool, showHelp boo
 }
 
 // parseGuardModelArgs extracts target model ID and optional config path independently of argument ordering.
-func parseGuardModelArgs(subcmd string, args []string) (modelID string, configPath string, showHelp bool, err error) {
+func parseGuardModelArgs(args []string) (modelID string, configPath string, showHelp bool, err error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if isHelpArg(arg) {
+		if arg == "-h" || arg == "--help" || arg == "-help" || (arg == "help" && i == 0 && modelID == "") {
 			return "", "", true, nil
 		}
 		if arg == "-config" || arg == "--config" {
 			if i+1 >= len(args) {
 				return "", "", false, fmt.Errorf("flag needs an argument: %s", arg)
 			}
+			next := args[i+1]
+			if next == "-h" || next == "--help" || next == "-help" {
+				return "", "", true, nil
+			}
+			if strings.HasPrefix(next, "-") || strings.TrimSpace(next) == "" {
+				return "", "", false, fmt.Errorf("flag needs an argument: %s", arg)
+			}
 			i++
-			configPath = args[i]
+			configPath = next
 		} else if strings.HasPrefix(arg, "-config=") || strings.HasPrefix(arg, "--config=") {
 			parts := strings.SplitN(arg, "=", 2)
+			if strings.TrimSpace(parts[1]) == "" {
+				return "", "", false, fmt.Errorf("flag %s requires a non-empty value", parts[0])
+			}
 			configPath = parts[1]
 		} else if strings.HasPrefix(arg, "-") {
 			return "", "", false, fmt.Errorf("unknown flag: %s", arg)
@@ -102,19 +132,22 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if isHelpArg(args[0]) {
+		if args[0] == "help" && len(args) == 2 && !isHelpArg(args[1]) {
+			return runCLI([]string{args[1], "--help"}, stdin, stdout, stderr)
+		}
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "Error: unexpected argument(s): %s\n\n", strings.Join(args[1:], " "))
+			printRootUsage(stderr)
+			return 1
+		}
 		printRootUsage(stdout)
 		return 0
 	}
 
 	switch args[0] {
 	case "run":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printRunUsage(stdout)
-			return 0
-		}
-		opts, showHelp, parseCode := parseRunFlags(args[1:], stderr)
+		opts, showHelp, parseCode := parseRunFlagsWithStreams(args[1:], stdout, stderr)
 		if showHelp {
-			printRunUsage(stdout)
 			return 0
 		}
 		if parseCode != 0 {
@@ -124,13 +157,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 
 	case "adopt":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printAdoptUsage(stdout)
-			return 0
-		}
 		fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		fs.Usage = func() { printAdoptUsage(stderr) }
 		defaultDataDir := config.DefaultFaradAiWireDir()
 		cfgPath := fs.String("config", "", "Path to YAML configuration file")
 		rollback := fs.Bool("rollback", false, "Revert client configurations back to pristine pre-adoption backups")
@@ -143,22 +170,32 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		backupDir := fs.String("backup-dir", "", "Custom directory to store client configuration backups")
 		protocolsDir := fs.String("protocols-dir", filepath.Join(defaultDataDir, "protocols"), "Directory to store imported Tool Sources")
 		agentsDir := fs.String("agents-dir", filepath.Join(defaultDataDir, "agents"), "Directory to store client Security Profiles")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
+		if handledHelp, code := parseStrictFlags(fs, args[1:], printAdoptUsage, stdout, stderr); handledHelp || code != 0 {
+			return code
+		}
+		if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
 		var protocolsDirExplicit, agentsDirExplicit bool
+		var rollbackIncompatible []string
 		fs.Visit(func(f *flag.Flag) {
 			switch f.Name {
 			case "protocols-dir":
 				protocolsDirExplicit = true
+				rollbackIncompatible = append(rollbackIncompatible, "--protocols-dir")
 			case "agents-dir":
 				agentsDirExplicit = true
+				rollbackIncompatible = append(rollbackIncompatible, "--agents-dir")
+			case "servers":
+				rollbackIncompatible = append(rollbackIncompatible, "--servers")
+			case "probe-timeout":
+				rollbackIncompatible = append(rollbackIncompatible, "--probe-timeout")
+			case "workspace":
+				rollbackIncompatible = append(rollbackIncompatible, "--workspace")
 			}
 		})
-		return executeAdopt(adoptOptions{
+		return executeAdoptWithStreams(adoptOptions{
 			configPath:           *cfgPath,
 			rollback:             *rollback,
 			dryRun:               *dryRun,
@@ -171,54 +208,56 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			protocolsDirExplicit: protocolsDirExplicit,
 			agentsDir:            *agentsDir,
 			agentsDirExplicit:    agentsDirExplicit,
-		}, stdin, stdout)
+			rollbackIncompatible: rollbackIncompatible,
+		}, stdin, stdout, stderr)
 
 	case "connect":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printConnectUsage(stdout)
-			return 0
-		}
 		fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		fs.Usage = func() { printConnectUsage(stderr) }
 		profile := fs.String("profile", "default", "Target Security Profile name to route traffic through")
-		host := fs.String("host", "127.0.0.1", "Gateway ingress host address")
+		host := fs.String("host", "127.0.0.1", "Gateway ingress host address (supports https:// prefix)")
 		port := fs.Int("port", 0, "Gateway ingress port (default: configured listen_port or 19410)")
 		token := fs.String("token", "", "Optional API bearer token")
 		noSpawn := fs.Bool("no-spawn", false, "Do not auto-spawn the background daemon if offline")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
+		useTLS := fs.Bool("tls", false, "Connect to the gateway over HTTPS/TLS")
+		if handledHelp, code := parseStrictFlags(fs, args[1:], printConnectUsage, stdout, stderr); handledHelp || code != 0 {
+			return code
+		}
+		if err := validateExplicitFlagNonEmpty(fs, "profile", *profile); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
-		return executeConnect(*profile, *host, *port, *token, *noSpawn, stdin, stdout)
+		if err := validateExplicitPort(fs, "port", *port); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		return executeConnectWithOptions(connectOptions{
+			profile: *profile,
+			host:    *host,
+			port:    *port,
+			token:   *token,
+			noSpawn: *noSpawn,
+			useTLS:  *useTLS,
+			in:      stdin,
+			out:     stdout,
+			errOut:  stderr,
+		})
 
 	case "export":
 		return executeExport(args[1:], stdout, stderr)
 
 	case "doctor":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printDoctorUsage(stdout)
-			return 0
-		}
 		fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		fs.Usage = func() { printDoctorUsage(stderr) }
 		cfgPath := fs.String("config", "", "Path to YAML configuration file")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
+		if handledHelp, code := parseStrictFlags(fs, args[1:], printDoctorUsage, stdout, stderr); handledHelp || code != 0 {
+			return code
+		}
+		if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
 		return executeDoctor(*cfgPath, stdout)
 
 	case "token":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printTokenUsage(stdout)
-			return 0
-		}
 		return executeToken(args[1:], stdout, stderr)
 
 	case "audit":
@@ -231,62 +270,77 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 0
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
-			printSkillAuditUsage(stderr)
+			if jsonOutput {
+				emitAuditJSONError(stdout, target, err.Error())
+			} else {
+				fmt.Fprintf(stderr, "Error: %v\n", err)
+				printSkillAuditUsage(stderr)
+			}
 			return 1
 		}
 		if target == "" {
-			fmt.Fprintln(stderr, "Error: skill-audit command requires a path or URL. Usage: faradaiwire skill-audit <path|url> [--json]")
+			msg := "skill-audit command requires a path or URL. Usage: faradaiwire skill-audit <path|url> [--json]"
+			if jsonOutput {
+				emitAuditJSONError(stdout, "", msg)
+			} else {
+				fmt.Fprintf(stderr, "Error: %s\n", msg)
+			}
 			return 1
 		}
-		return executeAudit(target, jsonOutput, stdout)
+		return executeAuditWithStreams(target, jsonOutput, stdout, stderr)
 
 	case "guard":
-		if len(args) < 2 {
-			printGuardUsageTo(stderr)
-			return 1
-		}
-		if isHelpArg(args[1]) {
+		preCfgPath, guardArgs, showHelp, preErr := extractGuardPreFlags(args[1:])
+		if showHelp {
 			printGuardUsageTo(stdout)
 			return 0
 		}
-		switch args[1] {
+		if preErr != nil {
+			fmt.Fprintf(stderr, "Error: %v\n\n", preErr)
+			printGuardUsageTo(stderr)
+			return 1
+		}
+		if len(guardArgs) == 0 {
+			printGuardUsageTo(stderr)
+			return 1
+		}
+		switch guardArgs[0] {
 		case "list":
-			if len(args) > 2 && isHelpArg(args[2]) {
-				printGuardListUsage(stdout)
-				return 0
-			}
 			fs := flag.NewFlagSet("guard list", flag.ContinueOnError)
-			fs.SetOutput(stderr)
-			fs.Usage = func() { printGuardListUsage(stderr) }
 			cfgPath := fs.String("config", "", "Path to YAML configuration file")
-			if err := fs.Parse(args[2:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
+			if handledHelp, code := parseStrictFlags(fs, guardArgs[1:], printGuardListUsage, stdout, stderr); handledHelp || code != 0 {
+				return code
+			}
+			if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", err)
 				return 1
 			}
-			return executeGuardList(*cfgPath, stdout)
+			effectiveCfg, mErr := mergeGuardConfigPath(preCfgPath, *cfgPath)
+			if mErr != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", mErr)
+				return 1
+			}
+			return executeGuardListWithStreams(effectiveCfg, stdout, stderr)
 
 		case "status":
-			if len(args) > 2 && isHelpArg(args[2]) {
-				printGuardStatusUsage(stdout)
-				return 0
-			}
 			fs := flag.NewFlagSet("guard status", flag.ContinueOnError)
-			fs.SetOutput(stderr)
-			fs.Usage = func() { printGuardStatusUsage(stderr) }
 			cfgPath := fs.String("config", "", "Path to YAML configuration file")
-			if err := fs.Parse(args[2:]); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					return 0
-				}
+			if handledHelp, code := parseStrictFlags(fs, guardArgs[1:], printGuardStatusUsage, stdout, stderr); handledHelp || code != 0 {
+				return code
+			}
+			if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", err)
 				return 1
 			}
-			return executeGuardStatus(*cfgPath, stdout)
+			effectiveCfg, mErr := mergeGuardConfigPath(preCfgPath, *cfgPath)
+			if mErr != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", mErr)
+				return 1
+			}
+			return executeGuardStatusWithStreams(effectiveCfg, stdout, stderr)
 
 		case "install":
-			modelID, cfgPath, showHelp, err := parseGuardModelArgs("install", args[2:])
+			modelID, cfgPath, showHelp, err := parseGuardModelArgs(guardArgs[1:])
 			if showHelp {
 				printGuardInstallUsage(stdout)
 				return 0
@@ -300,10 +354,15 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "Error: install command requires a model ID. Usage: faradaiwire guard install <id> [--config <path>]")
 				return 1
 			}
-			return executeGuardInstall(cfgPath, modelID, stdout)
+			effectiveCfg, mErr := mergeGuardConfigPath(preCfgPath, cfgPath)
+			if mErr != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", mErr)
+				return 1
+			}
+			return executeGuardInstallWithStreams(effectiveCfg, modelID, stdout, stderr)
 
 		case "uninstall":
-			modelID, cfgPath, showHelp, err := parseGuardModelArgs("uninstall", args[2:])
+			modelID, cfgPath, showHelp, err := parseGuardModelArgs(guardArgs[1:])
 			if showHelp {
 				printGuardUninstallUsage(stdout)
 				return 0
@@ -317,18 +376,23 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, "Error: uninstall command requires a model ID. Usage: faradaiwire guard uninstall <id> [--config <path>]")
 				return 1
 			}
-			return executeGuardUninstall(cfgPath, modelID, stdout)
+			effectiveCfg, mErr := mergeGuardConfigPath(preCfgPath, cfgPath)
+			if mErr != nil {
+				fmt.Fprintf(stderr, "Error: %v\n", mErr)
+				return 1
+			}
+			return executeGuardUninstallWithStreams(effectiveCfg, modelID, stdout, stderr)
 
 		default:
-			fmt.Fprintf(stderr, "Unknown guard subcommand: %s\n\n", args[1])
+			fmt.Fprintf(stderr, "Unknown guard subcommand: %s\n\n", guardArgs[0])
 			printGuardUsageTo(stderr)
 			return 1
 		}
 
 	case "version":
-		if len(args) > 1 && isHelpArg(args[1]) {
-			printVersionUsage(stdout)
-			return 0
+		fs := flag.NewFlagSet("version", flag.ContinueOnError)
+		if handledHelp, code := parseStrictFlags(fs, args[1:], printVersionUsage, stdout, stderr); handledHelp || code != 0 {
+			return code
 		}
 		fmt.Fprintf(stdout, "FaradAiWire Security Gateway %s\n", version)
 		return 0
@@ -340,10 +404,6 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-func printUsage() {
-	printRootUsage(os.Stdout)
-}
-
 type runOptions struct {
 	configPath string
 	host       string
@@ -353,18 +413,31 @@ type runOptions struct {
 }
 
 func parseRunFlags(args []string, stderr io.Writer) (runOptions, bool, int) {
+	return parseRunFlagsWithStreams(args, os.Stdout, stderr)
+}
+
+func parseRunFlagsWithStreams(args []string, stdout, stderr io.Writer) (runOptions, bool, int) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { printRunUsage(stderr) }
 	cfgPath := fs.String("config", "", "Path to YAML configuration file")
 	host := fs.String("host", "", "Host address to bind HTTP listeners to")
 	port := fs.Int("port", 0, "Ingress port to listen on")
 	adminHost := fs.String("admin-host", "", "Host address to bind Admin HTTP console listener to")
 	adminPort := fs.Int("admin-port", 0, "Admin console port to listen on")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return runOptions{}, true, 0
-		}
+	if handledHelp, code := parseStrictFlags(fs, args, printRunUsage, stdout, stderr); handledHelp {
+		return runOptions{}, true, 0
+	} else if code != 0 {
+		return runOptions{}, false, code
+	}
+	if err := validateExplicitFlagNonEmpty(fs, "config", *cfgPath); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return runOptions{}, false, 1
+	}
+	if err := validateExplicitPort(fs, "port", *port); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return runOptions{}, false, 1
+	}
+	if err := validateExplicitPort(fs, "admin-port", *adminPort); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return runOptions{}, false, 1
 	}
 	return runOptions{
@@ -421,7 +494,21 @@ func runGatewayDaemon(opts runOptions) int {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	provider := config.NewYAMLConfigProvider(opts.configPath)
+	resolvedCfgPath := strings.TrimSpace(opts.configPath)
+	if resolvedCfgPath != "" {
+		resolvedCfgPath = config.ExpandHomePath(resolvedCfgPath)
+		info, statErr := os.Stat(resolvedCfgPath)
+		if statErr != nil {
+			slog.Error("Configuration file not found", slog.String("config_path", resolvedCfgPath), slog.String("error", statErr.Error()))
+			return 1
+		}
+		if info.IsDir() {
+			slog.Error("Configuration path is a directory", slog.String("config_path", resolvedCfgPath))
+			return 1
+		}
+	}
+
+	provider := config.NewYAMLConfigProvider(resolvedCfgPath)
 	cfg, err := provider.Load()
 	if err != nil {
 		slog.Error("Configuration load failed", slog.String("error", err.Error()))
@@ -431,28 +518,15 @@ func runGatewayDaemon(opts runOptions) int {
 	applyRunOverrides(cfg, opts)
 	slog.SetDefault(buildRuntimeLogger(cfg, os.Stdout, os.Stderr))
 
-	if isInteractiveTerminal() && !strings.EqualFold(strings.TrimSpace(cfg.Mode), "stdio") {
-		printStartupBanner(cfg, os.Stdout)
-	}
-
-	slog.Info("Starting FaradAiWire",
-		slog.String("host", cfg.GetListenHost()),
-		slog.Int("port", cfg.GetListenPort()),
-		slog.String("admin_host", cfg.GetAdminHost()),
-		slog.Int("admin_port", cfg.GetAdminPort()),
-		slog.String("config_path", cfg.ConfigPath),
-	)
-
 	// Acquire single-instance process lock inside the unified runtime data root
-	// so read-only config mounts (:ro) succeed and shared data volumes are guarded cleanly.
+	// before printing the banner or opening DuckDB.
 	lockPath := resolveLockFilePath(cfg)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0750); err != nil {
 		slog.Warn("Failed to ensure lock directory", slog.String("dir", filepath.Dir(lockPath)), slog.String("error", err.Error()))
 	}
 	guard := processguard.New(lockPath)
 	if err := guard.Acquire(); err != nil {
-		slog.Error("Startup aborted: single-instance lock acquisition failed", slog.String("error", err.Error()))
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		slog.Error("Startup aborted: single-instance lock acquisition failed", slog.String("lock_path", lockPath), slog.String("error", err.Error()))
 		return 1
 	}
 	defer func() {
@@ -469,6 +543,18 @@ func runGatewayDaemon(opts runOptions) int {
 		return 0
 	default:
 	}
+
+	if isInteractiveTerminal() && !strings.EqualFold(strings.TrimSpace(cfg.Mode), "stdio") {
+		printStartupBanner(cfg, os.Stdout)
+	}
+
+	slog.Info("Starting FaradAiWire",
+		slog.String("host", cfg.GetListenHost()),
+		slog.Int("port", cfg.GetListenPort()),
+		slog.String("admin_host", cfg.GetAdminHost()),
+		slog.Int("admin_port", cfg.GetAdminPort()),
+		slog.String("config_path", cfg.ConfigPath),
+	)
 
 	server, err := gateway.NewServer(cfg, provider)
 	if err != nil {
@@ -492,7 +578,7 @@ func runGatewayDaemon(opts runOptions) int {
 
 		serverErrCh = make(chan error, 1)
 		go func() {
-			if err := server.Start(serverCtx); err != nil && err != http.ErrServerClosed && err != context.Canceled {
+			if err := server.Start(serverCtx); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
 				serverErrCh <- err
 			}
 			close(serverErrCh)
@@ -539,9 +625,8 @@ func runGatewayDaemon(opts runOptions) int {
 			}
 			if ok {
 				slog.Warn("Second termination signal received, forcing immediate exit", slog.String("signal", s.String()))
-				if relErr := guard.Release(); relErr != nil {
-					slog.Warn("Failed to release process lock before forced exit", slog.String("error", relErr.Error()))
-				}
+				// Do not release the process lock while server.Shutdown is still draining DuckDB;
+				// the OS closes the lock descriptor cleanly upon process termination.
 				os.Exit(1)
 			}
 		}
@@ -564,7 +649,13 @@ func runGatewayDaemon(opts runOptions) int {
 			serverCancel()
 		}
 		if serverErrCh != nil {
-			<-serverErrCh
+			waitTimer := time.NewTimer(2 * time.Second)
+			select {
+			case <-serverErrCh:
+			case <-waitTimer.C:
+				slog.Warn("Timed out waiting for server start goroutine to exit after clean shutdown")
+			}
+			waitTimer.Stop()
 		}
 	} else {
 		if serverCancel != nil {
@@ -591,6 +682,12 @@ func runGatewayDaemon(opts runOptions) int {
 // resolveLockFilePath resolves the single-instance lock file strictly inside the mutable data root
 // so read-only config mounts (:ro) never break startup and shared /data volumes remain guarded.
 func resolveLockFilePath(cfg *config.Config) string {
+	if cfg != nil && strings.TrimSpace(cfg.Telemetry.DBPath) != "" {
+		dbPath := strings.TrimSpace(cfg.GetTelemetryDBPath())
+		if dbPath != "" && dbPath != ":memory:" {
+			return filepath.Join(filepath.Dir(dbPath), ".faradaiwire.lock")
+		}
+	}
 	dataDir := strings.TrimSpace(config.DefaultFaradAiWireDir())
 	if dataDir == "" && cfg != nil {
 		if dbPath := strings.TrimSpace(cfg.GetTelemetryDBPath()); dbPath != "" && dbPath != ":memory:" {

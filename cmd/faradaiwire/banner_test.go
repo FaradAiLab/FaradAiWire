@@ -286,3 +286,49 @@ func TestCLI_TokenCommand_RotateAtomicallyReplacesAdminKey(t *testing.T) {
 		t.Fatalf("expected Magic Link in rotated text output:\n%s", out)
 	}
 }
+
+func TestBannerAndToken_NilSafetyAndHostValidation(t *testing.T) {
+	var buf bytes.Buffer
+	printStartupBanner(nil, &buf)
+	if !strings.Contains(buf.String(), "AI Guard") {
+		t.Fatalf("expected nil-safe startup banner output, got:\n%s", buf.String())
+	}
+
+	tempHome := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tempHome)
+	ks, err := auth.NewFileKeyStore(filepath.Join(tempHome, "keys", "api_keys.json"))
+	if err != nil {
+		t.Fatalf("NewFileKeyStore: %v", err)
+	}
+	if _, _, err := ks.GenerateKey("bootstrap-admin", auth.DefaultAdminRole, "*"); err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	// Bracketed IPv6 --host should normalize cleanly into http://[::1]:19415/...
+	var out, errOut bytes.Buffer
+	code := runCLI([]string{"token", "--host", "[::1]", "--json"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for bracketed IPv6 host, got %d (stderr=%s)", code, errOut.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal json: %v", err)
+	}
+	if !strings.HasPrefix(payload["magic_link"], "http://[::1]:") {
+		t.Fatalf("expected normalized IPv6 magic_link, got %q", payload["magic_link"])
+	}
+
+	// Explicit missing --config must fail closed (exit 1)
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"token", "--rotate", "--config", filepath.Join(tempHome, "missing.yaml")}, strings.NewReader(""), &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 for missing --config, got %d", code)
+	}
+
+	// Malformed --host with scheme must fail (exit 1)
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"token", "--host", "https://example.com"}, strings.NewReader(""), &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 for malformed --host, got %d", code)
+	}
+}

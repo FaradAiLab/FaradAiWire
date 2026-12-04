@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FaradAiLab/FaradAiWire/internal/auth"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 	_ "github.com/marcboeker/go-duckdb"
 )
@@ -470,8 +472,8 @@ func TestGuardHTTPClients_BlockRedirects(t *testing.T) {
 		name   string
 		client *http.Client
 	}{
-		{name: "guardStatusHTTPClient", client: guardStatusHTTPClient},
-		{name: "guardDefaultHTTPClient", client: guardDefaultHTTPClient},
+		{name: "guardStatusClient", client: newAdminHTTPClient(nil, 500*time.Millisecond, true)},
+		{name: "guardDefaultClient", client: newAdminHTTPClient(nil, 5*time.Second, false)},
 	}
 
 	for _, tc := range cases {
@@ -594,5 +596,82 @@ func TestExecuteGuardInstall_HTTPSProgressAuth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExecuteGuard_ProgressHTTPErrorAbortsImmediately_AndNilModelSafe(t *testing.T) {
+	// 1. RenderModelsTable must not panic on nil entries
+	var tblBuf bytes.Buffer
+	RenderModelsTable([]*guard.Model{nil, {ID: "qwen3guard", Name: "Qwen3Guard"}}, &tblBuf, false)
+	if !strings.Contains(tblBuf.String(), "qwen3guard") {
+		t.Fatalf("expected model in rendered table, got:\n%s", tblBuf.String())
+	}
+
+	// 2. /progress returning HTTP 500 must abort immediately instead of polling for 5m
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	keysPath := filepath.Join(cfgDir, "custom_keys.json")
+	ks, err := auth.NewFileKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("NewFileKeyStore: %v", err)
+	}
+	adminKey, _, err := ks.GenerateKey("custom-admin", auth.DefaultAdminRole, "*")
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cfgYAML := "admin_host: 127.0.0.1\nadmin_port: 19415\nsecurity:\n  api_keys_path: \"" + keysPath + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuth string
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) *http.Response {
+			gotAuth = req.Header.Get("Authorization")
+			rec := httptest.NewRecorder()
+			if req.Method == http.MethodPost {
+				rec.WriteHeader(http.StatusAccepted)
+			} else {
+				rec.WriteHeader(http.StatusInternalServerError)
+				_, _ = rec.WriteString(`{"error":"worker crashed"}`)
+			}
+			return rec.Result()
+		}),
+	}
+
+	start := time.Now()
+	var out, errOut bytes.Buffer
+	code := executeGuardInstallWithStreams(cfgPath, "qwen3guard", &out, &errOut, mockClient)
+	elapsed := time.Since(start)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on /progress 500, got %d", code)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected immediate abort on /progress HTTP 500, took %v", elapsed)
+	}
+	if gotAuth != "Bearer "+adminKey {
+		t.Fatalf("expected custom keystore Bearer auth, got %q", gotAuth)
+	}
+}
+
+type roundTripErrFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripErrFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestExecuteGuardStatus_NonConnRefusedErrorFails(t *testing.T) {
+	mockClient := &http.Client{
+		Transport: roundTripErrFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority")
+		}),
+	}
+	var out, errOut bytes.Buffer
+	code := executeGuardStatusWithStreams("", &out, &errOut, mockClient)
+	if code != 1 {
+		t.Fatalf("expected exit code 1 on TLS/transport error, got %d (out=%q errOut=%q)", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "failed to verify certificate") {
+		t.Fatalf("expected diagnostic error on errOut, got %q", errOut.String())
 	}
 }

@@ -2,15 +2,19 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
@@ -18,10 +22,14 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 )
 
-var (
-	guardStatusHTTPClient  = &http.Client{Timeout: 500 * time.Millisecond, CheckRedirect: blockRedirects}
-	guardDefaultHTTPClient = &http.Client{Timeout: 5 * time.Second, CheckRedirect: blockRedirects}
-)
+type gatewayHTTPError struct {
+	statusCode int
+	endpoint   string
+}
+
+func (e *gatewayHTTPError) Error() string {
+	return fmt.Sprintf("gateway returned HTTP %d", e.statusCode)
+}
 
 const maxGuardAdminResponseBytes = 4 << 20
 
@@ -65,9 +73,11 @@ func fetchModelsFromGatewayForConfig(ctx context.Context, cfg *config.Config, sc
 	}
 	attachAdminBearerAuthForConfig(req, cfg)
 
-	client := guardStatusHTTPClient
+	var client *http.Client
 	if len(clients) > 0 && clients[0] != nil {
 		client = clients[0]
+	} else {
+		client = newAdminHTTPClient(cfg, 500*time.Millisecond, true)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -76,7 +86,7 @@ func fetchModelsFromGatewayForConfig(ctx context.Context, cfg *config.Config, sc
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gateway returned HTTP %d", resp.StatusCode)
+		return nil, &gatewayHTTPError{statusCode: resp.StatusCode, endpoint: endpoint}
 	}
 
 	var data struct {
@@ -106,6 +116,44 @@ func fetchModelsFromDuckDB(ctx context.Context, dbPath string) ([]*guard.Model, 
 	return catalog.List(ctx)
 }
 
+// fetchModelsFromDuckDBReadOnly reads models without creating or mutating DuckDB files.
+// If dbPath does not exist yet, it returns the built-in curated catalog with zero disk writes.
+func fetchModelsFromDuckDBReadOnly(ctx context.Context, dbPath string) ([]*guard.Model, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return guard.DefaultModels(), nil
+	}
+	info, statErr := os.Stat(dbPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return guard.DefaultModels(), nil
+		}
+		return nil, statErr
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("telemetry db path %q is a directory", dbPath)
+	}
+	db, err := sql.Open("duckdb", dbPath+"?access_mode=read_only")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return nil, err
+	}
+	models, listErr := guard.NewCatalog(db).List(ctx)
+	if listErr != nil {
+		// Existing telemetry DB without guard_models table yet: return curated defaults read-only
+		if strings.Contains(strings.ToLower(listErr.Error()), "guard_models") {
+			return guard.DefaultModels(), nil
+		}
+		return nil, listErr
+	}
+	if len(models) == 0 {
+		return guard.DefaultModels(), nil
+	}
+	return models, nil
+}
+
 // RenderModelsTable formats and prints the models catalog as an ANSI-colored table.
 func RenderModelsTable(models []*guard.Model, out io.Writer, useColor bool) {
 	type rowData struct {
@@ -120,7 +168,7 @@ func RenderModelsTable(models []*guard.Model, out io.Writer, useColor bool) {
 	}
 
 	headers := []string{"MODEL", "FAMILY", "RAM REQ", "LATENCY (AVG/P95)", "ACCURACY (FP)", "STATUS", "ACTIVE"}
-	rows := make([]rowData, len(models))
+	rows := make([]rowData, 0, len(models))
 
 	// Initial column widths from headers
 	widths := make([]int, len(headers))
@@ -128,7 +176,10 @@ func RenderModelsTable(models []*guard.Model, out io.Writer, useColor bool) {
 		widths[i] = len(h)
 	}
 
-	for i, m := range models {
+	for _, m := range models {
+		if m == nil {
+			continue
+		}
 		displayName := fmt.Sprintf("%s (%s)", m.Name, m.ID)
 		ramStr := fmt.Sprintf("%d MB", m.RAMRequiredMB)
 		latStr := fmt.Sprintf("%.1fms / %.1fms", m.BenchmarkAvgLatencyMS, m.BenchmarkP95LatencyMS)
@@ -149,7 +200,7 @@ func RenderModelsTable(models []*guard.Model, out io.Writer, useColor bool) {
 			status:   statusStr,
 			active:   activeStr,
 		}
-		rows[i] = r
+		rows = append(rows, r)
 
 		if len(r.name) > widths[0] {
 			widths[0] = len(r.name)
@@ -253,9 +304,22 @@ func RenderModelsTable(models []*guard.Model, out io.Writer, useColor bool) {
 
 // executeGuardList implements the 'faradai guard list' command.
 func executeGuardList(configPath string, out io.Writer) int {
-	provider := config.NewYAMLConfigProvider(configPath)
-	cfg, err := provider.Load()
-	if err != nil {
+	return executeGuardListWithStreams(configPath, out, out)
+}
+
+func executeGuardListWithStreams(configPath string, out, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(configPath)
+	if cfgErr != nil {
+		fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+		return 1
+	}
+	if cfg == nil {
 		cfg = &config.Config{}
 	}
 
@@ -268,18 +332,26 @@ func executeGuardList(configPath string, out io.Writer) int {
 	host := resolveAdminEndpointHost(cfg)
 	adminPort := cfg.GetAdminPort()
 	if target := net.JoinHostPort(host, strconv.Itoa(adminPort)); target != "" {
-		m, err := fetchModelsFromGatewayWithScheme(ctx, adminScheme(cfg), host, adminPort)
-		if err == nil && len(m) > 0 {
-			models = m
+		m, gwErr := fetchModelsFromGatewayForConfig(ctx, cfg, adminScheme(cfg), host, adminPort)
+		if gwErr == nil {
+			if len(m) > 0 {
+				models = m
+			}
+		} else {
+			var httpErr *gatewayHTTPError
+			if errors.As(gwErr, &httpErr) {
+				fmt.Fprintf(errOut, "Error: %v\n", gwErr)
+				return 1
+			}
 		}
 	}
 
-	// 2. If gateway is offline, read from embedded DuckDB directly
+	// 2. If gateway is offline, read from embedded DuckDB read-only (zero-write)
 	if len(models) == 0 {
 		dbPath := cfg.GetTelemetryDBPath()
-		m, err := fetchModelsFromDuckDB(ctx, dbPath)
+		m, err := fetchModelsFromDuckDBReadOnly(ctx, dbPath)
 		if err != nil {
-			fmt.Fprintf(out, "Error: unable to query DuckDB guard catalog (%v)\n", err)
+			fmt.Fprintf(errOut, "Error: unable to query DuckDB guard catalog (%v)\n", err)
 			return 1
 		}
 		models = m
@@ -290,12 +362,7 @@ func executeGuardList(configPath string, out io.Writer) int {
 	return 0
 }
 
-// fetchGuardStatusFromGateway queries the runtime status from the admin REST endpoint.
-func fetchGuardStatusFromGateway(ctx context.Context, host string, port int, clients ...*http.Client) (*guard.ProcessStatus, error) {
-	return fetchGuardStatusFromGatewayWithScheme(ctx, "http", host, port, clients...)
-}
-
-func fetchGuardStatusFromGatewayWithScheme(ctx context.Context, scheme string, host string, port int, clients ...*http.Client) (*guard.ProcessStatus, error) {
+func fetchGuardStatusFromGatewayForConfig(ctx context.Context, cfg *config.Config, scheme string, host string, port int, clients ...*http.Client) (*guard.ProcessStatus, error) {
 	if scheme == "" {
 		scheme = "http"
 	}
@@ -306,11 +373,13 @@ func fetchGuardStatusFromGatewayWithScheme(ctx context.Context, scheme string, h
 	if err != nil {
 		return nil, fmt.Errorf("create guard status request: %w", err)
 	}
-	attachAdminBearerAuth(req)
+	attachAdminBearerAuthForConfig(req, cfg)
 
-	client := guardStatusHTTPClient
+	var client *http.Client
 	if len(clients) > 0 && clients[0] != nil {
 		client = clients[0]
+	} else {
+		client = newAdminHTTPClient(cfg, 500*time.Millisecond, true)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -319,7 +388,7 @@ func fetchGuardStatusFromGatewayWithScheme(ctx context.Context, scheme string, h
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gateway returned HTTP %d", resp.StatusCode)
+		return nil, &gatewayHTTPError{statusCode: resp.StatusCode, endpoint: endpoint}
 	}
 
 	var status guard.ProcessStatus
@@ -398,9 +467,22 @@ func RenderGuardStatus(status *guard.ProcessStatus, out io.Writer, useColor bool
 
 // executeGuardStatus implements the 'faradai guard status' command.
 func executeGuardStatus(configPath string, out io.Writer, client ...*http.Client) int {
-	provider := config.NewYAMLConfigProvider(configPath)
-	cfg, err := provider.Load()
-	if err != nil {
+	return executeGuardStatusWithStreams(configPath, out, out, client...)
+}
+
+func executeGuardStatusWithStreams(configPath string, out, errOut io.Writer, client ...*http.Client) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(configPath)
+	if cfgErr != nil {
+		fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+		return 1
+	}
+	if cfg == nil {
 		cfg = &config.Config{}
 	}
 
@@ -412,9 +494,22 @@ func executeGuardStatus(configPath string, out io.Writer, client ...*http.Client
 
 	useColor := os.Getenv("NO_COLOR") == ""
 
-	status, err := fetchGuardStatusFromGatewayWithScheme(ctx, adminScheme(cfg), host, adminPort, client...)
+	status, err := fetchGuardStatusFromGatewayForConfig(ctx, cfg, adminScheme(cfg), host, adminPort, client...)
 	if err != nil {
-		fmt.Fprintf(out, "\n%sFaradAiWire is offline or admin API unreachable at %s:%d.%s\n", ansiDim, host, adminPort, ansiReset)
+		var httpErr *gatewayHTTPError
+		if errors.As(err, &httpErr) {
+			fmt.Fprintf(errOut, "Error: %v\n", err)
+			return 1
+		}
+		if !isConnRefusedErr(err) {
+			fmt.Fprintf(errOut, "Error: failed to reach admin API at %s: %v\n", net.JoinHostPort(host, strconv.Itoa(adminPort)), err)
+			return 1
+		}
+		dimStart, dimEnd := ansiDim, ansiReset
+		if !useColor {
+			dimStart, dimEnd = "", ""
+		}
+		fmt.Fprintf(out, "\n%sFaradAiWire is offline or admin API unreachable at %s.%s\n", dimStart, net.JoinHostPort(host, strconv.Itoa(adminPort)), dimEnd)
 		// Render offline/stopped state
 		RenderGuardStatus(&guard.ProcessStatus{
 			Running:      false,
@@ -429,19 +524,33 @@ func executeGuardStatus(configPath string, out io.Writer, client ...*http.Client
 
 // executeGuardInstall implements the 'faradai guard install <id>' command.
 func executeGuardInstall(configPath string, modelID string, out io.Writer, client ...*http.Client) int {
-	if strings.TrimSpace(modelID) == "" {
-		fmt.Fprintln(out, "Error: model ID is required")
+	return executeGuardInstallWithStreams(configPath, modelID, out, out, client...)
+}
+
+func executeGuardInstallWithStreams(configPath string, modelID string, out, errOut io.Writer, client ...*http.Client) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		fmt.Fprintln(errOut, "Error: model ID is required")
 		return 1
 	}
 
 	if err := pathguard.ValidateSafeIdentifier(modelID); err != nil {
-		fmt.Fprintf(out, "Error: invalid model ID '%s': %v\n", modelID, err)
+		fmt.Fprintf(errOut, "Error: invalid model ID '%s': %v\n", modelID, err)
 		return 1
 	}
 
-	provider := config.NewYAMLConfigProvider(configPath)
-	cfg, err := provider.Load()
-	if err != nil {
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(configPath)
+	if cfgErr != nil {
+		fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+		return 1
+	}
+	if cfg == nil {
 		cfg = &config.Config{}
 	}
 
@@ -452,36 +561,49 @@ func executeGuardInstall(configPath string, modelID string, out io.Writer, clien
 	escapedModelID := url.PathEscape(modelID)
 	installURL := fmt.Sprintf("%s://%s/admin/guards/models/%s/install", scheme, hostPort, escapedModelID)
 
-	httpClient := guardDefaultHTTPClient
+	var httpClient *http.Client
 	if len(client) > 0 && client[0] != nil {
 		httpClient = client[0]
+	} else {
+		httpClient = newAdminHTTPClient(cfg, 5*time.Second, false)
+		defer httpClient.CloseIdleConnections()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	ctx, cancel := context.WithTimeout(sigCtx, 5*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, installURL, nil)
-	var resp *http.Response
-	if err == nil {
-		attachAdminBearerAuth(req)
-		resp, err = httpClient.Do(req)
+	if err != nil {
+		cancel()
+		fmt.Fprintf(errOut, "Error: failed to construct install request: %v\n", err)
+		return 1
 	}
+	attachAdminBearerAuthForConfig(req, cfg)
+	authHeader := req.Header.Get("Authorization")
+	resp, err := httpClient.Do(req)
 
 	// If gateway responded
 	if err != nil || resp == nil {
 		cancel()
+		if sigCtx.Err() != nil {
+			fmt.Fprintln(errOut, "Error: installation aborted by signal")
+			return 1
+		}
 	} else {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 		cancel()
 		if resp.StatusCode == http.StatusNotFound {
-			fmt.Fprintf(out, "Error: model '%s' not found in catalog\n", modelID)
+			fmt.Fprintf(errOut, "Error: model '%s' not found in catalog\n", modelID)
 			return 1
 		}
 		if resp.StatusCode == http.StatusConflict {
-			fmt.Fprintf(out, "Installation already in progress for model '%s'\n", modelID)
+			fmt.Fprintf(errOut, "Installation already in progress for model '%s'\n", modelID)
 			return 1
 		}
 		if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-			fmt.Fprintf(out, "Error: gateway returned HTTP %d\n", resp.StatusCode)
+			fmt.Fprintf(errOut, "Error: gateway returned HTTP %d\n", resp.StatusCode)
 			return 1
 		}
 
@@ -491,23 +613,45 @@ func executeGuardInstall(configPath string, modelID string, out io.Writer, clien
 		progressURL := fmt.Sprintf("%s://%s/admin/guards/models/%s/progress", scheme, hostPort, escapedModelID)
 		lastStep := ""
 		deadline := time.Now().Add(5 * time.Minute)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
 		for time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-			pCtx, pCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			select {
+			case <-sigCtx.Done():
+				fmt.Fprintln(errOut, "Error: installation aborted by signal")
+				return 1
+			case <-ticker.C:
+			}
+			pCtx, pCancel := context.WithTimeout(sigCtx, 2*time.Second)
 			pReq, pErr := http.NewRequestWithContext(pCtx, http.MethodGet, progressURL, nil)
 			if pErr != nil {
 				pCancel()
 				continue
 			}
-			attachAdminBearerAuth(pReq)
+			if authHeader != "" {
+				pReq.Header.Set("Authorization", authHeader)
+			}
 			pResp, pErr := httpClient.Do(pReq)
 			if pErr != nil {
 				pCancel()
 				continue
 			}
 
+			if pResp.StatusCode != http.StatusOK {
+				rawErr, _ := io.ReadAll(io.LimitReader(pResp.Body, 1024))
+				pResp.Body.Close()
+				pCancel()
+				if detail := extractGatewayErrorDetail(rawErr); detail != "" {
+					fmt.Fprintf(errOut, "Error: progress check returned HTTP %d: %s\n", pResp.StatusCode, detail)
+				} else {
+					fmt.Fprintf(errOut, "Error: progress check returned HTTP %d\n", pResp.StatusCode)
+				}
+				return 1
+			}
+
 			var prog guard.InstallProgress
 			pErr = json.NewDecoder(io.LimitReader(pResp.Body, maxGuardAdminResponseBytes)).Decode(&prog)
+			_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
 			pResp.Body.Close()
 			pCancel()
 			if pErr != nil {
@@ -526,12 +670,16 @@ func executeGuardInstall(configPath string, modelID string, out io.Writer, clien
 				return 0
 			}
 			if prog.Status == guard.InstallStatusFailed || prog.Step == guard.StepFailed {
-				fmt.Fprintf(out, "Installation failed: %s\n", prog.Error)
+				errMsg := strings.TrimSpace(prog.Error)
+				if errMsg == "" {
+					errMsg = "unknown error"
+				}
+				fmt.Fprintf(errOut, "Installation failed: %s\n", errMsg)
 				return 1
 			}
 		}
 
-		fmt.Fprintf(out, "Installation timed out waiting for progress completion\n")
+		fmt.Fprintln(errOut, "Installation timed out waiting for progress completion")
 		return 1
 	}
 
@@ -540,23 +688,29 @@ func executeGuardInstall(configPath string, modelID string, out io.Writer, clien
 	dbPath := cfg.GetTelemetryDBPath()
 	catalog, catErr := guard.OpenCatalog(dbPath)
 	if catErr != nil {
-		fmt.Fprintf(out, "Error: unable to open DuckDB catalog (%v)\n", catErr)
+		fmt.Fprintf(errOut, "Error: unable to open DuckDB catalog (%v)\n", catErr)
 		return 1
 	}
 	defer catalog.Close()
 
-	directCtx, directCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	directCtx, directCancel := context.WithTimeout(sigCtx, 10*time.Minute)
 	defer directCancel()
 
-	_ = catalog.Migrate(directCtx)
-	_ = catalog.Seed(directCtx)
+	if migErr := catalog.Migrate(directCtx); migErr != nil {
+		fmt.Fprintf(errOut, "Error: unable to migrate DuckDB catalog (%v)\n", migErr)
+		return 1
+	}
+	if seedErr := catalog.Seed(directCtx); seedErr != nil {
+		fmt.Fprintf(errOut, "Error: unable to seed DuckDB catalog (%v)\n", seedErr)
+		return 1
+	}
 
 	installer := guard.NewInstaller(guard.InstallerConfig{
 		BaseDir: os.Getenv("FARADAI_WIRE_GUARDS_DIR"),
 		Catalog: catalog,
 	})
 	if installErr := installer.Install(directCtx, modelID); installErr != nil {
-		fmt.Fprintf(out, "Installation failed: %v\n", installErr)
+		fmt.Fprintf(errOut, "Installation failed: %v\n", installErr)
 		return 1
 	}
 
@@ -566,18 +720,32 @@ func executeGuardInstall(configPath string, modelID string, out io.Writer, clien
 
 // executeGuardUninstall implements the 'faradai guard uninstall <id>' command.
 func executeGuardUninstall(configPath string, modelID string, out io.Writer, client ...*http.Client) int {
-	if strings.TrimSpace(modelID) == "" {
-		fmt.Fprintln(out, "Error: model ID is required")
+	return executeGuardUninstallWithStreams(configPath, modelID, out, out, client...)
+}
+
+func executeGuardUninstallWithStreams(configPath string, modelID string, out, errOut io.Writer, client ...*http.Client) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		fmt.Fprintln(errOut, "Error: model ID is required")
 		return 1
 	}
 	if err := pathguard.ValidateSafeIdentifier(modelID); err != nil {
-		fmt.Fprintf(out, "Error: invalid model ID '%s': %v\n", modelID, err)
+		fmt.Fprintf(errOut, "Error: invalid model ID '%s': %v\n", modelID, err)
 		return 1
 	}
 
-	provider := config.NewYAMLConfigProvider(configPath)
-	cfg, err := provider.Load()
-	if err != nil {
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(configPath)
+	if cfgErr != nil {
+		fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+		return 1
+	}
+	if cfg == nil {
 		cfg = &config.Config{}
 	}
 
@@ -586,19 +754,22 @@ func executeGuardUninstall(configPath string, modelID string, out io.Writer, cli
 	scheme := adminScheme(cfg)
 	deleteURL := fmt.Sprintf("%s://%s/admin/guards/models/%s", scheme, net.JoinHostPort(host, strconv.Itoa(adminPort)), url.PathEscape(modelID))
 
-	httpClient := guardDefaultHTTPClient
+	var httpClient *http.Client
 	if len(client) > 0 && client[0] != nil {
 		httpClient = client[0]
+	} else {
+		httpClient = newAdminHTTPClient(cfg, 5*time.Second, true)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, deleteURL, nil)
-	var resp *http.Response
-	if err == nil {
-		attachAdminBearerAuth(req)
-		resp, err = httpClient.Do(req)
+	if err != nil {
+		fmt.Fprintf(errOut, "Error: failed to construct uninstall request: %v\n", err)
+		return 1
 	}
+	attachAdminBearerAuthForConfig(req, cfg)
+	resp, err := httpClient.Do(req)
 
 	// If gateway responded
 	if err == nil && resp != nil {
@@ -606,11 +777,11 @@ func executeGuardUninstall(configPath string, modelID string, out io.Writer, cli
 		resp.Body.Close()
 		cancel()
 		if resp.StatusCode == http.StatusNotFound {
-			fmt.Fprintf(out, "Error: model '%s' not found in catalog\n", modelID)
+			fmt.Fprintf(errOut, "Error: model '%s' not found in catalog\n", modelID)
 			return 1
 		}
 		if resp.StatusCode != http.StatusOK {
-			fmt.Fprintf(out, "Error: gateway returned HTTP %d\n", resp.StatusCode)
+			fmt.Fprintf(errOut, "Error: gateway returned HTTP %d\n", resp.StatusCode)
 			return 1
 		}
 		fmt.Fprintf(out, "Successfully uninstalled model '%s'. Purged model directory and reverted state to NOT_INSTALLED.\n", modelID)
@@ -622,7 +793,7 @@ func executeGuardUninstall(configPath string, modelID string, out io.Writer, cli
 	dbPath := cfg.GetTelemetryDBPath()
 	catalog, catErr := guard.OpenCatalog(dbPath)
 	if catErr != nil {
-		fmt.Fprintf(out, "Error: unable to open DuckDB catalog (%v)\n", catErr)
+		fmt.Fprintf(errOut, "Error: unable to open DuckDB catalog (%v)\n", catErr)
 		return 1
 	}
 	defer catalog.Close()
@@ -630,15 +801,21 @@ func executeGuardUninstall(configPath string, modelID string, out io.Writer, cli
 	directCtx, directCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer directCancel()
 
-	_ = catalog.Migrate(directCtx)
-	_ = catalog.Seed(directCtx)
+	if migErr := catalog.Migrate(directCtx); migErr != nil {
+		fmt.Fprintf(errOut, "Error: unable to migrate DuckDB catalog (%v)\n", migErr)
+		return 1
+	}
+	if seedErr := catalog.Seed(directCtx); seedErr != nil {
+		fmt.Fprintf(errOut, "Error: unable to seed DuckDB catalog (%v)\n", seedErr)
+		return 1
+	}
 
 	installer := guard.NewInstaller(guard.InstallerConfig{
 		BaseDir: os.Getenv("FARADAI_WIRE_GUARDS_DIR"),
 		Catalog: catalog,
 	})
 	if unErr := installer.Uninstall(directCtx, modelID); unErr != nil {
-		fmt.Fprintf(out, "Uninstall failed: %v\n", unErr)
+		fmt.Fprintf(errOut, "Uninstall failed: %v\n", unErr)
 		return 1
 	}
 

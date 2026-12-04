@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -293,11 +294,11 @@ func TestConnect_HostNormalizationAndLoopbackChecks(t *testing.T) {
 	if got := normalizeGatewayHost("[::]"); got != "::1" {
 		t.Errorf("expected [::] -> ::1, got %q", got)
 	}
-	if !isLoopbackHost("::1") || !isLoopbackHost("127.0.0.1") || !isLoopbackHost("localhost") {
+	if !isStrictLoopbackHost("::1") || !isStrictLoopbackHost("127.0.0.1") || !isStrictLoopbackHost("localhost") {
 		t.Errorf("expected loopback hosts to return true")
 	}
-	if isLoopbackHost("gateway.example.com") {
-		t.Errorf("expected public host to return false")
+	if isStrictLoopbackHost("gateway.example.com") || isStrictLoopbackHost("0.0.0.0") || isStrictLoopbackHost("::") || isStrictLoopbackHost("") {
+		t.Errorf("expected remote and unspecified bind addresses to return false")
 	}
 
 	err := runBridge(context.Background(), "cursor", "gateway.example.com", 8090, "faw_live_secret", strings.NewReader(""), &bytes.Buffer{})
@@ -318,6 +319,9 @@ func TestConnect_TrustedInternalContainerHostsAllowed(t *testing.T) {
 		{"172.17.0.2", true},
 		{"10.0.0.5", true},
 		{"192.168.1.25", true},
+		{"mybox.local", false},
+		{"0.0.0.0", false},
+		{"::", false},
 		{"gateway.example.com", false},
 	}
 	for _, tc := range tests {
@@ -530,5 +534,186 @@ func TestRunBridge_IncludesGatewayErrorBodyOnNon200(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "HTTP 404") || !strings.Contains(err.Error(), "AGENT_NOT_FOUND") {
 		t.Fatalf("expected error containing HTTP 404 and AGENT_NOT_FOUND, got: %v", err)
+	}
+}
+
+func TestRunBridge_MultilineSSE_Non2xxJSON_AndDeterministicAuthError(t *testing.T) {
+	t.Parallel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sse/multi" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /message?sessionId=s1\n\n")
+			fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7}\n\n")
+			fmt.Fprint(w, "event: shutdown\ndata: shutting down\ndata: {\"should_not_leak\":true}\n\n")
+			flusher.Flush()
+			time.Sleep(100 * time.Millisecond)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/message") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"INTERNAL_ERR"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	var out, errOut bytes.Buffer
+	err := runBridgeWithOptions(context.Background(), bridgeOptions{
+		profile: "multi",
+		scheme:  "http",
+		host:    h,
+		port:    port,
+		token:   "tok",
+		in:      strings.NewReader("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n"),
+		out:     &out,
+		errOut:  &errOut,
+	})
+	if err != nil {
+		t.Fatalf("unexpected runBridgeWithOptions error: %v", err)
+	}
+	if !strings.Contains(out.String(), "{\"jsonrpc\":\"2.0\",\n\"id\":7}") {
+		t.Fatalf("expected reassembled multi-line SSE message on stdout, got: %q", out.String())
+	}
+	if strings.Contains(out.String(), "should_not_leak") || strings.Contains(out.String(), "INTERNAL_ERR") {
+		t.Fatalf("stdout polluted with shutdown or 500 JSON: %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "HTTP 500") {
+		t.Fatalf("expected HTTP 500 logged to errOut, got: %q", errOut.String())
+	}
+
+	// Deterministic HTTP 401 POST failure across iterations (no stdinDone/errCh race)
+	unauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sse/unauth" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /message?sessionId=s2\n\n")
+			flusher.Flush()
+			time.Sleep(150 * time.Millisecond)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer unauthSrv.Close()
+	uu, _ := url.Parse(unauthSrv.URL)
+	uh, upStr, _ := net.SplitHostPort(uu.Host)
+	uport, _ := strconv.Atoi(upStr)
+
+	for i := 0; i < 5; i++ {
+		var uOut, uErr bytes.Buffer
+		uErrRes := runBridgeWithOptions(context.Background(), bridgeOptions{
+			profile: "unauth",
+			scheme:  "http",
+			host:    uh,
+			port:    uport,
+			token:   "bad",
+			in:      strings.NewReader("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n"),
+			out:     &uOut,
+			errOut:  &uErr,
+		})
+		if uErrRes == nil || !strings.Contains(uErrRes.Error(), "401") {
+			t.Fatalf("iter %d: expected deterministic 401 error, got %v", i, uErrRes)
+		}
+	}
+
+	// Remote host parsing & no local spawn
+	rh, rScheme, rErr := parseConnectTarget("https://gw.example.com", false)
+	if rErr != nil || rh != "gw.example.com" || rScheme != "https" {
+		t.Fatalf("parseConnectTarget = (%q, %q, %v)", rh, rScheme, rErr)
+	}
+	var cOut, cErr bytes.Buffer
+	if code := runCLI([]string{"connect", "--host", "192.0.2.10", "--port", "19410"}, strings.NewReader(""), &cOut, &cErr); code != 1 {
+		t.Fatalf("expected unreachable remote host to exit 1 without spawning, got %d", code)
+	}
+}
+
+func TestConnect_RejectsUnspecifiedBindHostAndIsolatesRemoteKeystore(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tmpHome)
+	t.Setenv("AGENT_API_KEY", "")
+
+	// Populate local keystore with both profile-specific and wildcard keys
+	keysPath := filepath.Join(tmpHome, "keys", "api_keys.json")
+	ks, err := auth.NewFileKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("new file key store: %v", err)
+	}
+	if _, _, err := ks.GenerateKey("global", auth.DefaultIngressRole, "*"); err != nil {
+		t.Fatalf("gen wildcard key: %v", err)
+	}
+	if _, _, err := ks.GenerateKey("cursor", auth.DefaultIngressRole, "cursor"); err != nil {
+		t.Fatalf("gen cursor key: %v", err)
+	}
+
+	for _, badHost := range []string{"0.0.0.0", "::", "[::]", "http://0.0.0.0", "https://[::]"} {
+		if _, _, err := parseConnectTarget(badHost, false); err == nil {
+			t.Errorf("parseConnectTarget(%q) succeeded, expected error rejecting unspecified bind address", badHost)
+		}
+	}
+
+	// Remote host must NEVER receive local workstation keys when AGENT_API_KEY and --token are unset
+	for _, remoteHost := range []string{"gateway.example.com", "10.0.0.5", "0.0.0.0", "::"} {
+		tok, err := resolveActiveToken("cursor", remoteHost)
+		if err == nil || tok != "" {
+			t.Fatalf("resolveActiveToken(%q) = (%q, %v), expected failure without leaking local key", remoteHost, tok, err)
+		}
+	}
+}
+
+func TestRunBridge_RejectsOversizedSSEFrame(t *testing.T) {
+	t.Parallel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sse/big" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /message?sessionId=s1\n\n")
+			flusher.Flush()
+			// Stream > 10 MiB without completing the event
+			chunk := "data: " + strings.Repeat("a", 64*1024) + "\n"
+			for i := 0; i < (maxSSEEventBytes/(64*1024))+4; i++ {
+				if _, err := fmt.Fprint(w, chunk); err != nil {
+					return
+				}
+			}
+			fmt.Fprint(w, "\n")
+			flusher.Flush()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var out, errOut bytes.Buffer
+	err := runBridgeWithOptions(ctx, bridgeOptions{
+		profile: "big",
+		scheme:  "http",
+		host:    h,
+		port:    port,
+		token:   "tok",
+		in:      pr,
+		out:     &out,
+		errOut:  &errOut,
+	})
+	if err == nil || !strings.Contains(err.Error(), errSSEFrameTooLarge.Error()) {
+		t.Fatalf("expected oversized SSE frame error %q, got %v", errSSEFrameTooLarge, err)
 	}
 }

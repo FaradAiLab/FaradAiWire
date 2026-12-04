@@ -21,11 +21,11 @@ faradaiwire doctor [--config <path>]
 
 | Check Category | Validation Logic |
 | :--- | :--- |
-| **Configuration** | Discovers or loads `config.yaml` via `--config`, parsing YAML and validating DLP regex rules. |
-| **Ingress Port (`19410`)** | Probes the configured ingress host/port (normalizing `0.0.0.0`/`::` to loopback) to report `Available` or `In use / active`. |
-| **Admin Port (`19415`)** | Probes the configured admin host/port to report `Available` or `In use / active`. |
-| **Storage (`$FARADAI_WIRE_HOME`)** | Tests write permissions against `config.DefaultFaradAiWireDir()` (`$FARADAI_WIRE_HOME` / `~/.faradaiwire`), supporting read-only mounted config files (`:ro`). |
-| **AI Guard Catalog & Endpoint** | When Admin `:19415` is active, queries `GET /admin/guards/models` over HTTP/HTTPS using the `--config`-scoped Admin token; when offline, reads existing `wire.duckdb` (skipping cleanly if uninitialized) and probes configured custom/Docker (`:8088`)/Ollama (`:11434`) endpoints. |
+| **Configuration** | Discovers `./config.yaml` → `$FARADAI_WIRE_HOME/config.yaml` (or loads `--config`) without creating files on disk; fails closed on invalid explicit `--config`. |
+| **Ingress Port (`19410`)** | Probes the configured ingress host/port (`/health`) to report `Available`, `Active (FaradAiWire)`, or `Port conflict` (foreign process). |
+| **Admin Port (`19415`)** | Probes the configured admin host/port (`/admin/readyz`) over HTTP/HTTPS to verify FaradAiWire vs foreign listeners. |
+| **Storage (`$FARADAI_WIRE_HOME`)** | Non-destructively checks write permissions across all configured `--config` data directories (`telemetry.db_path`, `agents_dir`, `protocols_dir`, `audit_log.path`, `security.api_keys_path`) without creating directories or probe files. |
+| **AI Guard Catalog & Endpoint** | Honors `filters.guard.enabled: false` (reports `DISABLED`). When enabled and Admin is active, queries `GET /admin/guards/models` using the `--config`-scoped Admin token and TLS cert; when offline, reads existing `wire.duckdb` read-only (`?access_mode=read_only`) and probes configured custom/Docker (`:8088`)/Ollama (`:11434`) endpoints. |
 
 ---
 
@@ -46,4 +46,4 @@ FaradAiWire Diagnostic Report (Doctor)
 ```
 
 > [!NOTE]
-> An already active gateway port (`In use / active`) or an offline/uninitialized AI Guard catalog exits with code `0` so `doctor` works cleanly against live daemons and fresh installations. Configuration parse failures or unwritable data directories exit with code `1`.
+> An active FaradAiWire gateway port or an uninitialized `wire.duckdb` on a fresh installation exits with code `0`. Configuration parse failures, invalid/colliding ports, foreign port conflicts, missing TLS files, unavailable catalogs, or unwritable data directories exit with code `1`.

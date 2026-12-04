@@ -181,3 +181,44 @@ func TestProtocol_HydrateMaskedSecrets_RoundTrip(t *testing.T) {
 		t.Fatalf("unexpected Headers after hydration: %v", masked.Headers)
 	}
 }
+
+func TestRedactURLCredentials(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "userinfo credentials",
+			raw:  "https://alice:supersecret@mcp.example.com/sse",
+			want: "https://alice:xxxxx@mcp.example.com/sse",
+		},
+		{
+			name: "sensitive query parameters redacted",
+			raw:  "https://mcp.example.com/sse?api_key=sk_live_123&mode=sse&token=tok_abc",
+			want: "https://mcp.example.com/sse?api_key=%5BREDACTED%5D&mode=sse&token=%5BREDACTED%5D",
+		},
+		{
+			name: "combined userinfo and sig query param",
+			raw:  "https://user:pw@mcp.example.com/hook?access_token=xyz&sig=deadbeef",
+			want: "https://user:xxxxx@mcp.example.com/hook?access_token=%5BREDACTED%5D&sig=%5BREDACTED%5D",
+		},
+		{
+			name: "benign url preserved unchanged",
+			raw:  "https://mcp.example.com/sse?version=2&profile=default",
+			want: "https://mcp.example.com/sse?version=2&profile=default",
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := RedactURLCredentials(tc.raw); got != tc.want {
+				t.Fatalf("RedactURLCredentials(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

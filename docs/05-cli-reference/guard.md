@@ -13,7 +13,11 @@ The `guard` command manages the 6 curated semantic security guard models in Fara
 
 ```bash
 faradaiwire guard <subcommand> [arguments] [--config <path>]
+faradaiwire guard [--config <path>] <subcommand> [arguments]
 ```
+
+> [!NOTE]
+> `guard list` and `guard status` are strictly zero-write: when the gateway is offline, they read existing DuckDB catalogs in read-only mode (or fall back to the built-in catalog metadata) without creating `config.yaml` or `wire.duckdb`. Explicit missing/invalid `--config` fails closed with exit code `1`.
 
 ---
 

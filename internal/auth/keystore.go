@@ -307,6 +307,12 @@ func (f *FileKeyStore) syncLastUsedLocked() {
 
 // Save writes the current key state atomically to disk with 0600 permissions.
 func (f *FileKeyStore) Save() error {
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -328,6 +334,12 @@ func (f *FileKeyStore) FlushDirty() error {
 		return nil
 	}
 
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -344,6 +356,15 @@ func (f *FileKeyStore) FlushDirty() error {
 
 	f.dirty.Store(false)
 	return nil
+}
+
+// lockFile acquires the inter-process file lock independently of f.mu so external
+// lock waits never block concurrent in-process ValidateKey RLock readers.
+func (f *FileKeyStore) lockFile() (func(), error) {
+	if f.filePath == "" {
+		return func() {}, nil
+	}
+	return acquireKeystoreFileLock(f.filePath)
 }
 
 // Close flushes any pending keystore writes to disk.
@@ -375,9 +396,31 @@ func (f *FileKeyStore) saveLocked() error {
 		return fmt.Errorf("failed to marshal keystore payload: %w", err)
 	}
 
-	tmpFile := fmt.Sprintf("%s.tmp.%d", f.filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(f.filePath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary keystore file: %w", err)
+	}
+	tmpFile := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpFile)
+	}
+
+	if err := tmp.Chmod(0600); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("failed to chmod temporary keystore file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanupTmp()
 		return fmt.Errorf("failed to write temporary keystore file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("failed to sync temporary keystore file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpFile)
+		return fmt.Errorf("failed to close temporary keystore file: %w", err)
 	}
 
 	if err := os.Rename(tmpFile, f.filePath); err != nil {
@@ -462,7 +505,15 @@ func (f *FileKeyStore) GenerateKey(name, role string, agentName ...string) (stri
 		return "", nil, err
 	}
 
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return "", nil, lockErr
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	_ = f.reloadIfChangedLocked()
 	f.syncLastUsedLocked()
 	f.keys[record.ID] = record
@@ -472,7 +523,6 @@ func (f *FileKeyStore) GenerateKey(name, role string, agentName ...string) (stri
 	} else {
 		delete(f.keys, record.ID)
 	}
-	f.mu.Unlock()
 
 	if err != nil {
 		return "", nil, err
@@ -496,7 +546,15 @@ func (f *FileKeyStore) RotateAdminKey(name string) (string, *StoredAPIKey, error
 		return "", nil, err
 	}
 
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return "", nil, fmt.Errorf("rotate admin key: %w", lockErr)
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	_ = f.reloadIfChangedLocked()
 	f.syncLastUsedLocked()
 
@@ -515,11 +573,9 @@ func (f *FileKeyStore) RotateAdminKey(name string) (string, *StoredAPIKey, error
 		for _, k := range revokedPrev {
 			k.Revoked = false
 		}
-		f.mu.Unlock()
 		return "", nil, fmt.Errorf("rotate admin key: %w", err)
 	}
 	f.dirty.Store(false)
-	f.mu.Unlock()
 
 	recCopy := *record
 	return rawToken, &recCopy, nil
@@ -617,6 +673,12 @@ func (f *FileKeyStore) validateCachedKey(rawToken string, shouldRecordUsage func
 
 // RevokeKey immediately invalidates an API key by ID.
 func (f *FileKeyStore) RevokeKey(id string) error {
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -628,8 +690,10 @@ func (f *FileKeyStore) RevokeKey(id string) error {
 
 	f.syncLastUsedLocked()
 
+	prevRevoked := k.Revoked
 	k.Revoked = true
 	if err := f.saveLocked(); err != nil {
+		k.Revoked = prevRevoked
 		return err
 	}
 	f.dirty.Store(false)
@@ -780,19 +844,29 @@ func (f *FileKeyStore) ImportKey(name, role, agentName, rawToken string) (*Store
 	}
 	record.initMemory()
 
+	unlockFile, lockErr := f.lockFile()
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockFile()
+
 	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	_ = f.reloadIfChangedLocked()
 	f.syncLastUsedLocked()
+	prevRec, hadPrev := f.keys[id]
 	f.keys[id] = record
 	err := f.saveLocked()
-	if err == nil {
-		f.dirty.Store(false)
-	}
-	f.mu.Unlock()
-
 	if err != nil {
+		if hadPrev {
+			f.keys[id] = prevRec
+		} else {
+			delete(f.keys, id)
+		}
 		return nil, err
 	}
+	f.dirty.Store(false)
 	recCopy := *record
 	return &recCopy, nil
 }

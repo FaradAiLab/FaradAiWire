@@ -42,16 +42,7 @@ type adoptOptions struct {
 	keysPath             string
 	dbPath               string
 	reloadClient         *http.Client
-}
-
-var adoptAdminHTTPClient = &http.Client{
-	Timeout:       1500 * time.Millisecond,
-	CheckRedirect: blockRedirects,
-}
-
-var adoptReloadHTTPClient = &http.Client{
-	Timeout:       5 * time.Second,
-	CheckRedirect: blockRedirects,
+	rollbackIncompatible []string
 }
 
 // executeAdopt discovers MCP servers across Antigravity, Claude Desktop, Cursor,
@@ -59,8 +50,15 @@ var adoptReloadHTTPClient = &http.Client{
 // imports them into FaradAiWire, backs up IDE configs, and mutates client configurations
 // to route traffic through the FaradAiWire gateway.
 func executeAdopt(opts adoptOptions, in io.Reader, out io.Writer) int {
+	return executeAdoptWithStreams(opts, in, out, out)
+}
+
+func executeAdoptWithStreams(opts adoptOptions, in io.Reader, out, errOut io.Writer) int {
 	if out == nil {
 		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
 	}
 	adapters := []mcpconfig.ClientAdapter{
 		mcpconfig.NewAntigravityAdapter(),
@@ -78,7 +76,7 @@ func executeAdopt(opts adoptOptions, in io.Reader, out io.Writer) int {
 		fmt.Fprintln(out, "[!] Warning: --workspace enabled; workspace-local ./.cursor/mcp.json may define commands controlled by this repository. Review all discovered commands carefully before confirming.")
 		adapters = append(adapters, mcpconfig.NewCursorWorkspaceAdapter())
 	}
-	return executeAdoptWithAdapters(opts, in, out, adapters)
+	return executeAdoptWithAdaptersAndErr(opts, in, out, errOut, adapters)
 }
 
 func profileNameForAdapter(a mcpconfig.ClientAdapter) string {
@@ -105,6 +103,10 @@ func parseServerFilter(raw string) map[string]struct{} {
 }
 
 func resolveAdoptProbeTimeout(explicit time.Duration, cfg *config.Config, dbPath string) time.Duration {
+	return resolveAdoptProbeTimeoutWithOptions(explicit, cfg, dbPath, "", false)
+}
+
+func resolveAdoptProbeTimeoutWithOptions(explicit time.Duration, cfg *config.Config, dbPath string, keysPath string, dryRun bool) time.Duration {
 	if explicit > 0 {
 		return explicit
 	}
@@ -114,12 +116,12 @@ func resolveAdoptProbeTimeout(explicit time.Duration, cfg *config.Config, dbPath
 	}
 
 	// 1. Query running gateway Admin API /admin/settings (loopback standalone admin port)
-	if timeout, ok := queryAdminProbeTimeout(cfg); ok {
+	if timeout, ok := queryAdminProbeTimeout(cfg, keysPath); ok {
 		return timeout
 	}
 
-	// 2. Fallback to offline DuckDB system_settings when gateway is stopped
-	if dbPath != "" {
+	// 2. Fallback to offline DuckDB system_settings when gateway is stopped (skip RW DuckDB during --dry-run)
+	if !dryRun && dbPath != "" {
 		if fi, statErr := os.Stat(dbPath); statErr == nil && !fi.IsDir() {
 			mgr, err := duckdb.NewManager(duckdb.Config{DBPath: dbPath})
 			if err == nil {
@@ -154,16 +156,12 @@ func adminScheme(cfg *config.Config) string {
 	return "http"
 }
 
-func resolveAdminBearerToken(allowLocalKeystore bool) string {
-	return resolveAdminBearerTokenForConfig(nil, allowLocalKeystore)
-}
-
 func resolveAdminBearerTokenForConfig(cfg *config.Config, allowLocalKeystore bool) string {
 	return resolveAdminBearerTokenWithKeysPath(cfg, allowLocalKeystore, "")
 }
 
 // attachAdminBearerAuth attaches the configured admin Bearer token to req only when
-// req targets a loopback host or uses an encrypted https:// scheme.
+// req targets a strict loopback host or uses an encrypted https:// scheme.
 func attachAdminBearerAuth(req *http.Request) {
 	attachAdminBearerAuthForConfig(req, nil)
 }
@@ -177,7 +175,7 @@ func attachAdminBearerAuthWithKeysPath(req *http.Request, cfg *config.Config, ke
 		return
 	}
 	useTLS := strings.EqualFold(req.URL.Scheme, "https")
-	isLoopback := isLoopbackHost(req.URL.Hostname())
+	isLoopback := isStrictLoopbackHost(req.URL.Hostname())
 	if !isLoopback && !useTLS {
 		return
 	}
@@ -194,7 +192,10 @@ func resolveAdminBearerTokenWithKeysPath(cfg *config.Config, allowLocalKeystore 
 		return ""
 	}
 	if cfg == nil {
-		cfg = loadConfigWithoutCreating("")
+		loaded, _, err := loadCLIReadOnlyConfig("")
+		if err == nil {
+			cfg = loaded
+		}
 	}
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -221,7 +222,7 @@ func triggerAdoptGatewayReload(cfg *config.Config, keysPath string, client *http
 		cfg = &config.Config{}
 	}
 	if client == nil {
-		client = adoptReloadHTTPClient
+		client = newAdminHTTPClient(cfg, 5*time.Second, true)
 	}
 	host := resolveAdminEndpointHost(cfg)
 	adminPort := cfg.GetAdminPort()
@@ -262,8 +263,8 @@ func resolveCustomAdoptDBPath(agentsDir string) string {
 	return canonicalDB
 }
 
-func queryAdminProbeTimeout(cfg *config.Config) (time.Duration, bool) {
-	if cfg == nil {
+func queryAdminProbeTimeout(cfg *config.Config, keysPath string) (time.Duration, bool) {
+	if cfg == nil || cfg.AdminDisabled {
 		return 0, false
 	}
 	host := resolveAdminEndpointHost(cfg)
@@ -277,8 +278,8 @@ func queryAdminProbeTimeout(cfg *config.Config) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	attachAdminBearerAuth(req)
-	resp, reqErr := adoptAdminHTTPClient.Do(req)
+	attachAdminBearerAuthWithKeysPath(req, cfg, keysPath)
+	resp, reqErr := newAdminHTTPClient(cfg, 1500*time.Millisecond, true).Do(req)
 	if reqErr != nil || resp == nil {
 		return 0, false
 	}
@@ -356,18 +357,25 @@ func rejectAdoptStdioDisabled(out io.Writer) int {
 }
 
 func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, adapters []mcpconfig.ClientAdapter) int {
+	return executeAdoptWithAdaptersAndErr(opts, in, out, out, adapters)
+}
+
+func executeAdoptWithAdaptersAndErr(opts adoptOptions, in io.Reader, out, errOut io.Writer, adapters []mcpconfig.ClientAdapter) int {
 	if in == nil {
 		in = os.Stdin
 	}
 	if out == nil {
 		out = os.Stdout
 	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	if opts.probeTimeout < 0 {
-		fmt.Fprintf(out, "Error: --probe-timeout cannot be negative (%v)\n", opts.probeTimeout)
+		fmt.Fprintf(errOut, "Error: --probe-timeout cannot be negative (%v)\n", opts.probeTimeout)
 		return 1
 	}
 	if !opts.rollback && !(&config.Config{}).IsStdioAllowed() {
-		return rejectAdoptStdioDisabled(out)
+		return rejectAdoptStdioDisabled(errOut)
 	}
 
 	defaultDataDir := config.DefaultFaradAiWireDir()
@@ -384,81 +392,38 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		opts.agentsDir = defaultAgentsDir
 	}
 
-	backupMgr, err := mcpconfig.NewBackupManager(opts.backupDir)
-	if err != nil {
-		fmt.Fprintf(out, "Error: Failed to initialize backup manager: %v\n", err)
-		return 1
-	}
-
 	// --- ROLLBACK WORKFLOW ---
 	if opts.rollback {
-		fmt.Fprintln(out, "\nFaradAiWire MCP Rollback")
-		fmt.Fprintln(out, "=======================")
-		restoredCount := 0
-		failedCount := 0
-
-		for _, adapter := range adapters {
-			clientID := adapter.ID()
-			cfgPath, err := adapter.ConfigPath()
-			if err != nil {
-				if backupMgr.HasBackup(clientID) {
-					fmt.Fprintf(out, "[!] Warning: Cannot resolve config path for %s: %v\n", adapter.DisplayName(), err)
-					failedCount++
-				}
-				continue
-			}
-
-			if backupMgr.HasBackupForConfig(clientID, cfgPath) {
-				if err := backupMgr.RestoreBackup(clientID, cfgPath); err != nil {
-					fmt.Fprintf(out, "[X] Failed to restore %s: %v\n", adapter.DisplayName(), err)
-					failedCount++
-				} else {
-					fmt.Fprintf(out, "[✓] Restored %s configuration from backup\n", adapter.DisplayName())
-					restoredCount++
-				}
-			}
-		}
-
-		if failedCount > 0 {
-			fmt.Fprintf(out, "\n[X] Rollback encountered %d error(s) (%d restored).\n", failedCount, restoredCount)
-			return 1
-		}
-		if restoredCount == 0 {
-			fmt.Fprintln(out, "No active client backups found to restore.")
-			return 0
-		}
-
-		fmt.Fprintln(out, "\n🎉 Rollback complete. Original client configurations have been restored.")
-		return 0
+		return executeAdoptRollback(opts, out, errOut, adapters)
 	}
 
-	// Load existing config without mutating disk when only scanning/dry-run
-	var cfg *config.Config
-	var cfgPathForLoad string
-	if strings.TrimSpace(opts.configPath) != "" {
-		cfgPathForLoad = opts.configPath
-	} else {
-		candidateCfg := filepath.Join(defaultDataDir, "config.yaml")
-		if _, statErr := os.Stat(candidateCfg); statErr == nil {
-			cfgPathForLoad = candidateCfg
-		}
-	}
-	if cfgPathForLoad != "" {
-		loaded, loadErr := config.NewYAMLConfigProvider(cfgPathForLoad).Load()
-		if loadErr != nil {
-			if strings.TrimSpace(opts.configPath) != "" {
-				fmt.Fprintf(out, "Error: Failed to load config file %q: %v\n", opts.configPath, loadErr)
-				return 1
-			}
+	// Load existing config fail-closed without mutating disk before creating any backup directories.
+	cfg, _, cfgErr := loadCLIReadOnlyConfig(opts.configPath)
+	if cfgErr != nil {
+		if strings.TrimSpace(opts.configPath) != "" {
+			fmt.Fprintf(errOut, "Error: Failed to load config file %q: %v\n", opts.configPath, cfgErr)
 		} else {
-			cfg = loaded
+			fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
 		}
+		return 1
 	}
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	if !opts.rollback && !cfg.IsStdioAllowed() {
-		return rejectAdoptStdioDisabled(out)
+	if !cfg.IsStdioAllowed() {
+		return rejectAdoptStdioDisabled(errOut)
+	}
+
+	var backupMgr *mcpconfig.BackupManager
+	if opts.dryRun {
+		backupMgr = mcpconfig.NewReadOnlyBackupManager(opts.backupDir)
+	} else {
+		var bmErr error
+		backupMgr, bmErr = mcpconfig.NewBackupManager(opts.backupDir)
+		if bmErr != nil {
+			fmt.Fprintf(out, "Error: Failed to initialize backup manager: %v\n", bmErr)
+			return 1
+		}
 	}
 
 	if !opts.protocolsDirExplicit && (opts.protocolsDir == "" || filepath.Clean(opts.protocolsDir) == filepath.Clean(defaultProtocolsDir)) {
@@ -510,6 +475,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 
 	var candidates []clientCandidate
 	totalServers := 0
+	rawDiscoveredCount := 0
 	hasRemoteURLs := false
 	blockedURLCount := 0
 
@@ -523,6 +489,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 			fmt.Fprintf(out, "[!] Warning: Error reading %s config: %v\n", adapter.DisplayName(), err)
 			continue
 		}
+		rawDiscoveredCount += len(servers)
 
 		targetProfile := profileNameForAdapter(adapter)
 		boundFromConfig := false
@@ -572,7 +539,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		}
 	}
 
-	if blockedURLCount > 0 && !opts.dryRun {
+	if blockedURLCount > 0 {
 		fmt.Fprintf(out, "\n[X] Adoption aborted: %d discovered remote MCP URL(s) violated SSRF safety policy.\n", blockedURLCount)
 		return 1
 	}
@@ -585,6 +552,10 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 	}
 
 	if totalServers == 0 {
+		if serverFilter != nil && rawDiscoveredCount > 0 {
+			fmt.Fprintf(out, "\nNo discovered MCP servers matched --servers filter (%q).\n", opts.servers)
+			return 0
+		}
 		pendingLegacy := mcpconfig.CountPendingLegacyProtocolIDs(mcpconfig.MigrateOptions{
 			ProtocolsDir: opts.protocolsDir,
 			AgentsDir:    opts.agentsDir,
@@ -635,7 +606,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		return 0
 	}
 
-	probeTimeout := resolveAdoptProbeTimeout(opts.probeTimeout, cfg, dbPath)
+	probeTimeout := resolveAdoptProbeTimeoutWithOptions(opts.probeTimeout, cfg, dbPath, keysPath, opts.dryRun)
 	presets := protocol.GetPresets()
 
 	fmt.Fprintf(out, "\nDiscovered %d MCP server(s) across %d client(s) (probe timeout: %s):\n", totalServers, len(candidates), probeTimeout)
@@ -656,7 +627,7 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 
 			fmt.Fprintf(out, "  [%d] %s (%s)\n", counter, s.Name, typeLabel)
 			if s.Command != "" {
-				fmt.Fprintf(out, "      ↳ Command : %s %s\n", s.Command, strings.Join(s.Args, " "))
+				fmt.Fprintf(out, "      ↳ Command : %s %s\n", s.Command, redactCLIArgs(s.Args))
 			} else if s.URL != "" {
 				fmt.Fprintf(out, "      ↳ URL     : %s\n", protocol.RedactURLCredentials(s.URL))
 			}
@@ -850,15 +821,27 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 			fmt.Fprintf(out, "[✓] Provisioned scoped local API key (%s...) for profile '%s'\n", keyPrefix, c.profile)
 		}
 
-		// 7. Mutate client IDE config to connect via FaradAiWire
+		// 7. Mutate client IDE config to connect via FaradAiWire (capture pre-run snapshot for re-adoption safety)
 		serverNames := make([]string, 0, len(c.servers))
 		for _, s := range c.servers {
 			serverNames = append(serverNames, s.Name)
 		}
 
+		preRunData, preRunReadErr := os.ReadFile(cfgPath)
+		preRunMode := os.FileMode(0600)
+		if info, statErr := os.Stat(cfgPath); statErr == nil {
+			preRunMode = info.Mode().Perm()
+		}
+
 		if err := c.adapter.ApplyGatewayConfig(c.profile, serverNames); err != nil {
-			fmt.Fprintf(out, "[X] Failed to update %s config: %v (Restoring backup...)\n", c.adapter.DisplayName(), err)
-			_ = backupMgr.RestoreBackup(c.adapter.ID(), cfgPath)
+			fmt.Fprintf(out, "[X] Failed to update %s config: %v (Restoring pre-run snapshot...)\n", c.adapter.DisplayName(), err)
+			if preRunReadErr == nil {
+				if wErr := atomicWriteSnapshotFile(cfgPath, preRunData, preRunMode); wErr != nil {
+					fmt.Fprintf(errOut, "[X] Warning: failed to restore pre-run %s config: %v\n", c.adapter.DisplayName(), wErr)
+				}
+			} else if rErr := backupMgr.RestoreBackup(c.adapter.ID(), cfgPath); rErr != nil {
+				fmt.Fprintf(errOut, "[X] Warning: failed to restore backup for %s: %v\n", c.adapter.DisplayName(), rErr)
+			}
 			failedCount++
 			continue
 		}
@@ -866,17 +849,17 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 		succeededCount++
 	}
 
-	if failedCount > 0 || succeededCount == 0 {
-		fmt.Fprintf(out, "\n[X] Adoption finished with errors (%d succeeded, %d failed).\n", succeededCount, failedCount)
-		return 1
-	}
-
-	if usingConfiguredGatewayDirs && !cfg.AdminDisabled {
+	if succeededCount > 0 && usingConfiguredGatewayDirs && !cfg.AdminDisabled {
 		if reloadErr := triggerAdoptGatewayReload(cfg, keysPath, opts.reloadClient); reloadErr != nil {
 			fmt.Fprintf(out, "[!] Notice: Could not notify running gateway to reload (%v); changes will apply on next reload or restart.\n", reloadErr)
 		} else {
 			fmt.Fprintln(out, "[✓] Reloaded running FaradAiWire gateway to apply updated Security Profile(s)")
 		}
+	}
+
+	if failedCount > 0 || succeededCount == 0 {
+		fmt.Fprintf(out, "\n[X] Adoption finished with errors (%d succeeded, %d failed).\n", succeededCount, failedCount)
+		return 1
 	}
 
 	fmt.Fprintln(out, "\n🎉 FaradAiWire adoption completed successfully!")
@@ -885,8 +868,134 @@ func executeAdoptWithAdapters(opts adoptOptions, in io.Reader, out io.Writer, ad
 	adminEndpoint := fmt.Sprintf("%s://%s", adminScheme(cfg), net.JoinHostPort(resolveAdminEndpointHost(cfg), strconv.Itoa(cfg.GetAdminPort())))
 	fmt.Fprintf(out, "  • View live traffic and audit logs : faradaiwire run (then open %s)\n", adminEndpoint)
 	fmt.Fprintln(out, "  • Active IDE sessions              : Refresh or reconnect MCP in your IDE to see newly added tools")
-	fmt.Fprintln(out, "  • Revert back to original configs  : faradaiwire adopt --rollback")
+	fmt.Fprintf(out, "  • Revert back to original configs  : faradaiwire adopt --rollback\n")
 	return 0
+}
+
+func executeAdoptRollback(opts adoptOptions, out, errOut io.Writer, adapters []mcpconfig.ClientAdapter) int {
+	if strings.TrimSpace(opts.configPath) != "" {
+		if _, _, cfgErr := loadCLIReadOnlyConfig(opts.configPath); cfgErr != nil {
+			fmt.Fprintf(errOut, "Error: Failed to load config: %v\n", cfgErr)
+			return 1
+		}
+	}
+
+	var incompatible []string
+	incompatible = append(incompatible, opts.rollbackIncompatible...)
+	if len(incompatible) == 0 {
+		if strings.TrimSpace(opts.servers) != "" {
+			incompatible = append(incompatible, "--servers")
+		}
+		if opts.probeTimeout > 0 {
+			incompatible = append(incompatible, "--probe-timeout")
+		}
+		if opts.protocolsDirExplicit {
+			incompatible = append(incompatible, "--protocols-dir")
+		}
+		if opts.agentsDirExplicit {
+			incompatible = append(incompatible, "--agents-dir")
+		}
+		if opts.workspace {
+			incompatible = append(incompatible, "--workspace")
+		}
+	}
+	if len(incompatible) > 0 {
+		fmt.Fprintf(errOut, "Error: --rollback cannot be combined with %s\n", strings.Join(incompatible, ", "))
+		return 1
+	}
+
+	var backupMgr *mcpconfig.BackupManager
+	if opts.dryRun {
+		backupMgr = mcpconfig.NewReadOnlyBackupManager(opts.backupDir)
+		fmt.Fprintln(out, "\nFaradAiWire MCP Rollback (Dry Run)")
+		fmt.Fprintln(out, "=================================")
+	} else {
+		var bmErr error
+		backupMgr, bmErr = mcpconfig.NewBackupManager(opts.backupDir)
+		if bmErr != nil {
+			fmt.Fprintf(errOut, "Error: Failed to initialize backup manager: %v\n", bmErr)
+			return 1
+		}
+		fmt.Fprintln(out, "\nFaradAiWire MCP Rollback")
+		fmt.Fprintln(out, "=======================")
+	}
+
+	restoredCount := 0
+	failedCount := 0
+
+	for _, adapter := range adapters {
+		clientID := adapter.ID()
+		cfgPath, err := adapter.ConfigPath()
+		if err != nil {
+			if backupMgr.HasBackup(clientID) {
+				fmt.Fprintf(errOut, "[!] Warning: Cannot resolve config path for %s: %v\n", adapter.DisplayName(), err)
+				failedCount++
+			}
+			continue
+		}
+
+		if backupMgr.HasBackupForConfig(clientID, cfgPath) {
+			if opts.dryRun {
+				fmt.Fprintf(out, "[DRY-RUN] Would restore %s configuration (%s) from backup %s\n",
+					adapter.DisplayName(), cfgPath, backupMgr.BackupPathForConfig(clientID, cfgPath))
+				restoredCount++
+				continue
+			}
+			if err := backupMgr.RestoreBackup(clientID, cfgPath); err != nil {
+				fmt.Fprintf(errOut, "[X] Failed to restore %s: %v\n", adapter.DisplayName(), err)
+				failedCount++
+			} else {
+				fmt.Fprintf(out, "[✓] Restored %s configuration from backup\n", adapter.DisplayName())
+				restoredCount++
+			}
+		}
+	}
+
+	if failedCount > 0 {
+		fmt.Fprintf(errOut, "\n[X] Rollback encountered %d error(s) (%d restored).\n", failedCount, restoredCount)
+		return 1
+	}
+	if restoredCount == 0 {
+		fmt.Fprintln(out, "No active client backups found to restore.")
+		return 0
+	}
+
+	if opts.dryRun {
+		fmt.Fprintln(out, "\n[DRY-RUN] No files were modified on disk.")
+		return 0
+	}
+	fmt.Fprintln(out, "\n🎉 Rollback complete. Original client configurations have been restored.")
+	return 0
+}
+
+func atomicWriteSnapshotFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".rollback-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 // openAdoptDuckDBStores opens a single DuckDB connection pool shared by schema and policy stores
@@ -914,4 +1023,80 @@ func openAdoptDuckDBStores(dbPath string, onlyIfExists bool) (schema.Store, poli
 		return nil, nil, noop, mErr
 	}
 	return ss, ps, func() { _ = mgr.Close() }, nil
+}
+
+// redactCLIArgs masks secret values in stdio MCP command arguments before stdout display.
+func redactCLIArgs(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	redacted := make([]string, len(args))
+	maskNext := false
+	for i, arg := range args {
+		if maskNext {
+			redacted[i] = "[REDACTED]"
+			maskNext = false
+			continue
+		}
+		if strings.Contains(arg, "://") {
+			redacted[i] = protocol.RedactURLCredentials(arg)
+			continue
+		}
+		lower := strings.ToLower(arg)
+		if isSecretFlagName(lower) {
+			redacted[i] = arg
+			maskNext = true
+			continue
+		}
+		if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 {
+			key := strings.ToLower(arg[:eqIdx])
+			if isSecretFlagName(key) || isSecretEnvKey(key) {
+				redacted[i] = arg[:eqIdx+1] + "[REDACTED]"
+				continue
+			}
+		}
+		if containsSensitiveHeader(lower) {
+			if colonIdx := strings.IndexByte(arg, ':'); colonIdx > 0 {
+				redacted[i] = arg[:colonIdx+1] + " [REDACTED]"
+				continue
+			}
+			redacted[i] = "[REDACTED]"
+			continue
+		}
+		redacted[i] = arg
+	}
+	return strings.Join(redacted, " ")
+}
+
+func isSecretFlagName(flagLower string) bool {
+	if !strings.HasPrefix(flagLower, "-") {
+		return false
+	}
+	trimmed := strings.TrimLeft(flagLower, "-")
+	if trimmed == "" || strings.ContainsAny(trimmed, ": ") {
+		return false
+	}
+	switch trimmed {
+	case "api-key", "apikey", "token", "secret", "password", "passwd", "pass", "auth", "bearer", "client-secret", "access-token", "key":
+		return true
+	}
+	normalized := strings.ReplaceAll(trimmed, "-", "_")
+	return isSecretEnvKey(normalized) || strings.HasSuffix(normalized, "_key")
+}
+
+func isSecretEnvKey(keyLower string) bool {
+	return strings.Contains(keyLower, "secret") ||
+		strings.Contains(keyLower, "token") ||
+		strings.Contains(keyLower, "password") ||
+		strings.Contains(keyLower, "passwd") ||
+		strings.Contains(keyLower, "api_key") ||
+		strings.Contains(keyLower, "apikey") ||
+		strings.Contains(keyLower, "credential") ||
+		strings.Contains(keyLower, "auth")
+}
+
+func containsSensitiveHeader(argLower string) bool {
+	return strings.Contains(argLower, "authorization:") ||
+		strings.Contains(argLower, "bearer ") ||
+		strings.Contains(argLower, "x-api-key:")
 }

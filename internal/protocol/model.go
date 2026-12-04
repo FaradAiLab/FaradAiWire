@@ -173,15 +173,59 @@ func (p *Protocol) MaskSecrets() *Protocol {
 	return &clone
 }
 
-// RedactURLCredentials strips embedded userinfo credentials from URL strings.
+// RedactURLCredentials strips embedded userinfo credentials and sensitive query parameters from URL strings.
 func RedactURLCredentials(raw string) string {
 	if !strings.Contains(raw, "://") {
 		return raw
 	}
-	if parsed, err := url.Parse(raw); err == nil && parsed.User != nil {
-		return parsed.Redacted()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
 	}
-	return raw
+	changed := parsed.User != nil
+	if parsed.RawQuery != "" {
+		q := parsed.Query()
+		queryChanged := false
+		for k, vals := range q {
+			if isSecretURLQueryParam(k) {
+				for i := range vals {
+					vals[i] = "[REDACTED]"
+				}
+				q[k] = vals
+				queryChanged = true
+			}
+		}
+		if queryChanged {
+			parsed.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return parsed.Redacted()
+}
+
+func isSecretURLQueryParam(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "" {
+		return false
+	}
+	switch lower {
+	case "key", "sig", "signature":
+		return true
+	}
+	return strings.Contains(lower, "token") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "password") ||
+		strings.Contains(lower, "passwd") ||
+		strings.Contains(lower, "api_key") ||
+		strings.Contains(lower, "apikey") ||
+		strings.Contains(lower, "api-key") ||
+		strings.Contains(lower, "credential") ||
+		strings.Contains(lower, "auth") ||
+		strings.HasSuffix(lower, "_key") ||
+		strings.HasSuffix(lower, "-key")
 }
 
 func isSingleEnvPlaceholder(val string) bool {

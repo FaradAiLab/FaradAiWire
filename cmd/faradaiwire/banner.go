@@ -16,9 +16,14 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/guardprobe"
 )
 
+func isEnvTruthy(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
 // isInteractiveTerminal returns true if stdout is an interactive character device and not a CI pipeline.
 func isInteractiveTerminal() bool {
-	if os.Getenv("CI") == "true" || os.Getenv("FARADAI_WIRE_NO_BANNER") == "true" {
+	if isEnvTruthy("CI") || isEnvTruthy("FARADAI_WIRE_NO_BANNER") {
 		return false
 	}
 	fi, err := os.Stdout.Stat()
@@ -65,15 +70,16 @@ func printStartupBanner(cfg *config.Config, out io.Writer) {
 	fmt.Fprintln(out, "└── Security Engine :")
 
 	// DLP & Secrets
-	dlpStatus := statusTag(cfg.Filters.DLP.Enabled)
+	dlpEnabled := cfg != nil && cfg.Filters.DLP.Enabled
+	dlpStatus := statusTag(dlpEnabled)
 	fmt.Fprintf(out, "    ├── DLP & Secrets Redaction  : %s\n", dlpStatus)
 
 	// Loop & Rate
-	loopOrRate := cfg.Filters.LoopProtection.Enabled || cfg.Filters.RateLimiting.Enabled
+	loopOrRate := cfg != nil && (cfg.Filters.LoopProtection.Enabled || cfg.Filters.RateLimiting.Enabled)
 	fmt.Fprintf(out, "    ├── Loop & Rate Protection   : %s\n", statusTag(loopOrRate))
 
 	// AI Guard Discovery Hint
-	if !cfg.Filters.Guard.Enabled {
+	if cfg == nil || !cfg.Filters.Guard.Enabled {
 		fmt.Fprintln(out, "    └── AI Guard                 : [DISABLED]")
 		fmt.Fprintln(out)
 		return
@@ -94,7 +100,7 @@ func printStartupBanner(cfg *config.Config, out io.Writer) {
 	dbPath := cfg.GetTelemetryDBPath()
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer dbCancel()
-	models, _ := fetchModelsFromDuckDB(dbCtx, dbPath)
+	models, _ := fetchModelsFromDuckDBReadOnly(dbCtx, dbPath)
 	var activeGuardModel *guard.Model
 	for _, m := range models {
 		if m.IsActive {
