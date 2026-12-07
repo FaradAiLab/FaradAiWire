@@ -556,3 +556,97 @@ func TestStdioProxy_StopDuringDial(t *testing.T) {
 		}
 	}
 }
+
+type stdioSessionSpyDialer struct {
+	mu           sync.Mutex
+	sessionIDs   []string
+	failFirst    bool
+	dialCalls    int
+	lastExitCh   chan struct{}
+}
+
+func (d *stdioSessionSpyDialer) Dial(ctx context.Context, proto agent.ProtocolConfig, eventCh chan<- session.SSEEvent, clientSessionID string, headers http.Header) *session.UpstreamSession {
+	d.mu.Lock()
+	d.dialCalls++
+	call := d.dialCalls
+	d.sessionIDs = append(d.sessionIDs, clientSessionID)
+	d.mu.Unlock()
+
+	if d.failFirst && call == 1 {
+		return nil
+	}
+	return session.NewStdioDialer().Dial(ctx, proto, eventCh, clientSessionID, headers)
+}
+
+type stdioCtxCaptureFilter struct {
+	mu       sync.Mutex
+	sessions []string
+	traces   []string
+}
+
+func (f *stdioCtxCaptureFilter) Name() string { return "stdio-ctx-capture" }
+
+func (f *stdioCtxCaptureFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.Request, *mcp.Error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sid, _ := ctx.Value(filter.SessionIDContextKey).(string)
+	tr, _ := ctx.Value(filter.TraceIDContextKey).(string)
+	f.sessions = append(f.sessions, sid)
+	f.traces = append(f.traces, tr)
+	return req, nil
+}
+
+func TestStdioProxy_PerInstanceSessionID_AutoRestartAndNotifications(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "normal")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	pipe := filter.NewPipeline(nil)
+	capFilter := &stdioCtxCaptureFilter{}
+	pipe.SetFilters([]filter.NamedFilter{capFilter})
+
+	spy := &stdioSessionSpyDialer{failFirst: true}
+	p := NewStdioProxyWithIO(os.Args[0], []string{"-test.run=TestHelperProcess", "--"}, true, pipe, inR, outW, spy)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- p.Start(ctx)
+	}()
+
+	// Send notification + request with params._meta.trace_id
+	_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"))
+	_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","id":"std-1","method":"tools/call","params":{"name":"echo","_meta":{"trace_id":"stdio-meta-tr-9"}}}` + "\n"))
+
+	sc := bufio.NewScanner(outR)
+	if !sc.Scan() {
+		t.Fatalf("expected response line from StdioProxy, err=%v", sc.Err())
+	}
+	_ = inW.Close()
+	<-doneCh
+
+	spy.mu.Lock()
+	sids := append([]string(nil), spy.sessionIDs...)
+	spy.mu.Unlock()
+	if len(sids) < 2 {
+		t.Fatalf("expected >=2 dial attempts across autoRestart, got %d (%v)", len(sids), sids)
+	}
+	if !strings.HasPrefix(sids[0], "stdio_") || !session.ValidateSessionID(sids[0]) {
+		t.Fatalf("expected stdio_<24-hex> session ID, got %q", sids[0])
+	}
+	if sids[0] != sids[1] {
+		t.Fatalf("expected autoRestart to preserve session ID: %q != %q", sids[0], sids[1])
+	}
+
+	capFilter.mu.Lock()
+	defer capFilter.mu.Unlock()
+	if len(capFilter.sessions) != 2 || capFilter.sessions[0] != sids[0] || capFilter.sessions[1] != sids[0] {
+		t.Fatalf("expected notification & request to share %q, got %v", sids[0], capFilter.sessions)
+	}
+	if capFilter.traces[1] != "stdio-meta-tr-9" {
+		t.Fatalf("expected params._meta trace 'stdio-meta-tr-9', got %q", capFilter.traces[1])
+	}
+}

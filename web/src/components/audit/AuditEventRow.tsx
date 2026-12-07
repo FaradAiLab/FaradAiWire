@@ -12,6 +12,7 @@ interface AuditEventRowProps {
   copiedTrace: boolean
   onSelect: (rowKey: string, event: AuditEvent) => void
   onCopyTrace: (traceId: string, rowKey: string) => void
+  onFilterSession?: (sessionId: string) => void
 }
 
 export const AuditEventRow: React.FC<AuditEventRowProps> = ({
@@ -21,6 +22,7 @@ export const AuditEventRow: React.FC<AuditEventRowProps> = ({
   copiedTrace,
   onSelect,
   onCopyTrace,
+  onFilterSession,
 }) => {
   const style = getVerdictStyle(event.decision || '')
   const Icon = style.icon
@@ -122,27 +124,40 @@ export const AuditEventRow: React.FC<AuditEventRowProps> = ({
         </div>
       </button>
 
-      {event.trace_id && (
-        <div className="flex items-center pr-2 border-l border-subtle/60">
-          <button
-            type="button"
-            aria-label={`Copy trace ID ${event.trace_id}`}
-            title={`Copy Trace ID: ${event.trace_id}`}
-            onClick={() => onCopyTrace(event.trace_id || '', rowKey)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono text-secondary hover:text-primary hover:bg-surface border border-transparent hover:border-subtle transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-          >
-            {copiedTrace ? (
-              <>
-                <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                <span className="text-emerald-700 dark:text-emerald-300 font-semibold">Copied</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3 h-3 text-muted" />
-                <span>#{event.trace_id.substring(0, 8)}</span>
-              </>
-            )}
-          </button>
+      {(event.session_id || event.trace_id) && (
+        <div className="flex items-center gap-1 pr-2 border-l border-subtle/60 shrink-0">
+          {event.session_id && onFilterSession && (
+            <button
+              type="button"
+              aria-label={`Filter invocations by session ${event.session_id}`}
+              title={`Filter by session: ${event.session_id}`}
+              onClick={() => onFilterSession(event.session_id!)}
+              className="inline-flex items-center px-1.5 py-1 rounded-md text-[11px] font-mono text-sky-800 dark:text-cyan-300 bg-sky-50/80 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/60 border border-sky-200/80 dark:border-sky-800/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+            >
+              <span>{event.session_id.length > 12 ? `${event.session_id.slice(0, 12)}…` : event.session_id}</span>
+            </button>
+          )}
+          {event.trace_id && (
+            <button
+              type="button"
+              aria-label={`Copy trace ID ${event.trace_id}`}
+              title={`Copy Trace ID: ${event.trace_id}`}
+              onClick={() => onCopyTrace(event.trace_id || '', rowKey)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono text-secondary hover:text-primary hover:bg-surface border border-transparent hover:border-subtle transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+            >
+              {copiedTrace ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                  <span className="text-emerald-700 dark:text-emerald-300 font-semibold">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3 text-muted" />
+                  <span>#{event.trace_id.substring(0, 8)}</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       )}
     </div>

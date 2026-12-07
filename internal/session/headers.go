@@ -18,6 +18,7 @@ var IngressHeadersBlocklist = map[string]bool{
 	"x-signature":             true,
 	"x-timestamp":             true,
 	"x-farad-agent":           true,
+	"mcp-session-id":          true,
 }
 
 // IsBlockedIngressHeader determines whether an HTTP header should be stripped

@@ -13,6 +13,7 @@ import {
   computeFallbackSummary,
   filterEventsClientSide,
   mergeAuditBatchDesc,
+  mergeFilteredAuditBatchDesc,
 } from './streamLogic.ts'
 
 export interface UseAuditStreamOptions {
@@ -34,6 +35,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
 
   const [filterText, setFilterText] = useState('')
   const [matchedRuleFilter, setMatchedRuleFilter] = useState('')
+  const [sessionIdFilter, setSessionIdFilter] = useState('')
   const [sinceInput, setSinceInput] = useState('')
   const [untilInput, setUntilInput] = useState('')
   const [selectedVerdict, setSelectedVerdict] = useState<string>('ALL')
@@ -52,6 +54,10 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   const liveFollowRef = useRef(liveFollow)
   const loadedDetailIdsRef = useRef(loadedDetailIds)
   const detailLoadingIdsRef = useRef(detailLoadingIds)
+  const filterTextRef = useRef(filterText)
+  const matchedRuleFilterRef = useRef(matchedRuleFilter)
+  const sessionIdFilterRef = useRef(sessionIdFilter)
+  const selectedVerdictRef = useRef(selectedVerdict)
 
   eventsRef.current = events
   pendingEventsRef.current = pendingEvents
@@ -59,6 +65,10 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   liveFollowRef.current = liveFollow
   loadedDetailIdsRef.current = loadedDetailIds
   detailLoadingIdsRef.current = detailLoadingIds
+  filterTextRef.current = filterText
+  matchedRuleFilterRef.current = matchedRuleFilter
+  sessionIdFilterRef.current = sessionIdFilter
+  selectedVerdictRef.current = selectedVerdict
 
   const isHistoricalMode = useMemo(() => {
     return offset > 0 || Boolean(sinceInput) || Boolean(untilInput)
@@ -71,11 +81,12 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
       offset,
       decision: selectedVerdict !== 'ALL' ? selectedVerdict : undefined,
       matched_rule: matchedRuleFilter.trim() || undefined,
+      session_id: sessionIdFilter.trim() || undefined,
       q: filterText.trim() || undefined,
       since: toRFC3339LocalInput(sinceInput),
       until: toRFC3339LocalInput(untilInput),
     }
-  }, [offset, selectedVerdict, matchedRuleFilter, filterText, sinceInput, untilInput])
+  }, [offset, selectedVerdict, matchedRuleFilter, sessionIdFilter, filterText, sinceInput, untilInput])
 
   const fetchDetail = useCallback((rowKey: string, ev: AuditEvent) => {
     const lookupId = ev.id || ev.trace_id
@@ -171,7 +182,17 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
         const shouldBufferNew =
           !liveFollowRef.current || isScrolledDownRef.current || selectedRowKeyRef.current !== null
 
-        const merged = mergeAuditBatchDesc(eventsRef.current, list, MAX_STREAM_ROWS)
+        const merged = mergeFilteredAuditBatchDesc(
+          eventsRef.current,
+          list,
+          {
+            selectedVerdict: selectedVerdictRef.current,
+            matchedRuleFilter: matchedRuleFilterRef.current,
+            filterText: filterTextRef.current,
+            sessionIdFilter: sessionIdFilterRef.current,
+          },
+          MAX_STREAM_ROWS
+        )
 
         if (shouldBufferNew && merged.newItems.length > 0) {
           const newIdSet = new Set(merged.newKeys)
@@ -189,8 +210,8 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
         } else {
           eventsRef.current = merged.nextEvents
           setEvents(merged.nextEvents)
-          if (merged.newKeys.length > 0) {
-            setTotalCount((c) => c + merged.newKeys.length)
+          if (merged.newItems.length > 0) {
+            setTotalCount((c) => c + merged.newItems.length)
           }
         }
 
@@ -258,8 +279,8 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
       const merged = mergeAuditBatchDesc(eventsRef.current, [...queued].reverse(), MAX_STREAM_ROWS)
       eventsRef.current = merged.nextEvents
       setEvents(merged.nextEvents)
-      if (merged.newKeys.length > 0) {
-        setTotalCount((c) => c + merged.newKeys.length)
+      if (merged.newItems.length > 0) {
+        setTotalCount((c) => c + merged.newItems.length)
       }
       pendingEventsRef.current = []
       setPendingEvents([])
@@ -281,6 +302,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
     setOffset(0)
     setFilterText('')
     setMatchedRuleFilter('')
+    setSessionIdFilter('')
     setSinceInput('')
     setUntilInput('')
     setSelectedVerdict('ALL')
@@ -293,8 +315,8 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   }, [])
 
   const filteredEvents = useMemo(
-    () => filterEventsClientSide(events, selectedVerdict, matchedRuleFilter, filterText),
-    [events, selectedVerdict, matchedRuleFilter, filterText]
+    () => filterEventsClientSide(events, selectedVerdict, matchedRuleFilter, filterText, sessionIdFilter),
+    [events, selectedVerdict, matchedRuleFilter, filterText, sessionIdFilter]
   )
 
   const summary = useMemo(
@@ -338,6 +360,11 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
     setMatchedRuleFilter: (v: string) => {
       setOffset(0)
       setMatchedRuleFilter(v)
+    },
+    sessionIdFilter,
+    setSessionIdFilter: (v: string) => {
+      setOffset(0)
+      setSessionIdFilter(v)
     },
     sinceInput,
     setSinceInput: (v: string) => {

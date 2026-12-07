@@ -48,6 +48,7 @@ const resolveCanonicalTab = (rawHash: string): TabId => {
 
 const resolveAuditSubTab = (rawHash: string): AuditSubTab => {
   const clean = rawHash.replace('#', '')
+  if (clean === 'audit/sessions') return 'sessions'
   if (clean === 'audit/security') return 'security'
   return 'invocations'
 }

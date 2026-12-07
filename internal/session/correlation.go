@@ -30,6 +30,7 @@ func (k CorrelationKey) String() string {
 type PendingRequest struct {
 	UserCtx      *filter.UserContext
 	Context      context.Context // Preserved inbound HTTP request context (r.Context())
+	SessionID    string
 	ToolName     string
 	AgentName    string
 	TraceID      string

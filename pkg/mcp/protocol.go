@@ -56,18 +56,37 @@ func (r *Request) IsNotification() bool {
 	return r.ID == nil
 }
 
-// ExtractTraceID retrieves a trace ID from the request meta object if present.
+// ExtractTraceID retrieves a trace ID from MCP-spec params._meta (preferred)
+// or legacy top-level meta if present.
 func (r *Request) ExtractTraceID() string {
+	if r == nil {
+		return ""
+	}
+	if len(r.Params) > 0 {
+		var paramsObj struct {
+			Meta map[string]interface{} `json:"_meta"`
+		}
+		if err := json.Unmarshal(r.Params, &paramsObj); err == nil && len(paramsObj.Meta) > 0 {
+			if id := extractTraceFromMetaMap(paramsObj.Meta); id != "" {
+				return id
+			}
+		}
+	}
 	if len(r.Meta) == 0 {
 		return ""
 	}
 	var metaMap map[string]interface{}
 	if err := json.Unmarshal(r.Meta, &metaMap); err == nil {
-		for _, key := range []string{"trace_id", "traceId", "x-trace-id", "x_trace_id", "trace"} {
-			if val, ok := metaMap[key]; ok {
-				if strVal, ok := val.(string); ok {
-					return strVal
-				}
+		return extractTraceFromMetaMap(metaMap)
+	}
+	return ""
+}
+
+func extractTraceFromMetaMap(metaMap map[string]interface{}) string {
+	for _, key := range []string{"trace_id", "traceId", "x-trace-id", "x_trace_id", "trace"} {
+		if val, ok := metaMap[key]; ok {
+			if strVal, ok := val.(string); ok && strVal != "" {
+				return strVal
 			}
 		}
 	}

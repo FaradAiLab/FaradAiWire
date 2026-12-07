@@ -36,6 +36,7 @@ func FormatTimeoutError(timeout time.Duration) string {
 // HITLRequest holds the payload and semantic risk metadata for human-in-the-loop review.
 type HITLRequest struct {
 	CallID          string                 `json:"call_id"`
+	SessionID       string                 `json:"session_id,omitempty"`
 	ToolName        string                 `json:"tool_name"`
 	Arguments       map[string]interface{} `json:"arguments"`
 	RiskScore       float64                `json:"risk_score"`
@@ -52,6 +53,7 @@ type HITLRequest struct {
 // HITLResolutionInfo captures immutable metadata about how an HITL request terminated.
 type HITLResolutionInfo struct {
 	CallID          string
+	SessionID       string
 	ToolName        string
 	Approved        bool
 	ApprovedBy      string

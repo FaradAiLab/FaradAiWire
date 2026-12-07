@@ -61,6 +61,7 @@ func parseAuditQueryFilter(r *http.Request) (duckdb.QueryFilter, error) {
 		AgentName:   strings.TrimSpace(q.Get("agent_name")),
 		ToolName:    strings.TrimSpace(q.Get("tool_name")),
 		TraceID:     strings.TrimSpace(q.Get("trace_id")),
+		SessionID:   strings.TrimSpace(q.Get("session_id")),
 		MatchedRule: strings.TrimSpace(q.Get("matched_rule")),
 		Search:      strings.TrimSpace(q.Get("q")),
 		SummaryOnly: q.Get("summary") == "1",
@@ -132,6 +133,7 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 
 	const maxFallbackEntries = 100
 	const fallbackScannerMaxBytes = 2 * 1024 * 1024 // 2 MB > 1 MB minimum
+	sessionFilter := strings.TrimSpace(r.URL.Query().Get("session_id"))
 
 	var parsedLogs []interface{}
 	for _, segPath := range segments {
@@ -164,11 +166,17 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 			var meta struct {
 				RecordType string `json:"record_type"`
 				Type       string `json:"type"`
+				SessionID  string `json:"session_id"`
 			}
 			if json.Unmarshal([]byte(line), &meta) == nil {
 				if meta.RecordType == "segment_header" || meta.Type == "segment_header" || meta.RecordType == "security_audit" {
 					continue
 				}
+				if sessionFilter != "" && meta.SessionID != sessionFilter {
+					continue
+				}
+			} else if sessionFilter != "" {
+				continue
 			}
 			var obj interface{}
 			if err := json.Unmarshal([]byte(line), &obj); err == nil {
@@ -204,15 +212,7 @@ func (a *AdminServer) handleAuditLogDetail(w http.ResponseWriter, r *http.Reques
 
 	detailReader, ok := engine.(TelemetryDetailReader)
 	if !ok {
-		res, err := engine.QueryAuditLogs(r.Context(), duckdb.QueryFilter{TraceID: id, Limit: 1})
-		if err != nil || res == nil || len(res.Logs) == 0 {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Audit record not found")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status": "success",
-			"record": res.Logs[0],
-		})
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Audit record not found")
 		return
 	}
 
@@ -230,6 +230,70 @@ func (a *AdminServer) handleAuditLogDetail(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status": "success",
 		"record": rec,
+	})
+}
+
+func (a *AdminServer) handleAuditSessions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 50
+	if lStr := q.Get("limit"); lStr != "" {
+		if l, err := strconv.Atoi(lStr); err == nil && l > 0 {
+			limit = l
+		}
+	}
+	offset := 0
+	if oStr := q.Get("offset"); oStr != "" {
+		if o, err := strconv.Atoi(oStr); err == nil && o >= 0 {
+			offset = o
+		}
+	}
+	since, err := parseOptionalRFC3339(q.Get("since"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_TIME_RANGE", "invalid since timestamp: "+err.Error())
+		return
+	}
+	until, err := parseOptionalRFC3339(q.Get("until"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_TIME_RANGE", "invalid until timestamp: "+err.Error())
+		return
+	}
+
+	sessionsReader, ok := a.telemetryEngine.(TelemetrySessionsReader)
+	if !ok || sessionsReader == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled":  false,
+			"total":    0,
+			"limit":    limit,
+			"offset":   offset,
+			"sessions": []duckdb.AuditSessionSummary{},
+		})
+		return
+	}
+
+	res, qErr := sessionsReader.QueryAuditSessions(r.Context(), duckdb.SessionQueryFilter{
+		Limit:     limit,
+		Offset:    offset,
+		AgentName: strings.TrimSpace(q.Get("agent_name")),
+		Search:    strings.TrimSpace(q.Get("q")),
+		Since:     since,
+		Until:     until,
+	})
+	if qErr != nil {
+		slog.ErrorContext(r.Context(), "Failed to query audit sessions", slog.String("error", qErr.Error()))
+		writeError(w, http.StatusInternalServerError, "AUDIT_SESSIONS_QUERY_FAILED", "Failed to query audit sessions")
+		return
+	}
+
+	sessions := res.Sessions
+	if sessions == nil {
+		sessions = []duckdb.AuditSessionSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled":  true,
+		"total":    res.Total,
+		"limit":    res.Limit,
+		"offset":   res.Offset,
+		"sessions": sessions,
 	})
 }
 
@@ -337,6 +401,7 @@ var csvExportHeader = []string{
 	"id",
 	"timestamp",
 	"trace_id",
+	"session_id",
 	"agent_name",
 	"tool_name",
 	"caller_role",
@@ -368,6 +433,7 @@ func formatAuditRecordCSVRow(rec duckdb.AuditRecord) []string {
 		rec.ID,
 		rec.Timestamp.UTC().Format(time.RFC3339Nano),
 		rec.TraceID,
+		rec.SessionID,
 		rec.AgentName,
 		rec.ToolName,
 		rec.CallerRole,

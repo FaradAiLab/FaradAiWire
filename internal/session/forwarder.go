@@ -36,6 +36,11 @@ type UpstreamForwarder interface {
 	SetHTTPClient(client *http.Client)
 }
 
+type directBackendBinding struct {
+	path             string
+	backendSessionID string
+}
+
 // Forwarder manages upstream reverse proxying, credential injection, 10MB payload enforcement,
 // and response filter pipeline execution for remote MCP endpoints.
 type Forwarder struct {
@@ -45,7 +50,7 @@ type Forwarder struct {
 	settingsCache    *settings.Cache
 	mu               sync.RWMutex
 	backendPath      string
-	sessionPaths     map[string]string
+	sessionBindings  map[string]directBackendBinding
 }
 
 // NewForwarder initializes a new upstream Forwarder.
@@ -58,7 +63,7 @@ func NewForwarder(httpClient *http.Client, pipeline *filter.Pipeline, cStore Cor
 		pipeline:         pipeline,
 		correlationStore: cStore,
 		backendPath:      "/message",
-		sessionPaths:     make(map[string]string),
+		sessionBindings:  make(map[string]directBackendBinding),
 	}
 }
 
@@ -123,30 +128,62 @@ func (f *Forwarder) BackendPath() string {
 
 const maxSessionPaths = 4096
 
+func (f *Forwarder) ensureSessionCapacityLocked(sessionID string) {
+	if f.sessionBindings == nil {
+		f.sessionBindings = make(map[string]directBackendBinding)
+	}
+	if _, exists := f.sessionBindings[sessionID]; !exists && len(f.sessionBindings) >= maxSessionPaths {
+		for k := range f.sessionBindings {
+			delete(f.sessionBindings, k)
+			break
+		}
+	}
+}
+
 // SetSessionBackendPath associates a specific backend message path with a session.
 func (f *Forwarder) SetSessionBackendPath(sessionID, path string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.sessionPaths == nil {
-		f.sessionPaths = make(map[string]string)
-	}
-	if _, exists := f.sessionPaths[sessionID]; !exists && len(f.sessionPaths) >= maxSessionPaths {
-		for k := range f.sessionPaths {
-			delete(f.sessionPaths, k)
-			break
-		}
-	}
-	f.sessionPaths[sessionID] = strings.TrimSpace(path)
+	f.ensureSessionCapacityLocked(sessionID)
+	binding := f.sessionBindings[sessionID]
+	binding.path = strings.TrimSpace(path)
+	f.sessionBindings[sessionID] = binding
 }
 
-// DeleteSessionBackendPath removes the cached backend path for a closed or evicted session.
+// DeleteSessionBackendPath removes the cached backend path and session mapping for a closed or evicted session.
 func (f *Forwarder) DeleteSessionBackendPath(sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	f.mu.Lock()
-	delete(f.sessionPaths, sessionID)
+	delete(f.sessionBindings, sessionID)
 	f.mu.Unlock()
+}
+
+// SetSessionBackendSessionID maps a gateway-owned Direct SSE session ID to its upstream backend session ID.
+func (f *Forwarder) SetSessionBackendSessionID(gatewaySessionID, backendSessionID string) {
+	if gatewaySessionID == "" || backendSessionID == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureSessionCapacityLocked(gatewaySessionID)
+	binding := f.sessionBindings[gatewaySessionID]
+	binding.backendSessionID = backendSessionID
+	f.sessionBindings[gatewaySessionID] = binding
+}
+
+// SessionBackendSessionID returns the upstream backend session ID mapped to gatewaySessionID, or "".
+func (f *Forwarder) SessionBackendSessionID(gatewaySessionID string) string {
+	if gatewaySessionID == "" {
+		return ""
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.sessionBindings == nil {
+		return ""
+	}
+	return f.sessionBindings[gatewaySessionID].backendSessionID
 }
 
 func redactURLQueryForLog(rawURL string) string {
@@ -203,9 +240,9 @@ func (f *Forwarder) respondForwardFailure(
 func (f *Forwarder) SessionBackendPath(sessionID string) string {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if sessionID != "" && f.sessionPaths != nil {
-		if p, ok := f.sessionPaths[sessionID]; ok && p != "" {
-			return p
+	if sessionID != "" && f.sessionBindings != nil {
+		if b, ok := f.sessionBindings[sessionID]; ok && b.path != "" {
+			return b.path
 		}
 	}
 	if f.backendPath == "" {
@@ -241,6 +278,11 @@ func (f *Forwarder) ForwardMessage(
 		return
 	}
 
+	if targetSessionID == "" && clientSessionID != "" {
+		if mapped := f.SessionBackendSessionID(clientSessionID); mapped != "" {
+			targetSessionID = mapped
+		}
+	}
 	backPath := f.SessionBackendPath(targetSessionID)
 	if backPath == "/message" && clientSessionID != "" {
 		backPath = f.SessionBackendPath(clientSessionID)
@@ -249,7 +291,13 @@ func (f *Forwarder) ForwardMessage(
 	if targetSessionID != "" {
 		backendMessageURL = backendMessageURL + "?sessionId=" + url.QueryEscape(targetSessionID)
 	} else if r.URL.RawQuery != "" {
-		backendMessageURL = backendMessageURL + "?" + r.URL.RawQuery
+		// Strip gateway session identifiers before forwarding inbound query parameters upstream.
+		cleanQ := r.URL.Query()
+		cleanQ.Del("sessionId")
+		cleanQ.Del("session_id")
+		if encoded := cleanQ.Encode(); encoded != "" {
+			backendMessageURL = backendMessageURL + "?" + encoded
+		}
 	}
 
 	backReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, backendMessageURL, bytes.NewBuffer(body))
@@ -278,10 +326,16 @@ func (f *Forwarder) ForwardMessage(
 	}
 
 	logURL := redactURLQueryForLog(backendMessageURL)
-	slog.InfoContext(r.Context(), "Forwarding message to backend",
+	auditSessionID := ""
+	if userCtx != nil {
+		auditSessionID, _ = userCtx.Value(filter.SessionIDContextKey).(string)
+	}
+	logCtx := userCtx
+	if logCtx == nil {
+		logCtx = r.Context()
+	}
+	slog.InfoContext(logCtx, "Forwarding message to backend",
 		slog.String("target_url", logURL),
-		slog.String("client_session_id", clientSessionID),
-		slog.String("trace_id", traceID),
 		slog.Int("body_len", len(body)),
 	)
 
@@ -403,11 +457,15 @@ func (f *Forwarder) ForwardMessage(
 	}
 
 	for k, vv := range resp.Header {
-		if k != "Content-Length" {
-			for _, v := range vv {
-				w.Header().Add(k, v)
-			}
+		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Mcp-Session-Id") {
+			continue
 		}
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	if auditSessionID != "" && strings.HasPrefix(r.URL.Path, "/mcp") {
+		w.Header().Set("Mcp-Session-Id", auditSessionID)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
@@ -431,16 +489,20 @@ func (f *Forwarder) ForwardDirectSSE(
 		return
 	}
 
-	clientSessionID := r.URL.Query().Get("sessionId")
-	if clientSessionID == "" {
-		clientSessionID = r.URL.Query().Get("session_id")
-	}
-	if clientSessionID == "" {
-		clientSessionID = fmt.Sprintf("cl-%d-%x", time.Now().UnixNano(), time.Now().Nanosecond()%0xFFFF)
+	gatewaySessionID := ""
+	if candidate := r.URL.Query().Get("sessionId"); candidate != "" && ValidateSessionID(candidate) {
+		gatewaySessionID = candidate
+	} else if candidate := r.URL.Query().Get("session_id"); candidate != "" && ValidateSessionID(candidate) {
+		gatewaySessionID = candidate
+	} else {
+		gatewaySessionID = GenerateSessionID("sess")
 	}
 
 	q := backendURL.Query()
 	for k, vv := range r.URL.Query() {
+		if k == "sessionId" || k == "session_id" {
+			continue
+		}
 		for _, v := range vv {
 			q.Add(k, v)
 		}
@@ -500,7 +562,7 @@ func (f *Forwarder) ForwardDirectSSE(
 		line = strings.TrimSuffix(line, "\r")
 
 		if line == "" {
-			f.flushEvent(w, flusher, r.Context(), eventName, eventDataBuilder.String(), &clientSessionID, r, targetURLStr, onEndpoint)
+			f.flushEvent(w, flusher, r.Context(), eventName, eventDataBuilder.String(), gatewaySessionID, r, targetURLStr, onEndpoint)
 			eventName = ""
 			eventDataBuilder.Reset()
 			continue
@@ -528,44 +590,57 @@ func (f *Forwarder) flushEvent(
 	flusher http.Flusher,
 	ctx context.Context,
 	eventName, data string,
-	sessionID *string,
+	gatewaySessionID string,
 	r *http.Request,
 	targetURL string,
 	onEndpoint func(sessionID, path string),
 ) {
 	if eventName == "endpoint" {
 		cleanData := data
+		rawQuery := ""
 		if idx := strings.Index(data, "?"); idx != -1 {
 			cleanData = data[:idx]
+			rawQuery = data[idx+1:]
 		}
 
-		if idx := strings.Index(data, "?"); idx != -1 {
-			qStr := data[idx:]
-			if u, err := url.Parse(qStr); err == nil {
-				realSessionID := u.Query().Get("session_id")
+		rewrittenParams := url.Values{}
+		if rawQuery != "" {
+			if parsedQ, err := url.ParseQuery(rawQuery); err == nil {
+				realSessionID := parsedQ.Get("session_id")
 				if realSessionID == "" {
-					realSessionID = u.Query().Get("sessionId")
+					realSessionID = parsedQ.Get("sessionId")
 				}
-				if realSessionID != "" {
-					*sessionID = realSessionID
-					if cleanData != "" {
-						f.SetSessionBackendPath(realSessionID, cleanData)
+				if realSessionID != "" && ValidateSessionID(realSessionID) {
+					f.SetSessionBackendSessionID(gatewaySessionID, realSessionID)
+				} else if realSessionID != "" {
+					slog.WarnContext(ctx, "Ignored invalid upstream Direct SSE session identifier",
+						slog.String("session_id", gatewaySessionID),
+					)
+				}
+				for k, vv := range parsedQ {
+					if k == "session_id" || k == "sessionId" {
+						continue
 					}
-					if onEndpoint != nil {
-						onEndpoint(realSessionID, cleanData)
-					}
+					rewrittenParams[k] = vv
 				}
 			}
 		}
+		if cleanData != "" {
+			f.SetSessionBackendPath(gatewaySessionID, cleanData)
+		}
+		if onEndpoint != nil {
+			onEndpoint(gatewaySessionID, cleanData)
+		}
+		rewrittenParams.Set("sessionId", gatewaySessionID)
 
 		routePrefix := strings.TrimRight(r.URL.Path, "/")
 		if routePrefix == "" || routePrefix == "/sse" {
 			routePrefix = ""
 		}
-		rewrittenData := fmt.Sprintf("%s/message%s", routePrefix, extractQueryString(data))
+		rewrittenData := fmt.Sprintf("%s/message?%s", routePrefix, rewrittenParams.Encode())
 		_, _ = io.WriteString(w, FormatSSEFrame(eventName, rewrittenData))
 	} else if eventName == "message" {
-		sanitizedData := f.ProcessOutgoingMessage(data, *sessionID, targetURL)
+		sanitizedData := f.ProcessOutgoingMessage(data, gatewaySessionID, targetURL)
 		_, _ = io.WriteString(w, FormatSSEFrame(eventName, sanitizedData))
 	} else {
 		_, _ = io.WriteString(w, FormatSSEFrame(eventName, data))
@@ -618,6 +693,15 @@ func (f *Forwarder) ProcessOutgoingMessage(data, clientSessionID, targetURL stri
 		if pending.AgentName != "" {
 			userCtx = context.WithValue(userCtx, filter.AgentNameContextKey, pending.AgentName)
 		}
+	}
+	resolvedSessionID := ""
+	if pending != nil && pending.SessionID != "" {
+		resolvedSessionID = pending.SessionID
+	} else if clientSessionID != "" {
+		resolvedSessionID = clientSessionID
+	}
+	if resolvedSessionID != "" {
+		userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, resolvedSessionID)
 	}
 
 	filteredResp, mcpErr := pipeline.ProcessResponse(userCtx, jsonResp)
@@ -676,12 +760,4 @@ func (f *Forwarder) logUpstreamFailure(ctx context.Context, clientSessionID stri
 		decision = filter.DecisionError
 	}
 	pipeline.EmitResponseFailure(ctx, invocationID, traceID, agentName, toolName, filterName, decision, errMsg, respBytes, errCode)
-}
-
-func extractQueryString(urlStr string) string {
-	idx := strings.Index(urlStr, "?")
-	if idx != -1 {
-		return urlStr[idx:]
-	}
-	return ""
 }

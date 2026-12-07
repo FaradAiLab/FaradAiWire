@@ -126,7 +126,7 @@ export function normalizeAuditEvent(raw: any): AuditEvent {
     layer,
     action: raw.action || decision,
     agent,
-    client_session_id: raw.client_session_id,
+    session_id: raw.session_id,
     tool_name: raw.tool_name,
     phase: raw.phase,
     request_decision: raw.request_decision,

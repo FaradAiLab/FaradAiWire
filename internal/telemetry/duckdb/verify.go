@@ -156,7 +156,7 @@ func verifyToolAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (Table
 	rep := TableIntegrityReport{TamperedIDs: []string{}}
 	rows, err := db.QueryContext(ctx, `
 		SELECT
-			id, timestamp, COALESCE(trace_id, ''), agent_name, COALESCE(release_version, ''),
+			id, timestamp, COALESCE(trace_id, ''), COALESCE(session_id, ''), agent_name, COALESCE(release_version, ''),
 			tool_name, caller_role, COALESCE(user_id, ''), COALESCE(client_ip, ''),
 			COALESCE(api_key_id, ''), COALESCE(path_type, ''), decision, COALESCE(matched_rule, ''),
 			COALESCE(error_code, 0), COALESCE(error_message, ''), latency_ms,
@@ -174,18 +174,18 @@ func verifyToolAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (Table
 
 	for rows.Next() {
 		var (
-			id, traceID, agentName, releaseVer, toolName, callerRole string
-			userID, clientIP, apiKeyID, pathType, decision           string
-			matchedRule, errMsg, preview, origReq, req               string
-			origResp, resp, approvedBy, approvalChannel              string
-			hashVer, storedHash                                      string
-			ts                                                       time.Time
-			errCode                                                  int
-			latencyMs                                                float64
-			humanApproved                                            bool
+			id, traceID, sessionID, agentName, releaseVer, toolName, callerRole string
+			userID, clientIP, apiKeyID, pathType, decision                      string
+			matchedRule, errMsg, preview, origReq, req                          string
+			origResp, resp, approvedBy, approvalChannel                         string
+			hashVer, storedHash                                                 string
+			ts                                                                  time.Time
+			errCode                                                             int
+			latencyMs                                                           float64
+			humanApproved                                                       bool
 		)
 		if scanErr := rows.Scan(
-			&id, &ts, &traceID, &agentName, &releaseVer,
+			&id, &ts, &traceID, &sessionID, &agentName, &releaseVer,
 			&toolName, &callerRole, &userID, &clientIP,
 			&apiKeyID, &pathType, &decision, &matchedRule,
 			&errCode, &errMsg, &latencyMs,
@@ -213,7 +213,7 @@ func verifyToolAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (Table
 
 		expected, _ := ComputeToolLogHashV2(
 			hmacKey,
-			id, ts, traceID, agentName, releaseVer, toolName, callerRole,
+			id, ts, traceID, sessionID, agentName, releaseVer, toolName, callerRole,
 			userID, clientIP, apiKeyID, pathType, decision, matchedRule,
 			errCode, errMsg, latencyMs, preview, origReq, req, origResp, resp,
 			humanApproved, approvedBy, approvalChannel,
@@ -291,7 +291,7 @@ func verifySecurityAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (T
 		SELECT
 			id, timestamp, event_type, actor_id, actor_role, COALESCE(client_ip, ''),
 			COALESCE(resource_type, ''), COALESCE(resource_id, ''), action, outcome,
-			COALESCE(reason, ''), COALESCE(metadata_json, ''),
+			COALESCE(reason, ''), COALESCE(metadata_json, ''), COALESCE(session_id, ''),
 			COALESCE(NULLIF(hash_version, ''), 'v2'), COALESCE(integrity_hash, '')
 		FROM security_audit_logs
 		ORDER BY timestamp ASC
@@ -303,15 +303,15 @@ func verifySecurityAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (T
 
 	for rows.Next() {
 		var (
-			id, eventType, actorID, actorRole, clientIP string
-			resourceType, resourceID, action, outcome   string
-			reason, metaJSON, hashVer, storedHash       string
-			ts                                          time.Time
+			id, eventType, actorID, actorRole, clientIP      string
+			resourceType, resourceID, action, outcome        string
+			reason, metaJSON, sessionID, hashVer, storedHash string
+			ts                                               time.Time
 		)
 		if scanErr := rows.Scan(
 			&id, &ts, &eventType, &actorID, &actorRole, &clientIP,
 			&resourceType, &resourceID, &action, &outcome,
-			&reason, &metaJSON, &hashVer, &storedHash,
+			&reason, &metaJSON, &sessionID, &hashVer, &storedHash,
 		); scanErr != nil {
 			return rep, fmt.Errorf("scan security_audit_logs row: %w", scanErr)
 		}
@@ -321,7 +321,7 @@ func verifySecurityAuditLogs(ctx context.Context, db *sql.DB, hmacKey []byte) (T
 		expected, _ := ComputeSecurityHashV2(
 			hmacKey,
 			id, ts, eventType, actorID, actorRole, clientIP,
-			resourceType, resourceID, action, outcome, reason, metaJSON,
+			resourceType, resourceID, action, outcome, reason, metaJSON, sessionID,
 		)
 		if storedHash == "" || subtle.ConstantTimeCompare([]byte(storedHash), []byte(expected)) != 1 {
 			rep.recordTampered(id)

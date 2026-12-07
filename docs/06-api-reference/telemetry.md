@@ -32,20 +32,21 @@ Each log entry records complete execution and provenance metadata:
 
 ```json
 {
-  "id": "evt_9a81b2c4",
+  "id": "call-9a81b2c4",
+  "trace_id": "trc-a1b2c3d4",
+  "session_id": "sess_0123456789abcdef01234567",
   "timestamp": "2026-10-30T21:10:00.124Z",
   "gateway_id": "faradaiwire-gw-local-01",
-  "session_id": "sess_default_01",
-  "agent_id": "claude-code",
+  "agent_name": "claude-code",
   "user_id": "guest-customer",
-  "user_role": "Developer",
+  "caller_role": "Developer",
   "tool_name": "query_database",
-  "verdict": "MASKED",
+  "decision": "MASKED",
   "filter_name": "dlp",
-  "rule_name": "credit_card",
-  "duration_ms": 0.42,
+  "matched_rule": "credit_card",
+  "latency_ms": 0.42,
   "client_ip": "127.0.0.1",
-  "params_summary": "SELECT card_number FROM orders WHERE id=10"
+  "raw_payload_preview": "SELECT card_number FROM orders WHERE id=10"
 }
 ```
 
@@ -77,16 +78,31 @@ ORDER BY total_calls DESC;
 
 ### 3. Correlate Request & Response Decisions or Inspect Admin Security Events:
 ```sql
--- Response-phase indirect injection / DLP verdicts linked to tool_audit_logs.id
+-- Response-phase indirect injection / DLP verdicts strictly paired by tool_audit_logs.id = invocation_id
 SELECT r.invocation_id, r.response_decision, r.error_code, r.latency_ms
 FROM tool_audit_responses r
 ORDER BY r.timestamp DESC
 LIMIT 20;
 
--- Control-plane admin actions (logins, lockouts, key lifecycle, native exports)
-SELECT timestamp, event_type, actor_id, action, outcome, reason
+-- Control-plane admin actions (logins, lockouts, key lifecycle, native exports, HITL/session events)
+SELECT timestamp, session_id, event_type, actor_id, action, outcome, reason
 FROM security_audit_logs
 ORDER BY timestamp DESC
+LIMIT 20;
+```
+
+### 4. Aggregate Traffic by Stateful MCP Session:
+```sql
+SELECT session_id,
+       MAX(agent_name) AS agent_name,
+       MIN(timestamp) AS first_seen,
+       MAX(timestamp) AS last_seen,
+       COUNT(*) AS total_calls,
+       SUM(CASE WHEN UPPER(decision) = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked_count
+FROM tool_audit_logs
+WHERE session_id IS NOT NULL AND session_id != ''
+GROUP BY session_id
+ORDER BY last_seen DESC
 LIMIT 20;
 ```
 
@@ -110,7 +126,7 @@ Limits are live-tunable through runtime settings (no restart):
 
 ## Tamper-Evident Integrity
 
-Every entry is chained using length-prefixed v2 canonical hashing. Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256.
+Every entry in JSONL, `tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs` is chained using length-prefixed `v2` canonical hashing (including canonical `session_id` in both DuckDB tables; pre-auth `401` and Admin Console mutations keep `session_id = ""`, while `tool_audit_responses` pairs strictly by invocation `id`). Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256 (`v2-hmac`).
 
 - **CLI:** `faradaiwire audit verify` (see [`faradaiwire audit`](/docs/wire/05-cli-reference/audit/)).
 - **Live:** `GET /admin/audit/verify` verifies DuckDB tables and the JSONL hash chain in-process. When no custom path is configured, both `faradaiwire audit verify` and `GET /admin/audit/verify` default to `~/.faradaiwire/logs/faradai_audit.jsonl`, returning `valid: true` (`segments_checked: 0`) cleanly on a fresh gateway before any log files are created.
@@ -132,5 +148,5 @@ Every entry is chained using length-prefixed v2 canonical hashing. Set `FARADAI_
 
 ## Structured Runtime Logging
 
-Runtime logs use `slog`. Select the level with `logging.level` in `config.yaml` (`debug|info|warn|error`) or `FARADAI_WIRE_LOG_LEVEL`. Access logs scrub query strings, and stdio MCP subprocess stderr is routed to a dedicated sink.
+Runtime logs use `slog`. Select the level with `logging.level` in `config.yaml` (`debug|info|warn|error`) or `FARADAI_WIRE_LOG_LEVEL`. Contextual `slog` handlers and HTTP access logs attach canonical `session_id` and `trace_id` attributes automatically while scrubbing query strings, and stdio MCP subprocess stderr is routed to a dedicated sink.
 

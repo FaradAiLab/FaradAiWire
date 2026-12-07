@@ -27,6 +27,8 @@ import {
   AnalyticsWindow,
   AnalyticsSummary,
   AuditLogsQueryParams,
+  AuditSessionsQueryParams,
+  AuditSessionsResponse,
   SecurityAuditQueryParams,
   SecurityAuditRecord,
   AuditVerifyResponse,
@@ -420,6 +422,7 @@ export const api = {
       agent_name: params?.agent_name,
       tool_name: params?.tool_name,
       trace_id: params?.trace_id,
+      session_id: params?.session_id,
       matched_rule: params?.matched_rule,
       q: params?.q,
       since: params?.since,
@@ -445,6 +448,7 @@ export const api = {
       agent_name: params?.agent_name,
       tool_name: params?.tool_name,
       trace_id: params?.trace_id,
+      session_id: params?.session_id,
       matched_rule: params?.matched_rule,
       q: params?.q,
       since: params?.since,
@@ -469,6 +473,20 @@ export const api = {
     anchor.remove()
     URL.revokeObjectURL(blobUrl)
   },
+  getAuditSessions: (params?: AuditSessionsQueryParams, signal?: AbortSignal) => {
+    const qs = buildQueryParams({
+      limit: params?.limit,
+      offset: params?.offset,
+      agent_name: params?.agent_name,
+      q: params?.q,
+      since: params?.since,
+      until: params?.until,
+    }).toString()
+    return request<AuditSessionsResponse>(
+      `/admin/audit-sessions${qs ? `?${qs}` : ''}`,
+      { signal }
+    )
+  },
   getAuditLogDetail: (id: string, signal?: AbortSignal) =>
     request<{ status: string; record: AuditEvent }>(`/admin/audit-logs/${encodeURIComponent(id)}`, { signal }),
   getSecurityAuditLogs: (params?: SecurityAuditQueryParams, signal?: AbortSignal) => {
@@ -477,6 +495,7 @@ export const api = {
       offset: params?.offset,
       event_type: params?.event_type,
       actor_id: params?.actor_id,
+      session_id: params?.session_id,
       outcome: params?.outcome,
       since: params?.since,
       until: params?.until,

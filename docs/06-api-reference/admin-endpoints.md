@@ -231,13 +231,16 @@ Readiness probe. Returns `200` with `"status": "healthy"`, or `503` when `draini
 ```
 
 ### `GET /admin/audit-logs`, `GET /admin/audit-logs/{id}`
-Paginated tool-call audit records. Query parameters: `limit`, `offset`, `since`, `until` (RFC 3339), `decision`, `agent_name`, `tool_name`, `trace_id`, `matched_rule`, `q` (free text), `summary=1`.
+Paginated tool-call audit records (strictly `id`-keyed on `GET /admin/audit-logs/{id}` without `trace_id` fallback). Query parameters: `limit`, `offset`, `since`, `until` (RFC 3339), `decision`, `agent_name`, `tool_name`, `trace_id`, `session_id`, `matched_rule`, `q` (free text including `session_id` and `trace_id`), `summary=1`. Supports exact `session_id` filtering in both DuckDB and JSONL fallback modes.
+
+### `GET /admin/audit-sessions`
+Returns paginated aggregated MCP session summaries from `tool_audit_logs` (excluding stateless single-shot calls with empty `session_id`), ordered by `last_seen DESC`. Query parameters: `limit` (default `50`, max `500`), `offset`, `agent_name`, `since`, `until` (RFC 3339), `q` (matches `session_id` or `agent_name`). Each entry includes `session_id`, `agent_name`, `first_seen`, `last_seen`, `total_calls`, `allowed_count`, `masked_count`, `audit_count`, `blocked_count`, and `avg_latency_ms`.
 
 ### `GET /admin/audit-logs/export`
-Streams a redacted export with the same filters. `format=jsonl` (default) or `format=csv`. Row count is capped by `maintenance.audit_export_max_rows` (default 50000).
+Streams a redacted export with the same filters (including `session_id`). `format=jsonl` (default) or `format=csv` (CSV header includes `session_id` alongside `trace_id`). Row count is capped by `maintenance.audit_export_max_rows` (default 50000).
 
 ### `GET /admin/security-audit-logs`
-Control-plane security events (admin sessions, key lifecycle, lockouts). Query parameters: `limit`, `offset`, `since`, `until`, `event_type`, `actor_id`, `outcome`.
+Control-plane security events (admin sessions, key lifecycle, lockouts, HITL resolutions, session access denials). Query parameters: `limit`, `offset`, `since`, `until`, `event_type`, `actor_id`, `session_id`, `outcome`.
 
 ### `GET /admin/analytics/summary`
 Aggregated analytics for the Overview tab. `window=1h|24h|7d` (default `24h`). Returns total/allowed/blocked/masked/audit/error counts, `block_rate`, p50/p95/p99 latency, `top_rules`, `top_tools`, guard latency, and `dropped_events`.

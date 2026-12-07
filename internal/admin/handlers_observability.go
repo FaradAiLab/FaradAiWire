@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -280,12 +281,14 @@ func (a *AdminServer) handleSecurityAuditLogs(w http.ResponseWriter, r *http.Req
 		Offset:    offset,
 		EventType: strings.TrimSpace(q.Get("event_type")),
 		ActorID:   strings.TrimSpace(q.Get("actor_id")),
+		SessionID: strings.TrimSpace(q.Get("session_id")),
 		Outcome:   strings.TrimSpace(q.Get("outcome")),
 		Since:     since,
 		Until:     until,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "SECURITY_AUDIT_QUERY_FAILED", "Failed to query security audit logs: "+err.Error())
+		slog.ErrorContext(r.Context(), "Failed to query security audit logs", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "SECURITY_AUDIT_QUERY_FAILED", "Failed to query security audit logs")
 		return
 	}
 

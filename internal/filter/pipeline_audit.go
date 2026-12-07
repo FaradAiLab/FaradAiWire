@@ -53,6 +53,7 @@ type AuditEvent struct {
 	ApprovalChannel  string       `json:"approval_channel,omitempty"`
 	LatencyMs        float64      `json:"latency_ms"`
 	TraceID          string       `json:"trace_id,omitempty"`
+	SessionID        string       `json:"session_id,omitempty"`
 	InputBytes       int          `json:"input_size_bytes,omitempty"`
 	OutputBytes      int          `json:"output_size_bytes,omitempty"`
 	RawPayload       string       `json:"raw_payload_preview,omitempty"`
@@ -72,6 +73,7 @@ type SecurityAuditEvent struct {
 	ID            string         `json:"id,omitempty"`
 	Timestamp     time.Time      `json:"timestamp"`
 	TraceID       string         `json:"trace_id,omitempty"`
+	SessionID     string         `json:"session_id,omitempty"`
 	EventType     string         `json:"event_type"`
 	ActorID       string         `json:"actor_id"`
 	ActorRole     string         `json:"actor_role"`

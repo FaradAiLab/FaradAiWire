@@ -230,6 +230,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 		req.ResolutionState = "headless_fail_closed"
 		d.notifyResolved(hitltypes.HITLResolutionInfo{
 			CallID:          req.CallID,
+			SessionID:       req.SessionID,
 			ToolName:        req.ToolName,
 			Approved:        false,
 			ApprovedBy:      "system:fail_closed",
@@ -342,6 +343,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			d.broadcastResolution(req.CallID, false, "timeout")
 			d.notifyResolved(hitltypes.HITLResolutionInfo{
 				CallID:          req.CallID,
+				SessionID:       req.SessionID,
 				ToolName:        req.ToolName,
 				Approved:        false,
 				ApprovedBy:      "system:timeout",
@@ -372,6 +374,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			d.broadcastResolution(req.CallID, false, "cancelled")
 			d.notifyResolved(hitltypes.HITLResolutionInfo{
 				CallID:          req.CallID,
+				SessionID:       req.SessionID,
 				ToolName:        req.ToolName,
 				Approved:        false,
 				ApprovedBy:      "system:cancelled",
@@ -536,6 +539,7 @@ func (d *HITLDispatcher) ResolveWithContext(callID string, approved bool, channe
 	d.removePending(callID)
 	d.notifyResolved(hitltypes.HITLResolutionInfo{
 		CallID:          callID,
+		SessionID:       pa.req.SessionID,
 		ToolName:        pa.req.ToolName,
 		Approved:        approved,
 		ApprovedBy:      actorID,

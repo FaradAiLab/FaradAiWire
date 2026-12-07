@@ -102,6 +102,7 @@ func hitlResolutionSecurityCallback(secLogger filter.SecurityAuditLogger) func(h
 		secLogger.LogSecurityEvent(&filter.SecurityAuditEvent{
 			ID:           id,
 			Timestamp:    time.Now().UTC(),
+			SessionID:    info.SessionID,
 			EventType:    "HITL_RESOLVED",
 			ActorID:      cmp.Or(info.ApprovedBy, "local-operator"),
 			ActorRole:    actorRole,

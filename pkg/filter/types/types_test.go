@@ -47,3 +47,17 @@ func TestContextHelpers_HumanApproved(t *testing.T) {
 		t.Errorf("expected true for approved context")
 	}
 }
+
+func TestContextHelpers_SessionID(t *testing.T) {
+	if GetSessionID(nil) != "" {
+		t.Errorf("expected empty string for nil context, got %q", GetSessionID(nil))
+	}
+	ctx := context.Background()
+	if GetSessionID(ctx) != "" {
+		t.Errorf("expected empty string for unset context, got %q", GetSessionID(ctx))
+	}
+	bound := WithSessionID(ctx, "sess_0123456789abcdef01234567")
+	if got := GetSessionID(bound); got != "sess_0123456789abcdef01234567" {
+		t.Errorf("GetSessionID = %q, want %q", got, "sess_0123456789abcdef01234567")
+	}
+}

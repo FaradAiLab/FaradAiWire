@@ -181,6 +181,7 @@ func (e *Engine) initSchema() error {
 		id VARCHAR PRIMARY KEY,
 		timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 		trace_id VARCHAR,
+		session_id VARCHAR,
 		agent_name VARCHAR NOT NULL,
 		release_version VARCHAR NOT NULL,
 		tool_name VARCHAR NOT NULL,
@@ -226,6 +227,7 @@ func (e *Engine) initSchema() error {
 	alterColumns := []string{
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS original_payload_preview TEXT;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
+		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS session_id VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS request_decision VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS response_decision VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS error_message TEXT;",
@@ -250,6 +252,7 @@ func (e *Engine) initSchema() error {
 		}
 	}
 	_, _ = e.db.Exec("CREATE INDEX IF NOT EXISTS idx_tool_audit_logs_trace_id ON tool_audit_logs(trace_id);")
+	_, _ = e.db.Exec("CREATE INDEX IF NOT EXISTS idx_tool_audit_logs_session_id ON tool_audit_logs(session_id);")
 
 	// Append-only egress completion table avoids DuckDB ART primary-key UPDATE limitations
 	respSchema := `
@@ -468,6 +471,7 @@ type normalizedEventFields struct {
 	id              string
 	ts              time.Time
 	traceID         string
+	sessionID       string
 	agentName       string
 	releaseVer      string
 	toolName        string
@@ -598,6 +602,7 @@ func (e *Engine) normalizeEvent(ev *filter.AuditEvent, maxBytes int) normalizedE
 		id:              id,
 		ts:              ts,
 		traceID:         ev.TraceID,
+		sessionID:       ev.SessionID,
 		agentName:       agentName,
 		releaseVer:      releaseVer,
 		toolName:        toolName,
@@ -650,7 +655,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 
 	insertStmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO tool_audit_logs (
-			id, timestamp, trace_id, agent_name, release_version, tool_name, caller_role,
+			id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
 			user_id, client_ip, api_key_id, path_type,
 			decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 			human_approved, approved_by, approval_channel, error_message,
@@ -658,7 +663,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 			raw_payload_preview, original_payload_preview,
 			original_request, request, original_response, response,
 			hash_version, integrity_hash
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare insert statement: %w", err)
@@ -681,7 +686,6 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 	maxBytes := e.effectiveMaxPayloadBytes()
 	hmacKey := ResolveAuditHMACKey()
 	seenIDs := make(map[string]struct{}, len(batch))
-	seenTraces := make(map[string]string, len(batch))
 
 	for _, ev := range batch {
 		if ev == nil {
@@ -689,20 +693,13 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 		}
 		nf := e.normalizeEvent(ev, maxBytes)
 
-		if ev.Phase == filter.AuditPhaseResponse && (ev.ID != "" || nf.traceID != "") {
+		if ev.Phase == filter.AuditPhaseResponse && ev.ID != "" {
 			var invID string
-			if ev.ID != "" {
-				if _, ok := seenIDs[ev.ID]; ok {
-					invID = ev.ID
-				}
-			}
-			if invID == "" && nf.traceID != "" {
-				if mappedID, ok := seenTraces[nf.traceID]; ok {
-					invID = mappedID
-				}
+			if _, ok := seenIDs[ev.ID]; ok {
+				invID = ev.ID
 			}
 			if invID == "" {
-				invID = e.findExistingInvocationIDInTx(ctx, tx, ev.ID, nf.traceID)
+				invID = e.findExistingInvocationIDInTx(ctx, tx, ev.ID)
 			}
 			if invID != "" {
 				respDec := nf.respDecision
@@ -750,7 +747,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 		if hash == "" {
 			hash, hashVer = ComputeToolLogHashV2(
 				hmacKey,
-				nf.id, nf.ts, nf.traceID, nf.agentName, nf.releaseVer, nf.toolName, nf.callerRole,
+				nf.id, nf.ts, nf.traceID, nf.sessionID, nf.agentName, nf.releaseVer, nf.toolName, nf.callerRole,
 				nf.userID, nf.clientIP, nf.apiKeyID, nf.pathType,
 				nf.decision, nf.matchedRule, ev.ErrorCode, nf.errorMsg, ev.LatencyMs,
 				nf.preview, nf.origReq, nf.req, nf.origResp, nf.resp,
@@ -762,6 +759,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 			nf.id,
 			nf.ts,
 			nullableText(nf.traceID),
+			nullableText(nf.sessionID),
 			nf.agentName,
 			nf.releaseVer,
 			nf.toolName,
@@ -796,9 +794,6 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 			slog.WarnContext(ctx, "Failed to execute row insert in telemetry batch", slog.String("error", err.Error()))
 		} else {
 			seenIDs[nf.id] = struct{}{}
-			if nf.traceID != "" {
-				seenTraces[nf.traceID] = nf.id
-			}
 		}
 	}
 
@@ -808,15 +803,10 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 	return nil
 }
 
-func (e *Engine) findExistingInvocationIDInTx(ctx context.Context, tx *sql.Tx, id, traceID string) string {
+func (e *Engine) findExistingInvocationIDInTx(ctx context.Context, tx *sql.Tx, id string) string {
 	var rowID string
 	if id != "" {
 		if err := tx.QueryRowContext(ctx, "SELECT id FROM tool_audit_logs WHERE id = ? LIMIT 1", id).Scan(&rowID); err == nil && rowID != "" {
-			return rowID
-		}
-	}
-	if traceID != "" {
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM tool_audit_logs WHERE trace_id = ? ORDER BY timestamp DESC LIMIT 1", traceID).Scan(&rowID); err == nil && rowID != "" {
 			return rowID
 		}
 	}
@@ -849,6 +839,7 @@ consolidated AS (
 		l.id,
 		l.timestamp,
 		l.trace_id,
+		l.session_id,
 		l.agent_name,
 		l.release_version,
 		l.tool_name,
@@ -922,6 +913,10 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 		logClauses = append(logClauses, "trace_id = ?")
 		logArgs = append(logArgs, v)
 	}
+	if v := strings.TrimSpace(f.SessionID); v != "" {
+		logClauses = append(logClauses, "session_id = ?")
+		logArgs = append(logArgs, v)
+	}
 	if f.Since != nil {
 		logClauses = append(logClauses, "timestamp >= ?")
 		logArgs = append(logArgs, *f.Since)
@@ -954,9 +949,10 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 			matched_rule ILIKE ? ESCAPE '\' OR
 			error_message ILIKE ? ESCAPE '\' OR
 			user_id ILIKE ? ESCAPE '\' OR
-			trace_id ILIKE ? ESCAPE '\'
+			trace_id ILIKE ? ESCAPE '\' OR
+			session_id ILIKE ? ESCAPE '\'
 		)`)
-		baseConsArgs = append(baseConsArgs, pattern, pattern, pattern, pattern, pattern, pattern)
+		baseConsArgs = append(baseConsArgs, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 
 	consClauses := append([]string(nil), baseConsClauses...)
@@ -1052,7 +1048,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 	}
 
 	selectCols := `
-		id, timestamp, trace_id, agent_name, release_version, tool_name, caller_role,
+		id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
 		user_id, client_ip, api_key_id, path_type,
 		decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 		human_approved, approved_by, approval_channel, error_message,
@@ -1062,7 +1058,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 		hash_version, integrity_hash`
 	if f.SummaryOnly {
 		selectCols = `
-			id, timestamp, trace_id, agent_name, release_version, tool_name, caller_role,
+			id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
 			user_id, client_ip, api_key_id, path_type,
 			decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 			human_approved, approved_by, approval_channel, error_message,
@@ -1111,8 +1107,156 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 	}, nil
 }
 
+func buildSessionSummaryCTE(logsWhereSQL string) string {
+	return fmt.Sprintf(`
+WITH filtered_logs AS (
+	SELECT id, session_id, agent_name, timestamp, decision, request_decision, latency_ms
+	FROM tool_audit_logs
+	%s
+),
+latest_resp AS (
+	SELECT DISTINCT ON (invocation_id)
+		invocation_id, response_decision, latency_ms
+	FROM tool_audit_responses
+	WHERE invocation_id IN (SELECT id FROM filtered_logs)
+	ORDER BY invocation_id, timestamp DESC
+),
+consolidated AS (
+	SELECT
+		l.session_id,
+		l.agent_name,
+		l.timestamp,
+		CASE
+			WHEN r.invocation_id IS NULL THEN l.decision
+			WHEN 'CRITICAL' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'CRITICAL'
+			WHEN 'BLOCKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'BLOCKED'
+			WHEN 'ERROR' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ERROR'
+			WHEN 'MASKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'MASKED'
+			WHEN 'AUDIT' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'AUDIT'
+			WHEN 'ALLOWED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ALLOWED'
+			ELSE COALESCE(NULLIF(r.response_decision, ''), l.decision)
+		END AS decision,
+		l.latency_ms + COALESCE(r.latency_ms, 0) AS latency_ms
+	FROM filtered_logs l
+	LEFT JOIN latest_resp r ON r.invocation_id = l.id
+)
+`, logsWhereSQL)
+}
+
+// QueryAuditSessions retrieves paginated aggregated MCP session summaries ordered by last_seen DESC.
+func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (*SessionQueryResult, error) {
+	if e == nil || e.db == nil {
+		return nil, fmt.Errorf("telemetry engine not initialized")
+	}
+
+	logClauses := []string{"session_id IS NOT NULL", "session_id != ''"}
+	var logArgs []interface{}
+	if v := strings.TrimSpace(f.AgentName); v != "" {
+		logClauses = append(logClauses, "agent_name = ?")
+		logArgs = append(logArgs, v)
+	}
+	if v := strings.TrimSpace(f.Search); v != "" {
+		pattern := "%" + escapeSQLLike(v) + "%"
+		logClauses = append(logClauses, `(session_id ILIKE ? ESCAPE '\' OR agent_name ILIKE ? ESCAPE '\')`)
+		logArgs = append(logArgs, pattern, pattern)
+	}
+	if f.Since != nil {
+		logClauses = append(logClauses, "timestamp >= ?")
+		logArgs = append(logArgs, *f.Since)
+	}
+	if f.Until != nil {
+		logClauses = append(logClauses, "timestamp <= ?")
+		logArgs = append(logArgs, *f.Until)
+	}
+
+	logsWhereSQL := "WHERE " + strings.Join(logClauses, " AND ")
+
+	var total int64
+	countSQL := `SELECT COUNT(DISTINCT session_id) FROM tool_audit_logs ` + logsWhereSQL
+	if err := e.db.QueryRowContext(ctx, countSQL, logArgs...).Scan(&total); err != nil {
+		return nil, fmt.Errorf("count audit sessions: %w", err)
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	cteSQL := buildSessionSummaryCTE(logsWhereSQL)
+	querySQL := cteSQL + `
+		SELECT
+			session_id,
+			COALESCE(MAX(agent_name), '') AS agent_name,
+			MIN(timestamp) AS first_seen,
+			MAX(timestamp) AS last_seen,
+			COUNT(*) AS total_calls,
+			COALESCE(SUM(CASE WHEN UPPER(decision) IN ('ALLOWED', 'ALLOW') THEN 1 ELSE 0 END), 0) AS allowed_count,
+			COALESCE(SUM(CASE WHEN UPPER(decision) = 'MASKED' THEN 1 ELSE 0 END), 0) AS masked_count,
+			COALESCE(SUM(CASE WHEN UPPER(decision) = 'AUDIT' THEN 1 ELSE 0 END), 0) AS audit_count,
+			COALESCE(SUM(CASE WHEN UPPER(decision) IN ('BLOCKED', 'ERROR', 'CRITICAL') THEN 1 ELSE 0 END), 0) AS blocked_count,
+			COALESCE(AVG(CASE WHEN latency_ms >= 0 THEN latency_ms END), 0) AS avg_latency_ms
+		FROM consolidated
+		GROUP BY session_id
+		ORDER BY last_seen DESC, session_id ASC
+		LIMIT ? OFFSET ?
+	`
+	queryArgs := make([]interface{}, 0, len(logArgs)+2)
+	queryArgs = append(queryArgs, logArgs...)
+	queryArgs = append(queryArgs, limit, offset)
+
+	rows, err := e.db.QueryContext(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query audit sessions: %w", err)
+	}
+	defer rows.Close()
+
+	capHint := int(total) - offset
+	if capHint < 0 {
+		capHint = 0
+	}
+	if capHint > limit {
+		capHint = limit
+	}
+	sessions := make([]AuditSessionSummary, 0, capHint)
+	for rows.Next() {
+		var s AuditSessionSummary
+		if scanErr := rows.Scan(
+			&s.SessionID,
+			&s.AgentName,
+			&s.FirstSeen,
+			&s.LastSeen,
+			&s.TotalCalls,
+			&s.AllowedCount,
+			&s.MaskedCount,
+			&s.AuditCount,
+			&s.BlockedCount,
+			&s.AvgLatencyMs,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan audit session row: %w", scanErr)
+		}
+		sessions = append(sessions, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate audit session rows: %w", err)
+	}
+
+	return &SessionQueryResult{
+		Sessions: sessions,
+		Total:    total,
+		Limit:    limit,
+		Offset:   offset,
+	}, nil
+}
+
 // GetAuditLogByID retrieves a single complete Tool Invocation Record (including all
-// 4 payload lifecycle snapshots) by record ID or trace ID.
+// 4 payload lifecycle snapshots) strictly by invocation record ID.
 func (e *Engine) GetAuditLogByID(ctx context.Context, id string) (*AuditRecord, error) {
 	if e == nil || e.db == nil {
 		return nil, fmt.Errorf("telemetry engine not initialized")
@@ -1122,8 +1266,8 @@ func (e *Engine) GetAuditLogByID(ctx context.Context, id string) (*AuditRecord, 
 		return nil, fmt.Errorf("audit log id cannot be empty")
 	}
 
-	querySQL := buildConsolidatedAuditCTE("WHERE id = ? OR trace_id = ?") + `
-		SELECT id, timestamp, trace_id, agent_name, release_version, tool_name, caller_role,
+	querySQL := buildConsolidatedAuditCTE("WHERE id = ?") + `
+		SELECT id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
 		       user_id, client_ip, api_key_id, path_type,
 		       decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 		       human_approved, approved_by, approval_channel, error_message,
@@ -1135,7 +1279,7 @@ func (e *Engine) GetAuditLogByID(ctx context.Context, id string) (*AuditRecord, 
 		ORDER BY timestamp DESC
 		LIMIT 1
 	`
-	row := e.db.QueryRowContext(ctx, querySQL, cleanID, cleanID)
+	row := e.db.QueryRowContext(ctx, querySQL, cleanID)
 	rec, err := scanAuditRecord(row)
 	if err != nil {
 		return nil, err
@@ -1150,21 +1294,22 @@ type auditRowScanner interface {
 func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 	var r AuditRecord
 	var (
-		traceID, userID, clientIP, apiKeyID, pathType sql.NullString
-		reqDec, respDec, matchedRule, errMsg          sql.NullString
-		auditedRules, approvedBy, approvalChannel     sql.NullString
-		hashVersion                                   sql.NullString
-		errCode                                       sql.NullInt32
-		humanApproved                                 sql.NullBool
-		inputBytes, outputBytes                       sql.NullInt32
-		rawPreview, origPreview                       sql.NullString
-		origReq, sentReq, origResp, finalResp         sql.NullString
+		traceID, sessionID, userID, clientIP, apiKeyID, pathType sql.NullString
+		reqDec, respDec, matchedRule, errMsg                     sql.NullString
+		auditedRules, approvedBy, approvalChannel                sql.NullString
+		hashVersion                                              sql.NullString
+		errCode                                                  sql.NullInt32
+		humanApproved                                            sql.NullBool
+		inputBytes, outputBytes                                  sql.NullInt32
+		rawPreview, origPreview                                  sql.NullString
+		origReq, sentReq, origResp, finalResp                    sql.NullString
 	)
 
 	if err := row.Scan(
 		&r.ID,
 		&r.Timestamp,
 		&traceID,
+		&sessionID,
 		&r.AgentName,
 		&r.ReleaseVersion,
 		&r.ToolName,
@@ -1200,6 +1345,9 @@ func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 
 	if traceID.Valid {
 		r.TraceID = traceID.String
+	}
+	if sessionID.Valid {
+		r.SessionID = sessionID.String
 	}
 	if userID.Valid {
 		r.UserID = userID.String

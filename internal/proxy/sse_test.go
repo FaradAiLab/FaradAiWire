@@ -393,17 +393,28 @@ func TestSSE_PathPreservingEndpointRewriting(t *testing.T) {
 	proxy.handleSSE(rec, req)
 
 	respBody := rec.Body.String()
-	expectedEndpoint := "data: /sse/qa-agent/dummy-mcp/message?sessionId=sess-xyz-999"
-	if !bytes.Contains([]byte(respBody), []byte(expectedEndpoint)) {
-		t.Errorf("expected rewritten SSE endpoint to contain '%s', got '%s'", expectedEndpoint, respBody)
+	expectedPrefix := "data: /sse/qa-agent/dummy-mcp/message?sessionId=sess_"
+	if !bytes.Contains([]byte(respBody), []byte(expectedPrefix)) {
+		t.Errorf("expected rewritten SSE endpoint to contain '%s', got '%s'", expectedPrefix, respBody)
+	}
+	if strings.Contains(respBody, "sess-xyz-999") {
+		t.Errorf("upstream session ID leaked in rewritten endpoint: %s", respBody)
 	}
 
-	// Verify sessionTargets mapping in proxy
+	// Extract minted gateway sessionId and verify isolated sessionTargets mapping
+	var gatewaySID string
+	for _, line := range strings.Split(respBody, "\n") {
+		if strings.HasPrefix(line, "data: ") {
+			if idx := strings.Index(line, "sessionId="); idx != -1 {
+				gatewaySID = strings.TrimSpace(line[idx+len("sessionId="):])
+			}
+		}
+	}
 	proxy.mu.RLock()
-	mappedBinding, ok := proxy.sessionTargets["sess-xyz-999"]
+	mappedBinding, ok := proxy.sessionTargets[gatewaySID]
 	proxy.mu.RUnlock()
 	if !ok || mappedBinding.targetURL != mockBackend.URL {
-		t.Errorf("expected sessionTargets to contain session 'sess-xyz-999' -> '%s', got '%s'", mockBackend.URL, mappedBinding.targetURL)
+		t.Errorf("expected sessionTargets to contain gateway session %q -> '%s', got ok=%v target=%q", gatewaySID, mockBackend.URL, ok, mappedBinding.targetURL)
 	}
 }
 

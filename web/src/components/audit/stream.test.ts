@@ -11,6 +11,7 @@ import {
 } from './formatters.ts'
 import {
   mergeAuditBatchDesc,
+  mergeFilteredAuditBatchDesc,
   applyHydratedDetail,
   filterEventsClientSide,
   computeFallbackSummary,
@@ -382,5 +383,106 @@ describe('formatter utilities & edge cases', () => {
     const copiedBlock = getCopyableContent(ingressBlockedEv, 'diff')
     assert.match(copiedBlock, /--- Original Request/)
     assert.match(copiedBlock, /--- Original Response/)
+  })
+
+  it('normalizes canonical session_id without client_session_id fallback', () => {
+    const ev = normalizeAuditEvent({
+      id: 'inv-sess-norm',
+      timestamp: '2026-12-07T00:00:00Z',
+      session_id: 'sess_0123456789abcdef01234567',
+      tool_name: 'read_file',
+      decision: 'ALLOWED',
+    })
+    assert.equal(ev.session_id, 'sess_0123456789abcdef01234567')
+  })
+
+  it('filters client-side events and gates live SSE batch merges and totalCount deltas by session_id and active filters', () => {
+    const initial = [
+      normalizeAuditEvent({
+        id: 'ev-s1-1',
+        session_id: 'sess_1111',
+        decision: 'ALLOWED',
+        tool_name: 'read',
+      }),
+    ]
+
+    const list = [
+      ...initial,
+      normalizeAuditEvent({
+        id: 'ev-s2-1',
+        session_id: 'sess_2222',
+        decision: 'BLOCKED',
+        tool_name: 'exec',
+      }),
+    ]
+
+    const onlySess1 = filterEventsClientSide(list, 'ALL', '', '', 'sess_1111')
+    assert.deepEqual(
+      onlySess1.map((e) => e.id),
+      ['ev-s1-1']
+    )
+
+    const merged = mergeFilteredAuditBatchDesc(initial, [
+      { id: 'ev-other-sess', session_id: 'sess_2222', decision: 'BLOCKED', tool_name: 'exec' },
+      { id: 'ev-verdict-miss', session_id: 'sess_1111', decision: 'BLOCKED', tool_name: 'exec' },
+      { id: 'ev-s1-2', session_id: 'sess_1111', decision: 'ALLOWED', tool_name: 'list' },
+    ], {
+      selectedVerdict: 'ALLOWED',
+      matchedRuleFilter: '',
+      filterText: '',
+      sessionIdFilter: 'sess_1111',
+    })
+
+    assert.deepEqual(
+      merged.nextEvents.map((e) => e.id),
+      ['ev-s1-2', 'ev-s1-1']
+    )
+    assert.deepEqual(merged.newKeys, ['ev-s1-2'])
+    assert.equal(merged.newItems.length, 1)
+
+    // Matches session_id via free-text search (case-insensitive) and trims sessionIdFilter whitespace
+    const freeTextMatches = filterEventsClientSide(merged.nextEvents, 'ALL', '', 'SESS_1111')
+    assert.deepEqual(
+      freeTextMatches.map((e) => e.id),
+      ['ev-s1-2', 'ev-s1-1']
+    )
+    const trimmedSessMatches = filterEventsClientSide(merged.nextEvents, 'ALL', '', '', '  sess_1111  ')
+    assert.deepEqual(
+      trimmedSessMatches.map((e) => e.id),
+      ['ev-s1-2', 'ev-s1-1']
+    )
+
+    // Response-phase SSE completion for existing PENDING row updates in place without incrementing newItems/newKeys
+    const pendingInitial = [
+      normalizeAuditEvent({
+        id: 'ev-pending-1',
+        session_id: 'sess_1111',
+        decision: 'PENDING',
+        phase: 'request',
+        tool_name: 'run_sql',
+        latency_ms: 2,
+      }),
+    ]
+    const completedMerge = mergeFilteredAuditBatchDesc(pendingInitial, [
+      {
+        id: 'ev-pending-1',
+        session_id: 'sess_1111',
+        decision: 'MASKED',
+        response_decision: 'MASKED',
+        phase: 'response',
+        tool_name: 'run_sql',
+        latency_ms: 5,
+      },
+    ], {
+      selectedVerdict: 'ALL',
+      matchedRuleFilter: '',
+      filterText: '',
+      sessionIdFilter: 'sess_1111',
+    })
+    assert.equal(completedMerge.newItems.length, 0)
+    assert.equal(completedMerge.newKeys.length, 0)
+    assert.deepEqual(completedMerge.updatedKeys, ['ev-pending-1'])
+    assert.equal(completedMerge.nextEvents[0].decision, 'MASKED')
+    assert.equal(completedMerge.nextEvents[0].latency_ms, 7)
   })
 })

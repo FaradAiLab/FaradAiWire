@@ -197,6 +197,23 @@ paths:
         - name: trace_id
           in: query
           schema: { type: string }
+        - name: session_id
+          in: query
+          description: Exact canonical MCP session_id match pushed into filtered_logs CTE.
+          schema: { type: string }
+        - name: matched_rule
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Metadata-only free-text search across tool_name, agent_name, matched_rule, error_message, user_id, trace_id, and session_id.
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          schema: { type: string, format: date-time }
         - name: summary
           in: query
           description: Set to "1" to omit heavy four-field payload blobs from list responses.
@@ -209,10 +226,49 @@ paths:
               schema:
                 $ref: '#/components/schemas/AuditLogsResponse'
 
+  /admin/audit-sessions:
+    get:
+      summary: Query Grouped MCP Audit Sessions
+      description: Returns paginated aggregated MCP session summaries from tool_audit_logs (excluding stateless invocations with empty session_id), ordered by last_seen DESC.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 500 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: agent_name
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Case-insensitive substring match against session_id or agent_name.
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Grouped session summary list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditSessionsResponse'
+        '400':
+          description: Invalid RFC 3339 timestamp filter
+        '500':
+          description: Internal storage error
+
   /admin/audit-logs/{id}:
     get:
       summary: Get Single Audit Invocation Record
-      description: Returns a complete consolidated Tool Invocation Record including all four sparse lifecycle snapshots (original_request, request, original_response, response).
+      description: Returns a complete consolidated Tool Invocation Record strictly by invocation id (no trace_id fallback), including all four sparse lifecycle snapshots (original_request, request, original_response, response).
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
@@ -915,6 +971,7 @@ paths:
   /admin/audit-logs/export:
     get:
       summary: Export Bounded Audit Logs
+      description: Streams redacted JSONL or CSV exports matching active filters. CSV exports include session_id alongside trace_id.
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
@@ -922,6 +979,33 @@ paths:
         - name: format
           in: query
           schema: { type: string, enum: [jsonl, csv], default: jsonl }
+        - name: decision
+          in: query
+          schema: { type: string }
+        - name: agent_name
+          in: query
+          schema: { type: string }
+        - name: tool_name
+          in: query
+          schema: { type: string }
+        - name: trace_id
+          in: query
+          schema: { type: string }
+        - name: session_id
+          in: query
+          schema: { type: string }
+        - name: matched_rule
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          schema: { type: string, format: date-time }
       responses:
         '200':
           description: Redacted JSONL or CSV stream
@@ -942,9 +1026,22 @@ paths:
         - name: event_type
           in: query
           schema: { type: string }
+        - name: actor_id
+          in: query
+          schema: { type: string }
+        - name: session_id
+          in: query
+          description: Filter security events attributed to a canonical MCP session_id (e.g. HITL approvals or active session ownership denials).
+          schema: { type: string }
         - name: outcome
           in: query
           schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          schema: { type: string, format: date-time }
       responses:
         '200':
           description: Control-plane security audit events
@@ -1592,6 +1689,7 @@ components:
         id: { type: string }
         timestamp: { type: string, format: date-time }
         trace_id: { type: string, example: "trc-a1b2c3d4" }
+        session_id: { type: string, example: "sess_0123456789abcdef01234567" }
         agent_name: { type: string, example: "antigravity" }
         release_version: { type: string }
         tool_name: { type: string, example: "fetch_customer_record" }
@@ -1625,6 +1723,32 @@ components:
 
     AuditEvent:
       $ref: '#/components/schemas/AuditRecord'
+
+    AuditSessionSummary:
+      type: object
+      properties:
+        session_id: { type: string, example: "sess_0123456789abcdef01234567" }
+        agent_name: { type: string, example: "cursor" }
+        first_seen: { type: string, format: date-time }
+        last_seen: { type: string, format: date-time }
+        total_calls: { type: integer, format: int64, example: 18 }
+        allowed_count: { type: integer, format: int64, example: 15 }
+        masked_count: { type: integer, format: int64, example: 2 }
+        audit_count: { type: integer, format: int64, example: 0 }
+        blocked_count: { type: integer, format: int64, example: 1 }
+        avg_latency_ms: { type: number, example: 3.45 }
+
+    AuditSessionsResponse:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        total: { type: integer, format: int64 }
+        limit: { type: integer }
+        offset: { type: integer }
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditSessionSummary'
 
     FilterEnforcementOverride:
       type: object

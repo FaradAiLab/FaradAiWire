@@ -4,11 +4,13 @@ import { Search, X } from 'lucide-react'
 interface AuditFilterBarProps {
   filterText: string
   matchedRuleFilter: string
+  sessionIdFilter: string
   sinceInput: string
   untilInput: string
   selectedVerdict: string
   onFilterTextChange: (value: string) => void
   onMatchedRuleChange: (value: string) => void
+  onSessionIdChange: (value: string) => void
   onSinceChange: (value: string) => void
   onUntilChange: (value: string) => void
   onClearFilters: () => void
@@ -17,11 +19,13 @@ interface AuditFilterBarProps {
 export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
   filterText,
   matchedRuleFilter,
+  sessionIdFilter,
   sinceInput,
   untilInput,
   selectedVerdict,
   onFilterTextChange,
   onMatchedRuleChange,
+  onSessionIdChange,
   onSinceChange,
   onUntilChange,
   onClearFilters,
@@ -29,6 +33,7 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
   const hasFilters = Boolean(
     filterText.trim() ||
       matchedRuleFilter.trim() ||
+      sessionIdFilter.trim() ||
       sinceInput ||
       untilInput ||
       selectedVerdict !== 'ALL'
@@ -54,6 +59,15 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
         placeholder="Rule (e.g. tckn, guard)"
         value={matchedRuleFilter}
         onChange={(e) => onMatchedRuleChange(e.target.value)}
+        className="w-40 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
+      />
+
+      <input
+        type="text"
+        aria-label="Filter by MCP session ID"
+        placeholder="Session ID (sess_...)"
+        value={sessionIdFilter}
+        onChange={(e) => onSessionIdChange(e.target.value)}
         className="w-44 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
       />
 

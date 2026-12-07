@@ -31,6 +31,8 @@ const (
 	UserContextKey ContextKey = types.UserContextKey
 	// TraceIDContextKey stores the trace ID in the request context.
 	TraceIDContextKey ContextKey = types.TraceIDContextKey
+	// SessionIDContextKey stores the canonical MCP session ID in the request context.
+	SessionIDContextKey ContextKey = types.SessionIDContextKey
 	// InvocationIDContextKey stores the unique invocation record ID across request and response phases.
 	InvocationIDContextKey ContextKey = types.InvocationIDContextKey
 	// ToolNameContextKey stores the tool name in request/response context.

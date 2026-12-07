@@ -323,3 +323,48 @@ func TestFileAuditLogger_RotationPruningAndSegmentAnchors(t *testing.T) {
 		tailHashByFile = append(tailHashByFile, last.EntryHash)
 	}
 }
+
+func TestFileAuditLogger_PersistsAndVerifiesSessionID(t *testing.T) {
+	tempDir := t.TempDir()
+	logPath := filepath.Join(tempDir, "faradai_audit.jsonl")
+
+	auditLog, err := logger.NewFileAuditLogger(logPath)
+	if err != nil {
+		t.Fatalf("NewFileAuditLogger: %v", err)
+	}
+	auditLog.LogEvent(&filter.AuditEvent{
+		ID:         "inv-sess-jsonl-1",
+		Timestamp:  time.Now().UTC(),
+		AgentName:  "claude-code",
+		Method:     "tools/call",
+		ToolName:   "read_file",
+		FilterName: "pipeline",
+		Decision:   filter.DecisionAllowed,
+		SessionID:  "sess_0123456789abcdef01234567",
+	})
+	auditLog.LogSecurityEvent(&filter.SecurityAuditEvent{
+		ID:        "sec-sess-jsonl-1",
+		Timestamp: time.Now().UTC(),
+		SessionID: "sess_0123456789abcdef01234567",
+		EventType: "HITL_RESOLVED",
+		ActorID:   "local-operator",
+		ActorRole: "operator",
+		Action:    "hitl_resolve",
+		Outcome:   "allowed",
+	})
+	if err := auditLog.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(raw), `"session_id":"sess_0123456789abcdef01234567"`) {
+		t.Fatalf("expected session_id in JSONL output: %s", string(raw))
+	}
+	rep, vErr := logger.VerifyAuditJSONL(logPath, nil)
+	if vErr != nil || !rep.Valid || rep.EntriesChecked != 2 {
+		t.Fatalf("VerifyAuditJSONL failed: rep=%+v err=%v", rep, vErr)
+	}
+}

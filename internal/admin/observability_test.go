@@ -643,3 +643,206 @@ func TestAdminAuditVerify_And_Fallback_DefaultJSONLPath(t *testing.T) {
 		}
 	})
 }
+
+func TestAdminServer_SessionObservabilityAndStrictDetail(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "sessions_admin.duckdb")
+
+	eng, err := duckdb.New(duckdb.Config{DBPath: dbPath, BufferSize: 100, BatchFlushMs: 10})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sessA := "sess_aaaaaaaaaaaaaaaaaaaaaaaa"
+	sessB := "sess_bbbbbbbbbbbbbbbbbbbbbbbb"
+
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "adm-inv-1",
+		TraceID:   "shared-ext-trace",
+		SessionID: sessA,
+		Timestamp: base,
+		AgentName: "alpha",
+		ToolName:  "read_file",
+		Decision:  filter.DecisionAllowed,
+		LatencyMs: 12,
+	})
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "adm-inv-2",
+		TraceID:   "shared-ext-trace",
+		SessionID: sessB,
+		Timestamp: base.Add(2 * time.Minute),
+		AgentName: "beta",
+		ToolName:  "exec_cmd",
+		Decision:  filter.DecisionBlocked,
+		LatencyMs: 24,
+	})
+	eng.LogSecurityEvent(&filter.SecurityAuditEvent{
+		ID:           "adm-sec-1",
+		Timestamp:    base.Add(3 * time.Minute),
+		TraceID:      "tr-hitl-1",
+		SessionID:    sessA,
+		EventType:    "HITL_RESOLVED",
+		ActorID:      "key-op",
+		ActorRole:    "admin",
+		ResourceType: "hitl",
+		Action:       "approve",
+		Outcome:      "allowed",
+	})
+	if err := eng.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	enabled := true
+	srv := newTestAdminServer(func(d *AdminDependencies) {
+		d.Config = &config.Config{
+			AdminHost: "127.0.0.1",
+			Telemetry: config.TelemetryConfig{Enabled: &enabled},
+		}
+		d.TelemetryEngine = eng
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	// 1. GET /admin/audit-sessions ordering & pagination
+	reqSess := httptest.NewRequest(http.MethodGet, "/admin/audit-sessions?limit=1&offset=0", nil)
+	recSess := httptest.NewRecorder()
+	h.ServeHTTP(recSess, reqSess)
+	if recSess.Code != http.StatusOK {
+		t.Fatalf("GET /admin/audit-sessions = %d: %s", recSess.Code, recSess.Body.String())
+	}
+	var sessBody struct {
+		Enabled  bool                         `json:"enabled"`
+		Total    int64                        `json:"total"`
+		Limit    int                          `json:"limit"`
+		Offset   int                          `json:"offset"`
+		Sessions []duckdb.AuditSessionSummary `json:"sessions"`
+	}
+	if err := json.Unmarshal(recSess.Body.Bytes(), &sessBody); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if !sessBody.Enabled || sessBody.Total != 2 || len(sessBody.Sessions) != 1 || sessBody.Sessions[0].SessionID != sessB {
+		t.Fatalf("unexpected /admin/audit-sessions body: %+v", sessBody)
+	}
+
+	// Filter /admin/audit-sessions by agent_name + q + invalid timestamp
+	reqSessFilter := httptest.NewRequest(http.MethodGet, "/admin/audit-sessions?agent_name=alpha&q=aaaa&since="+base.Add(-time.Minute).Format(time.RFC3339), nil)
+	recSessFilter := httptest.NewRecorder()
+	h.ServeHTTP(recSessFilter, reqSessFilter)
+	if recSessFilter.Code != http.StatusOK || !strings.Contains(recSessFilter.Body.String(), sessA) || strings.Contains(recSessFilter.Body.String(), sessB) {
+		t.Fatalf("unexpected filtered sessions response: code=%d body=%s", recSessFilter.Code, recSessFilter.Body.String())
+	}
+
+	reqBadSince := httptest.NewRequest(http.MethodGet, "/admin/audit-sessions?since=invalid-ts", nil)
+	recBadSince := httptest.NewRecorder()
+	h.ServeHTTP(recBadSince, reqBadSince)
+	if recBadSince.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid since, got %d", recBadSince.Code)
+	}
+
+	// 2. GET /admin/audit-logs?session_id=...
+	reqLogs := httptest.NewRequest(http.MethodGet, "/admin/audit-logs?session_id="+sessA, nil)
+	recLogs := httptest.NewRecorder()
+	h.ServeHTTP(recLogs, reqLogs)
+	if recLogs.Code != http.StatusOK {
+		t.Fatalf("GET /admin/audit-logs?session_id = %d: %s", recLogs.Code, recLogs.Body.String())
+	}
+	if !strings.Contains(recLogs.Body.String(), "adm-inv-1") || strings.Contains(recLogs.Body.String(), "adm-inv-2") {
+		t.Fatalf("unexpected DuckDB session filter output: %s", recLogs.Body.String())
+	}
+
+	// 3. GET /admin/audit-logs/export (CSV header includes session_id next to trace_id, filtered)
+	reqCSV := httptest.NewRequest(http.MethodGet, "/admin/audit-logs/export?format=csv&session_id="+sessA, nil)
+	recCSV := httptest.NewRecorder()
+	h.ServeHTTP(recCSV, reqCSV)
+	if recCSV.Code != http.StatusOK {
+		t.Fatalf("GET /admin/audit-logs/export csv = %d", recCSV.Code)
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(recCSV.Body.String())).ReadAll()
+	if err != nil || len(csvRows) != 2 {
+		t.Fatalf("expected 2 CSV rows (header + 1 matching row), got %d (err=%v): %s", len(csvRows), err, recCSV.Body.String())
+	}
+	if csvRows[0][2] != "trace_id" || csvRows[0][3] != "session_id" || csvRows[1][3] != sessA {
+		t.Fatalf("unexpected CSV columns/values: header=%v row=%v", csvRows[0], csvRows[1])
+	}
+
+	reqJSONL := httptest.NewRequest(http.MethodGet, "/admin/audit-logs/export?format=jsonl&session_id="+sessB, nil)
+	recJSONL := httptest.NewRecorder()
+	h.ServeHTTP(recJSONL, reqJSONL)
+	if recJSONL.Code != http.StatusOK || !strings.Contains(recJSONL.Body.String(), sessB) || strings.Contains(recJSONL.Body.String(), sessA) {
+		t.Fatalf("unexpected JSONL export output: code=%d body=%s", recJSONL.Code, recJSONL.Body.String())
+	}
+
+	// 4. GET /admin/security-audit-logs?session_id=...
+	reqSec := httptest.NewRequest(http.MethodGet, "/admin/security-audit-logs?session_id="+sessA, nil)
+	recSec := httptest.NewRecorder()
+	h.ServeHTTP(recSec, reqSec)
+	if recSec.Code != http.StatusOK || !strings.Contains(recSec.Body.String(), "adm-sec-1") {
+		t.Fatalf("expected adm-sec-1 for session_id filter, got code=%d body=%s", recSec.Code, recSec.Body.String())
+	}
+	reqSecMiss := httptest.NewRequest(http.MethodGet, "/admin/security-audit-logs?session_id="+sessB, nil)
+	recSecMiss := httptest.NewRecorder()
+	h.ServeHTTP(recSecMiss, reqSecMiss)
+	if recSecMiss.Code != http.StatusOK || strings.Contains(recSecMiss.Body.String(), "adm-sec-1") {
+		t.Fatalf("expected 0 rows for sessB security filter, got code=%d body=%s", recSecMiss.Code, recSecMiss.Body.String())
+	}
+
+	// 5. GET /admin/audit-logs/{id} is strictly id-only (trace_id returns 404 both on DuckDB and mock without TelemetryDetailReader)
+	reqTraceDet := httptest.NewRequest(http.MethodGet, "/admin/audit-logs/shared-ext-trace", nil)
+	recTraceDet := httptest.NewRecorder()
+	h.ServeHTTP(recTraceDet, reqTraceDet)
+	if recTraceDet.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when looking up shared trace_id via detail endpoint, got %d", recTraceDet.Code)
+	}
+
+	mockOnlySrv := newTestAdminServer(func(d *AdminDependencies) {
+		d.TelemetryEngine = &mockTelemetryReader{
+			result: &duckdb.QueryResult{
+				Logs: []duckdb.AuditRecord{{ID: "inv-only", TraceID: "tr-only"}},
+			},
+		}
+	})
+	defer func() { _ = mockOnlySrv.Shutdown(context.Background()) }()
+
+	reqMockDet := httptest.NewRequest(http.MethodGet, "/admin/audit-logs/tr-only", nil)
+	recMockDet := httptest.NewRecorder()
+	mockOnlySrv.Handler().ServeHTTP(recMockDet, reqMockDet)
+	if recMockDet.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when TelemetryDetailReader is absent (no TraceID fallback), got %d", recMockDet.Code)
+	}
+
+	// Disabled telemetry returns enabled:false cleanly on /admin/audit-sessions
+	reqDisabledSess := httptest.NewRequest(http.MethodGet, "/admin/audit-sessions", nil)
+	recDisabledSess := httptest.NewRecorder()
+	mockOnlySrv.Handler().ServeHTTP(recDisabledSess, reqDisabledSess)
+	if recDisabledSess.Code != http.StatusOK || !strings.Contains(recDisabledSess.Body.String(), `"enabled":false`) {
+		t.Fatalf("expected 200 enabled:false for disabled sessions reader, got %d (%s)", recDisabledSess.Code, recDisabledSess.Body.String())
+	}
+
+	// 6. JSONL fallback /admin/audit-logs?session_id=...
+	jsonlPath := filepath.Join(tempDir, "fallback_sessions.jsonl")
+	fileLog, fErr := logger.NewFileAuditLogger(jsonlPath)
+	if fErr != nil {
+		t.Fatalf("NewFileAuditLogger: %v", fErr)
+	}
+	fileLog.LogEvent(&filter.AuditEvent{ID: "fb-1", SessionID: sessA, Timestamp: base, ToolName: "tool_a", Decision: "ALLOWED"})
+	fileLog.LogEvent(&filter.AuditEvent{ID: "fb-2", SessionID: sessB, Timestamp: base, ToolName: "tool_b", Decision: "ALLOWED"})
+	if err := fileLog.Close(); err != nil {
+		t.Fatalf("Close fileLog: %v", err)
+	}
+	fbSrv := newTestAdminServer(func(d *AdminDependencies) {
+		d.Config = &config.Config{
+			AdminHost: "127.0.0.1",
+			AuditLog:  config.AuditLogConfig{Enabled: true, Path: jsonlPath},
+		}
+	})
+	defer func() { _ = fbSrv.Shutdown(context.Background()) }()
+
+	reqFB := httptest.NewRequest(http.MethodGet, "/admin/audit-logs?session_id="+sessA, nil)
+	recFB := httptest.NewRecorder()
+	fbSrv.Handler().ServeHTTP(recFB, reqFB)
+	if recFB.Code != http.StatusOK || !strings.Contains(recFB.Body.String(), "tool_a") || strings.Contains(recFB.Body.String(), "tool_b") {
+		t.Fatalf("unexpected JSONL fallback session_id filtering: code=%d body=%s", recFB.Code, recFB.Body.String())
+	}
+}

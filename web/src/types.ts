@@ -229,7 +229,7 @@ export interface AuditEvent {
   layer?: string
   action?: string
   agent?: string
-  client_session_id?: string
+  session_id?: string
   tool_name?: string
   phase?: string
   request_decision?: string
@@ -293,6 +293,7 @@ export interface SecurityAuditRecord {
   id: string
   timestamp: string
   trace_id?: string
+  session_id?: string
   event_type: string
   actor_id: string
   actor_role: string
@@ -361,6 +362,7 @@ export interface AuditLogsQueryParams {
   agent_name?: string
   tool_name?: string
   trace_id?: string
+  session_id?: string
   matched_rule?: string
   q?: string
   since?: string
@@ -373,9 +375,40 @@ export interface SecurityAuditQueryParams {
   offset?: number
   event_type?: string
   actor_id?: string
+  session_id?: string
   outcome?: string
   since?: string
   until?: string
+}
+
+export interface AuditSessionSummary {
+  session_id: string
+  agent_name: string
+  first_seen: string
+  last_seen: string
+  total_calls: number
+  allowed_count: number
+  masked_count: number
+  audit_count: number
+  blocked_count: number
+  avg_latency_ms: number
+}
+
+export interface AuditSessionsQueryParams {
+  limit?: number
+  offset?: number
+  agent_name?: string
+  q?: string
+  since?: string
+  until?: string
+}
+
+export interface AuditSessionsResponse {
+  enabled: boolean
+  total: number
+  limit: number
+  offset: number
+  sessions: AuditSessionSummary[]
 }
 
 export interface HITLApprovalRequest {

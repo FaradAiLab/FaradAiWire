@@ -3,6 +3,7 @@ package middleware
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
@@ -117,5 +118,35 @@ func TestAccessLog_ScrubsQuerySecretsSuppressesHealthAndRecordsMetrics(t *testin
 	}
 	if !strings.Contains(prom, `faradaiwire_http_responses_total{code_class="5xx",port="admin"} 1`) {
 		t.Errorf("expected 5xx count=1 in Prometheus output, got:\n%s", prom)
+	}
+}
+
+func TestAccessLog_RequestLogMetaCarrier_EmitsSessionWithoutQueryLeak(t *testing.T) {
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	mw := AccessLogWithLogger("proxy", log, metrics.NewRegistry())
+
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if meta := GetRequestLogMeta(r.Context()); meta != nil {
+			meta.SessionID = "sess_0123456789abcdef01234567"
+			meta.TraceID = "tr_abc"
+			meta.AgentName = "claude-dev"
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/sse/claude-dev/message?sessionId=raw_query_secret_xyz&token=leaked", nil)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	raw := logBuf.String()
+	if strings.Contains(raw, "raw_query_secret_xyz") || strings.Contains(raw, "leaked") {
+		t.Fatalf("query string leaked into access log: %s", raw)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(logBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal access log: %v", err)
+	}
+	if decoded["session_id"] != "sess_0123456789abcdef01234567" || decoded["trace_id"] != "tr_abc" || decoded["agent_name"] != "claude-dev" {
+		t.Fatalf("expected RequestLogMeta fields in access log, got %+v", decoded)
 	}
 }

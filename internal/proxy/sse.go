@@ -23,9 +23,11 @@ import (
 )
 
 type sessionBinding struct {
-	targetURL   string
-	backendPath string
-	timestamp   time.Time
+	targetURL     string
+	backendPath   string
+	agentName     string
+	ownerAPIKeyID string
+	timestamp     time.Time
 }
 
 // SSEProxy acts as a thin HTTP Reverse Proxy for SSE and MCP JSON-RPC messages.
@@ -219,6 +221,10 @@ func (s *SSEProxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 		s.writeRoutingError(w, r, err)
 		return
 	}
+	if _, _, valid := extractSessionID(r); !valid {
+		http.Error(w, "Invalid session identifier", http.StatusBadRequest)
+		return
+	}
 	if traceID := extractTraceIDFromHeader(r); traceID != "" {
 		r = r.WithContext(context.WithValue(r.Context(), filter.TraceIDContextKey, traceID))
 	}
@@ -247,17 +253,40 @@ func (s *SSEProxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, directProfile, _, _ := parseIngressPath(r.URL.Path)
+	ownerAPIKeyID := ""
+	if uCtx != nil {
+		ownerAPIKeyID = uCtx.APIKeyID
+	}
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil {
+		if directProfile != "" {
+			meta.AgentName = directProfile
+		}
+		if tr, _ := r.Context().Value(filter.TraceIDContextKey).(string); tr != "" {
+			meta.TraceID = tr
+		}
+	}
 	fwd := s.getCoordinator().Forwarder()
 	if fwd != nil {
-		fwd.ForwardDirectSSE(w, r, targetURLStr, s.onDirectEndpoint(targetURLStr))
+		onEp := s.onDirectEndpoint(targetURLStr, directProfile, ownerAPIKeyID)
+		meta := middleware.GetRequestLogMeta(r.Context())
+		fwd.ForwardDirectSSE(w, r, targetURLStr, func(gatewaySID, cleanData string) {
+			if meta != nil && gatewaySID != "" {
+				meta.SessionID = gatewaySID
+			}
+			onEp(gatewaySID, cleanData)
+		})
 	}
 }
 
 func (s *SSEProxy) handleAggregatedSSE(w http.ResponseWriter, r *http.Request, agentName string) {
-	clientSessionID := extractSessionID(r)
-	if !isSafeControlFree(agentName) || !isSafeControlFree(clientSessionID) {
+	clientSessionID, explicit, valid := extractSessionID(r)
+	if !valid || !isSafeControlFree(agentName) {
 		http.Error(w, "Invalid agent or session identifier", http.StatusBadRequest)
 		return
+	}
+	if !explicit {
+		clientSessionID = session.GenerateSessionID("sess")
 	}
 
 	if r.Method == http.MethodHead {
@@ -280,7 +309,24 @@ func (s *SSEProxy) handleAggregatedSSE(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 
-	bridge, err := mgr.CreateBridge(r.Context(), agentName, clientSessionID, r.Header)
+	ownerAPIKeyID := ""
+	if uVal := r.Context().Value(filter.UserContextKey); uVal != nil {
+		if uCtx, ok := uVal.(*filter.UserContext); ok && uCtx != nil {
+			ownerAPIKeyID = uCtx.APIKeyID
+		}
+	}
+	r = r.WithContext(context.WithValue(r.Context(), filter.SessionIDContextKey, clientSessionID))
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil {
+		meta.SessionID = clientSessionID
+		if agentName != "" {
+			meta.AgentName = agentName
+		}
+		if tr, _ := r.Context().Value(filter.TraceIDContextKey).(string); tr != "" {
+			meta.TraceID = tr
+		}
+	}
+
+	bridge, err := mgr.CreateBridgeWithOwner(r.Context(), agentName, clientSessionID, ownerAPIKeyID, r.Header)
 	if err != nil {
 		if errors.Is(err, session.ErrBridgeAlreadyExists) {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -326,6 +372,12 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientSessionID, explicitSession, validSession := extractSessionID(r)
+	if !validSession {
+		http.Error(w, "Invalid session identifier", http.StatusBadRequest)
+		return
+	}
+
 	body, ok := s.readRequestBody(w, r)
 	if !ok {
 		return
@@ -337,7 +389,13 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientSessionID := extractSessionID(r)
+	statefulSessionID := ""
+	if explicitSession {
+		statefulSessionID = clientSessionID
+	} else if req != nil && req.Method == "initialize" {
+		statefulSessionID = session.GenerateSessionID("sess")
+	}
+
 	traceID := extractTraceIDFromHeader(r)
 	if traceID == "" && req != nil {
 		traceID = req.ExtractTraceID()
@@ -347,11 +405,23 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if traceID != "" {
 		userCtx = context.WithValue(userCtx, filter.TraceIDContextKey, traceID)
 	}
+	if statefulSessionID != "" {
+		userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, statefulSessionID)
+	}
 	r = r.WithContext(userCtx)
 
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil {
+		meta.SessionID = statefulSessionID
+		meta.TraceID = traceID
+	}
+
 	keyAgent := ""
-	if uCtx != nil && uCtx.AgentName != "" && uCtx.AgentName != "*" {
-		keyAgent = strings.TrimSpace(uCtx.AgentName)
+	ownerAPIKeyID := ""
+	if uCtx != nil {
+		ownerAPIKeyID = uCtx.APIKeyID
+		if uCtx.AgentName != "" && uCtx.AgentName != "*" {
+			keyAgent = strings.TrimSpace(uCtx.AgentName)
+		}
 	}
 
 	transport, pathAgent, pathToolSource, _ := parseIngressPath(r.URL.Path)
@@ -363,9 +433,12 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if agentName == "" && keyAgent != "" {
 		agentName = keyAgent
 	}
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && agentName != "" {
+		meta.AgentName = agentName
+	}
 
-	if !isSafeControlFree(clientSessionID) || !isSafeControlFree(agentName) || !isSafeControlFree(pathToolSource) {
-		http.Error(w, "Invalid agent or session identifier", http.StatusBadRequest)
+	if !isSafeControlFree(agentName) || !isSafeControlFree(pathToolSource) {
+		http.Error(w, "Invalid agent identifier", http.StatusBadRequest)
 		return
 	}
 
@@ -379,13 +452,26 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, hasDirectSession := s.resolveSessionTarget(clientSessionID)
+	directBinding, hasDirectSession := s.resolveSessionBinding(statefulSessionID)
+	if hasDirectSession {
+		if (agentName != "" && directBinding.agentName != "" && !strings.EqualFold(directBinding.agentName, agentName)) ||
+			(directBinding.ownerAPIKeyID != "" && directBinding.ownerAPIKeyID != ownerAPIKeyID) {
+			s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", statefulSessionID))
+			return
+		}
+	}
+
 	mgr := coord.SessionManager()
 	repo := coord.AgentRepository()
 	if agentName == "" && repo != nil {
 		hasBridge := false
-		if mgr != nil {
-			if br, ok := mgr.GetBridge(clientSessionID); ok && br != nil {
+		if mgr != nil && statefulSessionID != "" {
+			if br, ok := mgr.PeekBridge(statefulSessionID); ok && br != nil {
+				if br.OwnerAPIKeyID != "" && br.OwnerAPIKeyID != ownerAPIKeyID {
+					s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", statefulSessionID))
+					return
+				}
+				br.Touch()
 				hasBridge = true
 			}
 		}
@@ -427,23 +513,37 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		userCtx = context.WithValue(userCtx, filter.AgentNameContextKey, agentName)
 		r = r.WithContext(userCtx)
 	}
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && meta.AgentName == "" && directBinding.agentName != "" {
+		meta.AgentName = directBinding.agentName
+	}
 
+	execSessionID := statefulSessionID
 	if mgr != nil && agentName != "" {
 		isDirect := agentCfg != nil && agentCfg.IsDirect()
 		if !isDirect {
-			if _, bErr := mgr.GetOrCreateBridge(s.lifecycleCtx(), agentName, clientSessionID, r.Header); bErr != nil {
-				if errors.Is(bErr, session.ErrBridgeAgentMismatch) {
-					s.writeRoutingError(w, r, fmt.Errorf("AGENT_ACCESS_DENIED: %w", bErr))
-					return
+			if statefulSessionID != "" {
+				if _, bErr := mgr.GetOrCreateBridgeWithOwner(s.lifecycleCtx(), agentName, statefulSessionID, ownerAPIKeyID, r.Header); bErr != nil {
+					if errors.Is(bErr, session.ErrBridgeAgentMismatch) || errors.Is(bErr, session.ErrBridgeKeyMismatch) {
+						s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: %w", bErr))
+						return
+					}
+					slog.WarnContext(r.Context(), "Failed to prepare session bridge for incoming message",
+						slog.String("agent", agentName),
+						slog.String("session_id", statefulSessionID),
+						slog.String("error", bErr.Error()),
+					)
 				}
-				slog.WarnContext(r.Context(), "Failed to prepare session bridge for incoming message",
-					slog.String("agent", agentName),
-					slog.String("session_id", clientSessionID),
-					slog.String("error", bErr.Error()),
-				)
+			} else if req != nil && req.Method == "tools/call" {
+				// Stateless single-shot tool call: create a request-scoped ephemeral bridge
+				// so tools execute cleanly without leaking an idle bridge or fabricating session_id.
+				ephemID := session.GenerateSessionID("ephem")
+				if _, bErr := mgr.GetOrCreateBridgeWithOwner(s.lifecycleCtx(), agentName, ephemID, ownerAPIKeyID, r.Header); bErr == nil {
+					execSessionID = ephemID
+					defer mgr.RemoveBridge(ephemID)
+				}
 			}
 		}
 	}
 
-	coord.ExecuteMessage(w, r, userCtx, clientSessionID, agentName, body, req, s.resolveSessionTarget)
+	coord.ExecuteMessage(w, r, userCtx, execSessionID, agentName, body, req, s.resolveSessionTarget)
 }

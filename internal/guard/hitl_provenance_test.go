@@ -160,6 +160,7 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 
 		req := &HITLRequest{
 			CallID:         "prov-cancel-1",
+			SessionID:      "sess_hitl_cancel_01",
 			ToolName:       "send_email",
 			DecisionEngine: "STRICT_HITL_GATE",
 		}
@@ -169,8 +170,8 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(resolved) != 1 || resolved[0].Outcome != "cancelled" || resolved[0].ApprovedBy != "system:cancelled" {
-			t.Fatalf("expected cancelled resolution info, got %+v", resolved)
+		if len(resolved) != 1 || resolved[0].Outcome != "cancelled" || resolved[0].ApprovedBy != "system:cancelled" || resolved[0].SessionID != "sess_hitl_cancel_01" {
+			t.Fatalf("expected cancelled resolution info with SessionID, got %+v", resolved)
 		}
 	})
 }

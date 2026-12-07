@@ -187,8 +187,14 @@ func (c *InboundCoordinator) ExecuteMessage(
 
 	var bridge *AgentSessionBridge
 	var hasBridge bool
-	if sessionMgr != nil {
-		bridge, hasBridge = sessionMgr.GetBridge(clientSessionID)
+	if sessionMgr != nil && clientSessionID != "" {
+		bridge, hasBridge = sessionMgr.PeekBridge(clientSessionID)
+	}
+	var callerAPIKeyID string
+	if uVal := userCtx.Value(filter.UserContextKey); uVal != nil {
+		if u, ok := uVal.(*filter.UserContext); ok && u != nil {
+			callerAPIKeyID = u.APIKeyID
+		}
 	}
 	if hasBridge && bridge != nil {
 		if agentName != "" && bridge.AgentName != "" && !strings.EqualFold(bridge.AgentName, agentName) {
@@ -204,11 +210,36 @@ func (c *InboundCoordinator) ExecuteMessage(
 			_, _ = w.Write(respBytes)
 			return
 		}
+		if bridge.OwnerAPIKeyID != "" && bridge.OwnerAPIKeyID != callerAPIKeyID {
+			errMsg := fmt.Sprintf("SESSION_ACCESS_DENIED: session bridge '%s' is owned by a different API key", clientSessionID)
+			var reqID interface{}
+			if req != nil {
+				reqID = req.ID
+			}
+			resp := mcp.NewErrorResponse(reqID, mcp.ErrPolicyDenied, errMsg, nil)
+			respBytes, _ := json.Marshal(resp)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write(respBytes)
+			return
+		}
+		bridge.Touch()
 		if agentName == "" && bridge.AgentName != "" {
 			agentName = bridge.AgentName
 			userCtx = context.WithValue(userCtx, filter.AgentNameContextKey, agentName)
 			r = r.WithContext(userCtx)
 		}
+	}
+
+	auditSessionID, _ := userCtx.Value(filter.SessionIDContextKey).(string)
+	isMCPPath := strings.HasPrefix(r.URL.Path, "/mcp")
+	writeMCPJSON := func(status int, payload []byte) {
+		if auditSessionID != "" && isMCPPath {
+			w.Header().Set("Mcp-Session-Id", auditSessionID)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(payload)
 	}
 
 	isRequest := (req != nil)
@@ -221,10 +252,6 @@ func (c *InboundCoordinator) ExecuteMessage(
 	var invocationID string
 
 	if isRequest {
-		if traceID == "" {
-			traceID = filter.GenerateTraceID()
-			userCtx = context.WithValue(userCtx, filter.TraceIDContextKey, traceID)
-		}
 		var toolName string
 		if req.Method == "tools/call" || req.Method == "tools/list" {
 			invocationID = filter.GenerateTraceID()
@@ -238,6 +265,14 @@ func (c *InboundCoordinator) ExecuteMessage(
 				}
 			}
 		}
+		if traceID == "" {
+			if invocationID != "" {
+				traceID = invocationID
+			} else {
+				traceID = filter.GenerateTraceID()
+			}
+			userCtx = context.WithValue(userCtx, filter.TraceIDContextKey, traceID)
+		}
 		r = r.WithContext(userCtx)
 
 		if req.ID != nil && cStore != nil {
@@ -250,7 +285,8 @@ func (c *InboundCoordinator) ExecuteMessage(
 			}
 			cStore.Put(NewCorrelationKey(clientSessionID, reqIDStr), &PendingRequest{
 				UserCtx:      uCtx,
-				Context:      r.Context(),
+				Context:      context.WithoutCancel(r.Context()),
+				SessionID:    auditSessionID,
 				ToolName:     toolName,
 				AgentName:    agentName,
 				TraceID:      traceID,
@@ -269,8 +305,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 			if mcpErr != nil {
 				resp := mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
 				respBytes, _ := json.Marshal(resp)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(respBytes)
+				writeMCPJSON(http.StatusOK, respBytes)
 
 				if req.ID != nil && cStore != nil {
 					reqIDStr := fmt.Sprintf("%v", req.ID)
@@ -314,7 +349,9 @@ func (c *InboundCoordinator) ExecuteMessage(
 				Result:  resultBytes,
 			}
 			respBytes, _ := json.Marshal(jsonResp)
-			if clientSessionID != "" {
+			if auditSessionID != "" {
+				w.Header().Set("Mcp-Session-Id", auditSessionID)
+			} else if clientSessionID != "" && !strings.HasPrefix(clientSessionID, "ephem_") {
 				w.Header().Set("Mcp-Session-Id", clientSessionID)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -337,12 +374,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				Result:  json.RawMessage(`{}`),
 			}
 			respBytes, _ := json.Marshal(jsonResp)
-			if clientSessionID != "" {
-				w.Header().Set("Mcp-Session-Id", clientSessionID)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(respBytes)
+			writeMCPJSON(http.StatusOK, respBytes)
 			return
 		}
 
@@ -387,8 +419,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						}
 						errResp := mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
 						respBytes, _ := json.Marshal(errResp)
-						w.Header().Set("Content-Type", "application/json")
-						_, _ = w.Write(respBytes)
+						writeMCPJSON(http.StatusOK, respBytes)
 						return
 					}
 				}
@@ -396,8 +427,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 					cStore.Remove(NewCorrelationKey(clientSessionID, fmt.Sprintf("%v", req.ID)))
 				}
 				respBytes, _ := json.Marshal(filteredResp)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(respBytes)
+				writeMCPJSON(http.StatusOK, respBytes)
 				return
 			}
 		}
@@ -445,8 +475,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 					if pipeline != nil {
 						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "protocol_whitelist", filter.DecisionBlocked, errMsg, respBytes)
 					}
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(respBytes)
+					writeMCPJSON(http.StatusOK, respBytes)
 					return
 				}
 
@@ -468,8 +497,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 					if pipeline != nil {
 						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "tool_scoping", filter.DecisionBlocked, errMsg, respBytes)
 					}
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(respBytes)
+					writeMCPJSON(http.StatusOK, respBytes)
 					return
 				}
 			}
@@ -490,8 +518,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 			if pipeline != nil {
 				pipeline.EmitResponseFailure(userCtx, invocationID, traceID, bridge.AgentName, toolName, "dispatcher", filter.DecisionError, dispatchErr.Error(), respBytes)
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(respBytes)
+			writeMCPJSON(http.StatusOK, respBytes)
 			return
 		}
 
@@ -520,8 +547,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						}
 						errResp := mcp.NewErrorResponse(reqID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
 						respBytes, _ := json.Marshal(errResp)
-						w.Header().Set("Content-Type", "application/json")
-						_, _ = w.Write(respBytes)
+						writeMCPJSON(http.StatusOK, respBytes)
 						return
 					}
 				}
@@ -532,8 +558,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				}
 
 				respBytes, _ := json.Marshal(filteredResp)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(respBytes)
+				writeMCPJSON(http.StatusOK, respBytes)
 				return
 			}
 

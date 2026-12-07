@@ -93,12 +93,25 @@ func (s *SSEProxy) CleanupStaleSessions(correlationMaxAge, targetMaxAge time.Dur
 
 	s.mu.Lock()
 	now := time.Now()
+	var evicted []string
 	for k, v := range s.sessionTargets {
 		if now.Sub(v.timestamp) > targetMaxAge {
 			delete(s.sessionTargets, k)
+			evicted = append(evicted, k)
 		}
 	}
 	s.mu.Unlock()
+	if len(evicted) > 0 {
+		if coord := s.getCoordinator(); coord != nil {
+			if fwd := coord.Forwarder(); fwd != nil {
+				if df, ok := fwd.(*session.Forwarder); ok && df != nil {
+					for _, sid := range evicted {
+						df.DeleteSessionBackendPath(sid)
+					}
+				}
+			}
+		}
+	}
 }
 
 // SessionTargetsCount returns the current count of active session target bindings.
@@ -108,10 +121,33 @@ func (s *SSEProxy) SessionTargetsCount() int {
 	return len(s.sessionTargets)
 }
 
+const maxDirectSessionTargets = 4096
+
+func (s *SSEProxy) evictOldestSessionTargetLocked() string {
+	var oldestSID string
+	var oldestTS time.Time
+	for sid, b := range s.sessionTargets {
+		if oldestSID == "" || b.timestamp.Before(oldestTS) {
+			oldestSID = sid
+			oldestTS = b.timestamp
+		}
+	}
+	if oldestSID != "" {
+		delete(s.sessionTargets, oldestSID)
+	}
+	return oldestSID
+}
+
 // SetSessionTarget registers or updates a target URL binding for a given session ID.
 func (s *SSEProxy) SetSessionTarget(sessionID, targetURL string, ts time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sessionTargets == nil {
+		s.sessionTargets = make(map[string]sessionBinding)
+	}
+	if _, exists := s.sessionTargets[sessionID]; !exists && len(s.sessionTargets) >= maxDirectSessionTargets {
+		s.evictOldestSessionTargetLocked()
+	}
 	if ts.IsZero() {
 		ts = time.Now()
 	}
@@ -156,7 +192,7 @@ func (s *SSEProxy) logIngressSecurityRejectionAs(r *http.Request, explicitActorI
 		return
 	}
 
-	var clientIP, traceID string
+	var clientIP, traceID, sessionID string
 	actorID := cmp.Or(explicitActorID, "anonymous")
 	actorRole := cmp.Or(explicitActorRole, "unknown")
 	if r != nil {
@@ -170,11 +206,21 @@ func (s *SSEProxy) logIngressSecurityRejectionAs(r *http.Request, explicitActorI
 				actorRole = cmp.Or(uCtx.Role, "unknown")
 			}
 		}
+		// Only attribute session_id after authentication succeeds on active-session ownership violations
+		// (never let unauthenticated 401 requests poison SecurityAuditEvent.SessionID).
+		if eventType == "session_access_denied" {
+			if sid, ok := r.Context().Value(filter.SessionIDContextKey).(string); ok && sid != "" {
+				sessionID = sid
+			} else if sid, explicit, valid := extractSessionID(r); explicit && valid {
+				sessionID = sid
+			}
+		}
 	}
 
 	logger.LogSecurityEvent(&filter.SecurityAuditEvent{
 		ID:           nextIngressSecEventID(),
 		TraceID:      traceID,
+		SessionID:    sessionID,
 		Timestamp:    time.Now().UTC(),
 		EventType:    eventType,
 		ActorID:      actorID,
@@ -322,6 +368,10 @@ func (s *SSEProxy) writeRoutingError(w http.ResponseWriter, r *http.Request, err
 		status = http.StatusForbidden
 		s.logIngressSecurityRejection(r, "ingress_auth_forbidden", method, "agent", path, "agent_access_denied")
 		metrics.Default().IncAuthFailure("proxy", "agent_access_denied")
+	} else if strings.Contains(err.Error(), "SESSION_ACCESS_DENIED") {
+		status = http.StatusForbidden
+		s.logIngressSecurityRejection(r, "session_access_denied", method, "mcp_session", path, "session_access_denied")
+		metrics.Default().IncAuthFailure("proxy", "session_access_denied")
 	} else {
 		if errors.Is(err, agent.ErrAgentNotFound) || errors.Is(err, agent.ErrProtocolNotFound) || strings.Contains(err.Error(), "MCP_NOT_FOUND") || strings.Contains(err.Error(), "AGENT_NOT_FOUND") {
 			status = http.StatusNotFound
@@ -340,22 +390,36 @@ func (s *SSEProxy) writeRoutingError(w http.ResponseWriter, r *http.Request, err
 	})
 }
 
-func (s *SSEProxy) onDirectEndpoint(targetURLStr string) func(string, string) {
-	return func(realSessionID, cleanData string) {
+func (s *SSEProxy) onDirectEndpoint(targetURLStr, agentName, ownerAPIKeyID string) func(string, string) {
+	return func(gatewaySessionID, cleanData string) {
+		var evictedSID string
 		s.mu.Lock()
 		if targetURLStr != "" {
-			s.sessionTargets[realSessionID] = sessionBinding{
-				targetURL:   targetURLStr,
-				backendPath: cleanData,
-				timestamp:   time.Now(),
+			if s.sessionTargets == nil {
+				s.sessionTargets = make(map[string]sessionBinding)
+			}
+			if _, exists := s.sessionTargets[gatewaySessionID]; !exists && len(s.sessionTargets) >= maxDirectSessionTargets {
+				evictedSID = s.evictOldestSessionTargetLocked()
+			}
+			s.sessionTargets[gatewaySessionID] = sessionBinding{
+				targetURL:     targetURLStr,
+				backendPath:   cleanData,
+				agentName:     agentName,
+				ownerAPIKeyID: ownerAPIKeyID,
+				timestamp:     time.Now(),
 			}
 		}
 		s.mu.Unlock()
 
-		if cleanData != "" {
-			if coord := s.getCoordinator(); coord != nil {
-				if fwd := coord.Forwarder(); fwd != nil {
-					fwd.SetSessionBackendPath(realSessionID, cleanData)
+		if coord := s.getCoordinator(); coord != nil {
+			if fwd := coord.Forwarder(); fwd != nil {
+				if evictedSID != "" {
+					if df, ok := fwd.(*session.Forwarder); ok && df != nil {
+						df.DeleteSessionBackendPath(evictedSID)
+					}
+				}
+				if cleanData != "" {
+					fwd.SetSessionBackendPath(gatewaySessionID, cleanData)
 				}
 			}
 		}
@@ -395,6 +459,13 @@ func (s *SSEProxy) resolveSessionTarget(sid string) (string, bool) {
 		return binding.targetURL, true
 	}
 	return "", false
+}
+
+func (s *SSEProxy) resolveSessionBinding(sid string) (sessionBinding, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	binding, ok := s.sessionTargets[sid]
+	return binding, ok && binding.targetURL != ""
 }
 
 func (s *SSEProxy) getCoordinator() *session.InboundCoordinator {
@@ -457,21 +528,48 @@ func (s *SSEProxy) streamBridgeEvents(bridge *session.AgentSessionBridge, w io.W
 	}
 }
 
-func extractSessionID(r *http.Request) string {
-	clientSessionID := r.URL.Query().Get("sessionId")
-	if clientSessionID == "" {
-		clientSessionID = r.URL.Query().Get("session_id")
+// extractSessionID inspects explicit SSE query params and Streamable HTTP headers,
+// validates every value against session.ValidateSessionID, and rejects conflicting values.
+func extractSessionID(r *http.Request) (sessionID string, explicit bool, valid bool) {
+	if r == nil {
+		return "", false, true
 	}
-	if clientSessionID == "" {
-		clientSessionID = r.Header.Get("Mcp-Session-Id")
+	var resolved string
+	checkCandidate := func(raw string) bool {
+		if !session.ValidateSessionID(raw) {
+			return false
+		}
+		if explicit && raw != resolved {
+			return false
+		}
+		resolved = raw
+		explicit = true
+		return true
 	}
-	if clientSessionID == "" {
-		clientSessionID = r.Header.Get("mcp-session-id")
+
+	if r.URL != nil && r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		for _, key := range []string{"sessionId", "session_id"} {
+			if vals, ok := q[key]; ok {
+				for _, v := range vals {
+					if !checkCandidate(v) {
+						return "", true, false
+					}
+				}
+			}
+		}
 	}
-	if clientSessionID == "" {
-		clientSessionID = fmt.Sprintf("cl-%d-%x", time.Now().UnixNano(), time.Now().Nanosecond()%0xFFFF)
+
+	for _, v := range r.Header.Values("Mcp-Session-Id") {
+		if !checkCandidate(v) {
+			return "", true, false
+		}
 	}
-	return clientSessionID
+
+	if !explicit {
+		return "", false, true
+	}
+	return resolved, true, true
 }
 
 func extractTraceIDFromHeader(r *http.Request) string {

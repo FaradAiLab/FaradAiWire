@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { Pause, Play } from 'lucide-react'
+import { Pause, Play, X } from 'lucide-react'
 import type { AuditVerifyResponse } from '../types'
 import { api } from '../api'
 import { PAGE_SIZE } from './audit/formatters'
@@ -11,9 +11,10 @@ import { AuditMetricsStrip } from './audit/AuditMetricsStrip'
 import { AuditFilterBar } from './audit/AuditFilterBar'
 import { AuditEventList } from './audit/AuditEventList'
 import { AuditInspector } from './audit/AuditInspector'
+import { AuditSessionsPanel } from './audit/AuditSessionsPanel'
 import { SecurityEventsPanel } from './audit/SecurityEventsPanel'
 
-export type AuditSubTab = 'invocations' | 'security'
+export type AuditSubTab = 'invocations' | 'sessions' | 'security'
 
 export interface AuditLogsTabProps {
   initialSubTab?: AuditSubTab
@@ -28,12 +29,14 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
   const [activeTabs, setActiveTabs] = useState<Record<string, InspectorTab>>({})
   const [diffLayout, setDiffLayout] = useState<'unified' | 'split'>('unified')
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [sessionsRefreshSignal, setSessionsRefreshSignal] = useState(0)
   const [securityRefreshSignal, setSecurityRefreshSignal] = useState(0)
 
   const [verifying, setVerifying] = useState(false)
   const [verifyResult, setVerifyResult] = useState<AuditVerifyResponse | null>(null)
   const [verifyError, setVerifyError] = useState<string | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
+  const [sessionsError, setSessionsError] = useState<string | null>(null)
   const [securityError, setSecurityError] = useState<string | null>(null)
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'jsonl' | null>(null)
   const copyTimerRef = useRef<number | null>(null)
@@ -105,20 +108,37 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
   }, [])
 
   const activeError =
-    verifyError || exportError || (activeSubTab === 'invocations' ? stream.queryError : securityError)
+    verifyError ||
+    exportError ||
+    (activeSubTab === 'invocations'
+      ? stream.queryError
+      : activeSubTab === 'sessions'
+      ? sessionsError
+      : securityError)
 
   const hasActiveFilters = Boolean(
     stream.filterText.trim() ||
       stream.matchedRuleFilter.trim() ||
+      stream.sessionIdFilter.trim() ||
       stream.sinceInput ||
       stream.untilInput ||
       stream.selectedVerdict !== 'ALL'
   )
 
-  const refreshActiveTab = () =>
-    activeSubTab === 'invocations'
-      ? stream.fetchHistoricalLogs()
-      : setSecurityRefreshSignal((n) => n + 1)
+  const refreshActiveTab = () => {
+    if (activeSubTab === 'invocations') {
+      stream.fetchHistoricalLogs()
+    } else if (activeSubTab === 'sessions') {
+      setSessionsRefreshSignal((n) => n + 1)
+    } else {
+      setSecurityRefreshSignal((n) => n + 1)
+    }
+  }
+
+  const handleFilterSession = (sessionId: string) => {
+    stream.setSessionIdFilter(sessionId)
+    handleSelectSubTab('invocations')
+  }
 
   return (
     <div className="space-y-4">
@@ -142,13 +162,14 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
 
       <AuditStatusBanners
         activeError={activeError}
-        showRetry={Boolean(stream.queryError || securityError)}
+        showRetry={Boolean(stream.queryError || sessionsError || securityError)}
         verifyResult={verifyResult}
         onRetry={refreshActiveTab}
         onDismissError={() => {
           setVerifyError(null)
           setExportError(null)
           stream.setQueryError(null)
+          setSessionsError(null)
           setSecurityError(null)
         }}
         onDismissVerify={() => setVerifyResult(null)}
@@ -156,6 +177,12 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
 
       {activeSubTab === 'security' ? (
         <SecurityEventsPanel refreshSignal={securityRefreshSignal} onError={setSecurityError} />
+      ) : activeSubTab === 'sessions' ? (
+        <AuditSessionsPanel
+          refreshSignal={sessionsRefreshSignal}
+          onError={setSessionsError}
+          onSelectSession={handleFilterSession}
+        />
       ) : (
         <div id="audit-panel-invocations" role="tabpanel" aria-labelledby="audit-tab-invocations" className="space-y-3">
           {stream.isHistoricalMode && (
@@ -181,6 +208,29 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
             </div>
           )}
 
+          {stream.sessionIdFilter.trim() && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="px-3.5 py-2 rounded-xl border border-sky-300 bg-sky-50/80 dark:border-sky-500/40 dark:bg-sky-950/35 text-xs flex flex-wrap items-center justify-between gap-2 shadow-sm"
+            >
+              <div className="flex items-center gap-2 font-mono text-sky-900 dark:text-sky-200 min-w-0">
+                <span>Active Session Filter:</span>
+                <strong className="px-1.5 py-0.5 rounded bg-surface border border-sky-200 dark:border-sky-700/60 truncate max-w-[360px]">
+                  {stream.sessionIdFilter.trim()}
+                </strong>
+              </div>
+              <button
+                type="button"
+                onClick={() => stream.setSessionIdFilter('')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-surface hover:bg-surface-elevated text-primary border border-subtle transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear Session</span>
+              </button>
+            </div>
+          )}
+
           <AuditMetricsStrip
             summary={stream.summary}
             selectedVerdict={stream.selectedVerdict}
@@ -191,11 +241,13 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
           <AuditFilterBar
             filterText={stream.filterText}
             matchedRuleFilter={stream.matchedRuleFilter}
+            sessionIdFilter={stream.sessionIdFilter}
             sinceInput={stream.sinceInput}
             untilInput={stream.untilInput}
             selectedVerdict={stream.selectedVerdict}
             onFilterTextChange={stream.setFilterText}
             onMatchedRuleChange={stream.setMatchedRuleFilter}
+            onSessionIdChange={stream.setSessionIdFilter}
             onSinceChange={stream.setSinceInput}
             onUntilChange={stream.setUntilInput}
             onClearFilters={stream.clearFilters}
@@ -217,6 +269,7 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
                 onJumpToTop={stream.jumpToTop}
                 onSelectRow={stream.selectRow}
                 onCopyTrace={(traceId, rowKey) => copyToClipboard(traceId, `trace-${rowKey}`)}
+                onFilterSession={handleFilterSession}
                 onClearFilters={stream.clearFilters}
                 onPrevPage={() => stream.setOffset((prev) => Math.max(0, prev - PAGE_SIZE))}
                 onNextPage={() => stream.setOffset((prev) => prev + PAGE_SIZE)}
@@ -236,6 +289,7 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
                 onDiffLayoutChange={setDiffLayout}
                 onCopy={copyToClipboard}
                 onRetryDetail={stream.retryDetail}
+                onFilterSession={handleFilterSession}
                 onClose={stream.clearSelection}
               />
             </div>

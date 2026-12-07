@@ -52,6 +52,11 @@ type TelemetryAnalyticsReader interface {
 	GetAnalyticsSummary(ctx context.Context, window string) (*duckdb.AnalyticsSummary, error)
 }
 
+// TelemetrySessionsReader queries grouped MCP audit session summaries from DuckDB.
+type TelemetrySessionsReader interface {
+	QueryAuditSessions(ctx context.Context, filter duckdb.SessionQueryFilter) (*duckdb.SessionQueryResult, error)
+}
+
 // EventBroadcaster defines the multi-client live event stream interface for SSE endpoints.
 type EventBroadcaster interface {
 	Subscribe() (chan []*filter.AuditEvent, func())
@@ -428,6 +433,7 @@ func (a *AdminServer) Handler() http.Handler {
 	registerExactMethods(apiMux, "/admin/host/resources", a.handleHostResources, http.MethodGet)
 	registerExactMethods(apiMux, "/admin/guards/probe", a.handleGuardProbe, http.MethodGet, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/audit-logs", a.handleAuditLogs, http.MethodGet)
+	registerExactMethods(apiMux, "/admin/audit-sessions", a.handleAuditSessions, http.MethodGet)
 	registerExactMethods(apiMux, "/admin/audit-logs/events", a.handleLogEventsStream, http.MethodGet)
 	registerExactMethods(apiMux, "/admin/audit-logs/export", a.handleAuditLogsExport, http.MethodGet)
 	registerExactMethods(apiMux, "/admin/audit-logs/{id}", a.handleAuditLogDetail, http.MethodGet)

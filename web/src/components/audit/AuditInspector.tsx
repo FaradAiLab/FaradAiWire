@@ -38,6 +38,7 @@ interface AuditInspectorProps {
   onDiffLayoutChange: (layout: 'unified' | 'split') => void
   onCopy: (text: string, copyId: string) => void
   onRetryDetail: (rowKey: string, event: AuditEvent) => void
+  onFilterSession?: (sessionId: string) => void
   onClose: () => void
 }
 
@@ -56,6 +57,7 @@ export const AuditInspector: React.FC<AuditInspectorProps> = ({
   onDiffLayoutChange,
   onCopy,
   onRetryDetail,
+  onFilterSession,
   onClose,
 }) => {
   const drawerRef = useRef<HTMLDivElement>(null)
@@ -329,7 +331,7 @@ export const AuditInspector: React.FC<AuditInspectorProps> = ({
           )}
         </div>
 
-        <InspectorMetaFooter event={event} />
+        <InspectorMetaFooter event={event} onFilterSession={onFilterSession} />
       </div>
     )
   }

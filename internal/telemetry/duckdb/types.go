@@ -34,6 +34,7 @@ type AuditRecord struct {
 	ID                     string    `json:"id"`
 	Timestamp              time.Time `json:"timestamp"`
 	TraceID                string    `json:"trace_id,omitempty"`
+	SessionID              string    `json:"session_id,omitempty"`
 	AgentName              string    `json:"agent_name"`
 	ReleaseVersion         string    `json:"release_version"`
 	ToolName               string    `json:"tool_name"`
@@ -79,6 +80,7 @@ type QueryFilter struct {
 	AgentName   string
 	ToolName    string
 	TraceID     string
+	SessionID   string
 	MatchedRule string
 	Search      string
 	SummaryOnly bool
@@ -106,11 +108,44 @@ type QueryResult struct {
 	Summary *AuditQuerySummary `json:"summary,omitempty"`
 }
 
+// AuditSessionSummary represents aggregated telemetry metrics for a single MCP session.
+type AuditSessionSummary struct {
+	SessionID    string    `json:"session_id"`
+	AgentName    string    `json:"agent_name"`
+	FirstSeen    time.Time `json:"first_seen"`
+	LastSeen     time.Time `json:"last_seen"`
+	TotalCalls   int64     `json:"total_calls"`
+	AllowedCount int64     `json:"allowed_count"`
+	MaskedCount  int64     `json:"masked_count"`
+	AuditCount   int64     `json:"audit_count"`
+	BlockedCount int64     `json:"blocked_count"`
+	AvgLatencyMs float64   `json:"avg_latency_ms"`
+}
+
+// SessionQueryFilter defines criteria for querying grouped MCP audit sessions.
+type SessionQueryFilter struct {
+	Limit     int
+	Offset    int
+	AgentName string
+	Search    string
+	Since     *time.Time
+	Until     *time.Time
+}
+
+// SessionQueryResult represents the paginated result of an audit session query.
+type SessionQueryResult struct {
+	Sessions []AuditSessionSummary `json:"sessions"`
+	Total    int64                 `json:"total"`
+	Limit    int                   `json:"limit"`
+	Offset   int                   `json:"offset"`
+}
+
 // SecurityAuditRecord represents a persisted control-plane security audit record in DuckDB.
 type SecurityAuditRecord struct {
 	ID            string         `json:"id"`
 	Timestamp     time.Time      `json:"timestamp"`
 	TraceID       string         `json:"trace_id,omitempty"`
+	SessionID     string         `json:"session_id,omitempty"`
 	EventType     string         `json:"event_type"`
 	ActorID       string         `json:"actor_id"`
 	ActorRole     string         `json:"actor_role"`
@@ -131,6 +166,7 @@ type SecurityQueryFilter struct {
 	Offset    int
 	EventType string
 	ActorID   string
+	SessionID string
 	Outcome   string
 	Since     *time.Time
 	Until     *time.Time

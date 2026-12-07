@@ -1,5 +1,6 @@
 import React from 'react'
 import {
+  Activity,
   ArrowDown,
   Download,
   KeyRound,
@@ -96,6 +97,22 @@ export const AuditToolbar: React.FC<AuditToolbarProps> = ({
           >
             <ScrollText className="w-3.5 h-3.5" />
             <span>Tool Invocations</span>
+          </button>
+          <button
+            id="audit-tab-sessions"
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'sessions'}
+            aria-controls="audit-panel-sessions"
+            onClick={() => onSelectSubTab('sessions')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
+              activeSubTab === 'sessions'
+                ? 'bg-sky-50 text-sky-800 border border-sky-300 dark:bg-sky-500/15 dark:text-sky-200 dark:border-sky-400/40 shadow-sm'
+                : 'text-secondary hover:text-primary border border-transparent'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Sessions</span>
           </button>
           <button
             id="audit-tab-security"

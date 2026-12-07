@@ -146,8 +146,11 @@ func TestForwarder_ForwardDirectSSE_AndEndpointCallback(t *testing.T) {
 		recordedPath = path
 	})
 
-	if recordedSessionID != "upstream-sess-999" {
-		t.Errorf("expected recorded session ID 'upstream-sess-999', got '%s'", recordedSessionID)
+	if !strings.HasPrefix(recordedSessionID, "sess_") {
+		t.Errorf("expected gateway-owned 'sess_' session ID, got %q", recordedSessionID)
+	}
+	if gotBackend := f.SessionBackendSessionID(recordedSessionID); gotBackend != "upstream-sess-999" {
+		t.Errorf("expected internal upstream session ID 'upstream-sess-999', got %q", gotBackend)
 	}
 	if recordedPath != "/backend/message" {
 		t.Errorf("expected recorded path '/backend/message', got '%s'", recordedPath)
@@ -157,8 +160,11 @@ func TestForwarder_ForwardDirectSSE_AndEndpointCallback(t *testing.T) {
 	if !strings.Contains(bodyStr, "event: endpoint") {
 		t.Errorf("expected body to contain endpoint event: %s", bodyStr)
 	}
-	if !strings.Contains(bodyStr, "/message?sessionId=upstream-sess-999") {
-		t.Errorf("expected body to contain rewritten endpoint: %s", bodyStr)
+	if !strings.Contains(bodyStr, "/message?sessionId="+recordedSessionID) {
+		t.Errorf("expected body to contain rewritten gateway endpoint: %s", bodyStr)
+	}
+	if strings.Contains(bodyStr, "upstream-sess-999") {
+		t.Errorf("upstream session ID leaked into client endpoint event: %s", bodyStr)
 	}
 }
 

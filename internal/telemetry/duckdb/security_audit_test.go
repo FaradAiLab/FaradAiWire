@@ -162,6 +162,7 @@ func TestEngine_SecurityAuditLogs_IsolationAndRetention(t *testing.T) {
 		ID:           "sec-new",
 		Timestamp:    now,
 		TraceID:      "tr-sec-99",
+		SessionID:    "sess_999999999999999999999999",
 		EventType:    "API_KEY_CREATE",
 		ActorID:      "key-admin-1",
 		ActorRole:    "Admin",
@@ -201,10 +202,25 @@ func TestEngine_SecurityAuditLogs_IsolationAndRetention(t *testing.T) {
 		t.Fatalf("expected 1 retained security audit event, got total=%d len=%d", secRes.Total, len(secRes.Events))
 	}
 	got := secRes.Events[0]
-	if got.ID != "sec-new" || got.ActorID != "key-admin-1" || got.EventType != "API_KEY_CREATE" {
+	if got.ID != "sec-new" || got.ActorID != "key-admin-1" || got.EventType != "API_KEY_CREATE" || got.SessionID != "sess_999999999999999999999999" {
 		t.Fatalf("unexpected security audit record: %+v", got)
 	}
 	if got.IntegrityHash == "" {
 		t.Fatal("expected non-empty IntegrityHash on security_audit_logs row")
+	}
+
+	sessSecRes, err := engine.QuerySecurityAuditLogs(ctx, SecurityQueryFilter{
+		SessionID: "sess_999999999999999999999999",
+		Limit:     10,
+	})
+	if err != nil || sessSecRes.Total != 1 || sessSecRes.Events[0].ID != "sec-new" {
+		t.Fatalf("expected 1 row filtering security logs by session_id, got res=%+v err=%v", sessSecRes, err)
+	}
+	emptySecRes, err := engine.QuerySecurityAuditLogs(ctx, SecurityQueryFilter{
+		SessionID: "sess_does_not_exist",
+		Limit:     10,
+	})
+	if err != nil || emptySecRes.Total != 0 {
+		t.Fatalf("expected 0 rows for non-matching session_id, got res=%+v err=%v", emptySecRes, err)
 	}
 }

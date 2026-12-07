@@ -11,6 +11,8 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
@@ -353,5 +355,35 @@ func TestBuilder_Build_ToolDispatcherBlocksCloudMetadataSSRF(t *testing.T) {
 	msg := strings.ToLower(res.Response.Error.Message)
 	if !strings.Contains(msg, "metadata") && !strings.Contains(msg, "ssrf") && !strings.Contains(msg, "blocked") {
 		t.Fatalf("expected cloud metadata/SSRF block error in Streamable HTTP tool call, got: %q", res.Response.Error.Message)
+	}
+}
+
+type captureSecAudit struct {
+	events []*filter.SecurityAuditEvent
+}
+
+func (c *captureSecAudit) LogSecurityEvent(ev *filter.SecurityAuditEvent) {
+	c.events = append(c.events, ev)
+}
+
+func TestHitlResolutionSecurityCallback_PropagatesSessionID(t *testing.T) {
+	capLog := &captureSecAudit{}
+	cb := hitlResolutionSecurityCallback(capLog)
+	if cb == nil {
+		t.Fatal("expected non-nil callback")
+	}
+	cb(hitltypes.HITLResolutionInfo{
+		CallID:          "call-hitl-1",
+		SessionID:       "sess_hitl_0123456789abcdef",
+		ToolName:        "exec_cmd",
+		Approved:        true,
+		ApprovedBy:      "local-operator",
+		ApprovalChannel: "web_rest",
+		Outcome:         "allowed",
+		ActorIP:         "127.0.0.1",
+		DecisionEngine:  "STRICT_HITL_GATE",
+	})
+	if len(capLog.events) != 1 || capLog.events[0].SessionID != "sess_hitl_0123456789abcdef" {
+		t.Fatalf("expected SecurityAuditEvent with SessionID, got %+v", capLog.events)
 	}
 }

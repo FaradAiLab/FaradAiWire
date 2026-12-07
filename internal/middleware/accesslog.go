@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -10,6 +11,25 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 )
+
+type requestLogMetaKey struct{}
+
+// RequestLogMeta carries validated post-auth identifiers back from inner HTTP handlers
+// to the outer AccessLog middleware without logging raw URL query strings.
+type RequestLogMeta struct {
+	SessionID string
+	TraceID   string
+	AgentName string
+}
+
+// GetRequestLogMeta returns the request-scoped mutable log metadata carrier if present.
+func GetRequestLogMeta(ctx context.Context) *RequestLogMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(requestLogMetaKey{}).(*RequestLogMeta)
+	return meta
+}
 
 type accessLogResponseWriter struct {
 	w           http.ResponseWriter
@@ -74,6 +94,8 @@ func AccessLogWithLogger(port string, logger *slog.Logger, reg *metrics.Registry
 				w:          w,
 				statusCode: http.StatusOK,
 			}
+			meta := &RequestLogMeta{}
+			r = r.WithContext(context.WithValue(r.Context(), requestLogMetaKey{}, meta))
 
 			next.ServeHTTP(rw, r)
 
@@ -107,7 +129,8 @@ func AccessLogWithLogger(port string, logger *slog.Logger, reg *metrics.Registry
 			if r.URL != nil && r.URL.Path != "" {
 				path = r.URL.Path
 			}
-			log.Log(r.Context(), level, "HTTP request",
+			var attrBuf [10]slog.Attr
+			attrs := append(attrBuf[:0],
 				slog.String("port", port),
 				slog.String("method", r.Method),
 				slog.String("path", path),
@@ -116,6 +139,16 @@ func AccessLogWithLogger(port string, logger *slog.Logger, reg *metrics.Registry
 				slog.Float64("duration_ms", float64(duration.Microseconds())/1000.0),
 				slog.String("client_ip", ClientIP(r)),
 			)
+			if meta.SessionID != "" {
+				attrs = append(attrs, slog.String("session_id", meta.SessionID))
+			}
+			if meta.TraceID != "" {
+				attrs = append(attrs, slog.String("trace_id", meta.TraceID))
+			}
+			if meta.AgentName != "" {
+				attrs = append(attrs, slog.String("agent_name", meta.AgentName))
+			}
+			log.LogAttrs(r.Context(), level, "HTTP request", attrs...)
 		})
 	}
 }

@@ -14,6 +14,8 @@ const (
 	UserContextKey = types.UserContextKey
 	// TraceIDContextKey stores the trace ID in the request context.
 	TraceIDContextKey = types.TraceIDContextKey
+	// SessionIDContextKey stores the canonical MCP session ID in the request context.
+	SessionIDContextKey = types.SessionIDContextKey
 	// InvocationIDContextKey stores the unique per-call invocation record ID across request and response phases.
 	InvocationIDContextKey ContextKey = "invocation_id"
 	// ToolNameContextKey stores the tool name in request/response context.
@@ -95,6 +97,12 @@ var WithToolName = types.WithToolName
 
 // GetToolName extracts the active MCP tool name from context, returning "" if not set.
 var GetToolName = types.GetToolName
+
+// WithSessionID binds the canonical MCP session ID to the context.
+var WithSessionID = types.WithSessionID
+
+// GetSessionID extracts the canonical MCP session ID from context, returning "" if not set.
+var GetSessionID = types.GetSessionID
 
 // GetAgentName resolves the active agent profile name from context, supporting typed
 // AgentNameContextKey and legacy string keys ("agent_name", "agent").

@@ -13,7 +13,7 @@ FaradAiWire embeds its React + Tailwind Web Console directly into the binary on 
 
 - **Loopback vs. Remote Access:** Bound to `127.0.0.1:19415` by default for zero-friction local inspection. When bound to a non-loopback address (`--admin-host 0.0.0.0`), `AuthGateModal` requires an `Admin` key (`faradaiwire token`), exchanging it via `POST /admin/auth/session` for an `HttpOnly` `faw_admin_session` cookie. Repeated failed logins trigger HTTP `429 TOO_MANY_ATTEMPTS` with an accessible live `Retry-After` lockout countdown.
 - **3-State Theme Toggle:** Switch between **System**, **Light**, and **Dark** themes in the header (persisted in `localStorage` under `faradaiwire_theme`).
-- **Hash Deep-Linking:** Share or bookmark direct views via `#overview`, `#protocols` (`#tools`), `#agents`, `#guardrails`, `#policy-packs`, `#guards`, `#audit`, and `#audit/security`.
+- **Hash Deep-Linking:** Share or bookmark direct views via `#overview`, `#protocols` (`#tools`), `#agents`, `#guardrails`, `#policy-packs`, `#guards`, `#audit`, `#audit/sessions`, and `#audit/security`.
 
 ---
 
@@ -28,8 +28,9 @@ FaradAiWire embeds its React + Tailwind Web Console directly into the binary on 
 4. **Security Guardrails (`#guardrails`):**
    - **DLP & Policy Packs (`#policy-packs`):** Inspect the **10 built-in Policy Packs** (**47 canonical rules**), custom regex rules, and the **Live DLP Diagnostics Sandbox**. See [Policy Packs & Simulator](/docs/wire/08-web-console/policy-packs/).
    - **AI Guard (`#guards`):** Manage local/sidecar AI Guard models (`laya-mlx`, `qwen3guard`, `granite-guardian`, `liquid-d1`, `pplx-decider-flash`, `mica-v0.5`), view the **FAB Benchmark Leaderboard & Hardware Matrix**, monitor host RAM/CPU compatibility via `/admin/host/resources`, configure discovery (`auto`/`ollama`/`docker`/`custom`), and tune `default_action` / `critical_tools`.
-5. **Audit Logs (`#audit`, `#audit/security`):**
-   - **Invocations:** Live SSE stream (`GET /admin/audit-logs/events`, auto-pauses when the browser tab is hidden) paired with an expandable **Audit Inspector** offering four tabs: **Payloads**, **Diff** (unmasked vs redacted side-by-side comparison when local retention is active), **JSON**, and **Raw**.
+5. **Audit Logs (`#audit`, `#audit/sessions`, `#audit/security`):**
+   - **Invocations:** Live SSE stream (`GET /admin/audit-logs/events`, auto-pauses when the browser tab is hidden) with client- and server-side `session_id` filtering, clickable `session_id` badges in rows and footer, a clearable active-session filter banner, and an expandable **Audit Inspector** offering four tabs: **Payloads**, **Diff** (unmasked vs redacted side-by-side comparison when local retention is active), **JSON**, and **Raw**.
+   - **Sessions:** Grouped stateful MCP session table (`GET /admin/audit-sessions`) showing `session_id`, profile, first/last seen timestamps, call & verdict counts, and average latency with one-click drill-down into filtered invocations.
    - **Security Events:** Dedicated view of control-plane events (`security_audit_logs` — logins, lockouts, API key CRUD, native exports, HITL resolutions).
    - **Integrity & Exports:** One-click **Verify Integrity** (`GET /admin/audit/verify`) and bounded **CSV / JSONL export** (`GET /admin/audit-logs/export`).
 

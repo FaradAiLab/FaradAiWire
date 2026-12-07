@@ -21,6 +21,9 @@ var ErrBridgeAlreadyExists = errors.New("session bridge already exists")
 // ErrBridgeAgentMismatch is returned when an existing clientSessionID is reused for a different target agent.
 var ErrBridgeAgentMismatch = errors.New("session bridge belongs to a different agent")
 
+// ErrBridgeKeyMismatch is returned when an existing clientSessionID is reused by a different API key.
+var ErrBridgeKeyMismatch = errors.New("session bridge belongs to a different API key")
+
 // Manager orchestrates multi-agent client session bridges and upstream connections.
 type Manager struct {
 	repo          agent.Resolver
@@ -87,12 +90,21 @@ func (m *Manager) getMaxIdleTimeout() (time.Duration, bool) {
 	return 0, false
 }
 
-// GetBridge retrieves an existing bridge by clientSessionID.
-func (m *Manager) GetBridge(clientSessionID string) (*AgentSessionBridge, bool) {
+// PeekBridge retrieves an existing bridge by clientSessionID without extending its LastActive timestamp.
+func (m *Manager) PeekBridge(clientSessionID string) (*AgentSessionBridge, bool) {
 	m.bridgesMu.RLock()
 	bridge, ok := m.bridges[clientSessionID]
 	m.bridgesMu.RUnlock()
 	if ok && bridge != nil {
+		return bridge, true
+	}
+	return nil, false
+}
+
+// GetBridge retrieves an existing bridge by clientSessionID and updates its LastActive timestamp.
+func (m *Manager) GetBridge(clientSessionID string) (*AgentSessionBridge, bool) {
+	bridge, ok := m.PeekBridge(clientSessionID)
+	if ok {
 		bridge.Touch()
 		return bridge, true
 	}
@@ -114,9 +126,13 @@ func (m *Manager) HasActiveSessions(agentName string) bool {
 // CreateBridge initializes a multi-protocol bridge for the given agent and dials attached upstreams in parallel.
 // It fails closed with ErrBridgeAlreadyExists if clientSessionID already maps to an active bridge.
 func (m *Manager) CreateBridge(parentCtx context.Context, agentName, clientSessionID string, headers http.Header) (*AgentSessionBridge, error) {
+	return m.CreateBridgeWithOwner(parentCtx, agentName, clientSessionID, "", headers)
+}
+
+// CreateBridgeWithOwner initializes a multi-protocol bridge bound to agentName and ownerAPIKeyID.
+func (m *Manager) CreateBridgeWithOwner(parentCtx context.Context, agentName, clientSessionID, ownerAPIKeyID string, headers http.Header) (*AgentSessionBridge, error) {
 	if clientSessionID == "" {
-		seq := m.bridgeSeq.Add(1)
-		clientSessionID = fmt.Sprintf("cl-%d-%x", time.Now().UnixNano(), seq&0xFFFF)
+		clientSessionID = GenerateSessionID("sess")
 	} else {
 		m.bridgesMu.RLock()
 		_, exists := m.bridges[clientSessionID]
@@ -126,7 +142,7 @@ func (m *Manager) CreateBridge(parentCtx context.Context, agentName, clientSessi
 		}
 	}
 
-	bridge, err := m.dialBridge(parentCtx, agentName, clientSessionID, headers)
+	bridge, err := m.dialBridge(parentCtx, agentName, clientSessionID, ownerAPIKeyID, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -145,19 +161,25 @@ func (m *Manager) CreateBridge(parentCtx context.Context, agentName, clientSessi
 
 // GetOrCreateBridge atomically retrieves an active bridge for clientSessionID or creates and stores a new one.
 func (m *Manager) GetOrCreateBridge(parentCtx context.Context, agentName, clientSessionID string, headers http.Header) (*AgentSessionBridge, error) {
+	return m.GetOrCreateBridgeWithOwner(parentCtx, agentName, clientSessionID, "", headers)
+}
+
+// GetOrCreateBridgeWithOwner atomically retrieves an active bridge matching (agentName, ownerAPIKeyID)
+// or creates and stores a new one bound to both.
+func (m *Manager) GetOrCreateBridgeWithOwner(parentCtx context.Context, agentName, clientSessionID, ownerAPIKeyID string, headers http.Header) (*AgentSessionBridge, error) {
 	if clientSessionID != "" {
 		if existing, ok := m.GetBridge(clientSessionID); ok {
-			if !strings.EqualFold(existing.AgentName, agentName) {
-				return nil, fmt.Errorf("%w: session %q bound to %q cannot access %q", ErrBridgeAgentMismatch, clientSessionID, existing.AgentName, agentName)
+			if err := validateBridgeOwnership(existing, clientSessionID, agentName, ownerAPIKeyID); err != nil {
+				return nil, err
 			}
+			existing.Touch()
 			return existing, nil
 		}
 	} else {
-		seq := m.bridgeSeq.Add(1)
-		clientSessionID = fmt.Sprintf("cl-%d-%x", time.Now().UnixNano(), seq&0xFFFF)
+		clientSessionID = GenerateSessionID("sess")
 	}
 
-	bridge, err := m.dialBridge(parentCtx, agentName, clientSessionID, headers)
+	bridge, err := m.dialBridge(parentCtx, agentName, clientSessionID, ownerAPIKeyID, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -166,8 +188,8 @@ func (m *Manager) GetOrCreateBridge(parentCtx context.Context, agentName, client
 	if existing, exists := m.bridges[clientSessionID]; exists && existing != nil {
 		m.bridgesMu.Unlock()
 		bridge.Close()
-		if !strings.EqualFold(existing.AgentName, agentName) {
-			return nil, fmt.Errorf("%w: session %q bound to %q cannot access %q", ErrBridgeAgentMismatch, clientSessionID, existing.AgentName, agentName)
+		if err := validateBridgeOwnership(existing, clientSessionID, agentName, ownerAPIKeyID); err != nil {
+			return nil, err
 		}
 		existing.Touch()
 		return existing, nil
@@ -178,7 +200,20 @@ func (m *Manager) GetOrCreateBridge(parentCtx context.Context, agentName, client
 	return bridge, nil
 }
 
-func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSessionID string, headers http.Header) (*AgentSessionBridge, error) {
+func validateBridgeOwnership(existing *AgentSessionBridge, sessionID, agentName, ownerAPIKeyID string) error {
+	if existing == nil {
+		return nil
+	}
+	if agentName != "" && existing.AgentName != "" && !strings.EqualFold(existing.AgentName, agentName) {
+		return fmt.Errorf("%w: session %q bound to %q cannot access %q", ErrBridgeAgentMismatch, sessionID, existing.AgentName, agentName)
+	}
+	if existing.OwnerAPIKeyID != "" && existing.OwnerAPIKeyID != ownerAPIKeyID {
+		return fmt.Errorf("%w: session %q is owned by a different API key", ErrBridgeKeyMismatch, sessionID)
+	}
+	return nil
+}
+
+func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSessionID, ownerAPIKeyID string, headers http.Header) (*AgentSessionBridge, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -193,6 +228,7 @@ func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSession
 	bridge := &AgentSessionBridge{
 		ClientSessionID: clientSessionID,
 		AgentName:       agentName,
+		OwnerAPIKeyID:   ownerAPIKeyID,
 		Upstreams:       make(map[string]*UpstreamSession),
 		NameToID:        make(map[string]string),
 		EventCh:         make(chan SSEEvent, 128),
@@ -377,7 +413,7 @@ func (m *Manager) StartCleanupLoop(ctx context.Context, interval, maxIdle time.D
 				// Execute callbacks outside global manager lock to prevent lock convoys
 				for _, b := range staleBridges {
 					slog.Info("Evicting idle session bridge",
-						slog.String("client_session_id", b.ClientSessionID),
+						slog.String("session_id", b.ClientSessionID),
 						slog.String("agent", b.AgentName),
 					)
 					b.Close()

@@ -243,6 +243,7 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 		}
 		types.SetHITLResolution(ctx, approved, approvedBy, "webhook")
 		h.emitResolved(hitltypes.HITLResolutionInfo{
+			SessionID:       types.GetSessionID(ctx),
 			ToolName:        callParams.Name,
 			Approved:        approved,
 			ApprovedBy:      approvedBy,
@@ -261,6 +262,7 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 		defer cancel()
 
 		hitlReq := &hitltypes.HITLRequest{
+			SessionID:      types.GetSessionID(ctx),
 			ToolName:       callParams.Name,
 			Arguments:      argsMap,
 			RiskScore:      1.0,
@@ -290,6 +292,7 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 		}
 		types.SetHITLResolution(ctx, approved, approvedBy, "cli_tty")
 		h.emitResolved(hitltypes.HITLResolutionInfo{
+			SessionID:       types.GetSessionID(ctx),
 			ToolName:        callParams.Name,
 			Approved:        approved,
 			ApprovedBy:      approvedBy,

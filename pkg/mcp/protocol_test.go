@@ -57,3 +57,44 @@ func TestProtocolPublicAPI(t *testing.T) {
 		t.Errorf("expected result status 'ok'")
 	}
 }
+
+func TestExtractTraceID_ParamsMetaPrecedence(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "params._meta trace_id",
+			raw:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","_meta":{"trace_id":"spec-tr-1"}}}`,
+			want: "spec-tr-1",
+		},
+		{
+			name: "params._meta traceId camelCase",
+			raw:  `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t","_meta":{"traceId":"spec-tr-2"}}}`,
+			want: "spec-tr-2",
+		},
+		{
+			name: "params._meta overrides legacy meta",
+			raw:  `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"t","_meta":{"trace_id":"spec-wins"}},"meta":{"trace_id":"legacy"}}`,
+			want: "spec-wins",
+		},
+		{
+			name: "absent meta returns empty",
+			raw:  `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"t"}}`,
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _, isReq, err := mcp.ParseMessage([]byte(tc.raw))
+			if err != nil || !isReq || req == nil {
+				t.Fatalf("ParseMessage failed: isReq=%v err=%v", isReq, err)
+			}
+			if got := req.ExtractTraceID(); got != tc.want {
+				t.Errorf("ExtractTraceID() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

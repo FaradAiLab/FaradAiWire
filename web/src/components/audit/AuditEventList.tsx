@@ -18,6 +18,7 @@ interface AuditEventListProps {
   onJumpToTop: () => void
   onSelectRow: (rowKey: string, event: AuditEvent) => void
   onCopyTrace: (traceId: string, rowKey: string) => void
+  onFilterSession?: (sessionId: string) => void
   onClearFilters: () => void
   onPrevPage: () => void
   onNextPage: () => void
@@ -37,6 +38,7 @@ export const AuditEventList: React.FC<AuditEventListProps> = ({
   onJumpToTop,
   onSelectRow,
   onCopyTrace,
+  onFilterSession,
   onClearFilters,
   onPrevPage,
   onNextPage,
@@ -129,6 +131,7 @@ export const AuditEventList: React.FC<AuditEventListProps> = ({
                 copiedTrace={copiedId === `trace-${key}`}
                 onSelect={onSelectRow}
                 onCopyTrace={onCopyTrace}
+                onFilterSession={onFilterSession}
               />
             )
           })

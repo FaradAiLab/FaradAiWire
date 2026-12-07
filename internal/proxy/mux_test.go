@@ -123,7 +123,7 @@ func TestAgentSessionBridge_ParallelDialAndMultiplexing(t *testing.T) {
 
 	reader := bufio.NewReader(clientResp.Body)
 
-	// Event 1 should be unified endpoint with cl- session ID
+	// Event 1 should be unified endpoint with gateway sess_ session ID
 	line1, _ := reader.ReadString('\n')
 	line2, _ := reader.ReadString('\n')
 	reader.ReadString('\n') // Empty line
@@ -131,8 +131,8 @@ func TestAgentSessionBridge_ParallelDialAndMultiplexing(t *testing.T) {
 	if !strings.HasPrefix(line1, "event: endpoint") {
 		t.Fatalf("Expected event: endpoint, got: %s", line1)
 	}
-	if !strings.Contains(line2, "/sse/"+agentName+"/message?sessionId=cl-") {
-		t.Fatalf("Expected unified endpoint path with cl- sessionId, got: %s", line2)
+	if !strings.Contains(line2, "/sse/"+agentName+"/message?sessionId=sess_") {
+		t.Fatalf("Expected unified endpoint path with sess_ sessionId, got: %s", line2)
 	}
 
 	endpointURL := strings.TrimPrefix(strings.TrimSpace(line2), "data: ")

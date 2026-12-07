@@ -10,6 +10,8 @@ const (
 	UserContextKey ContextKey = "user"
 	// TraceIDContextKey stores the trace ID in the request context.
 	TraceIDContextKey ContextKey = "trace_id"
+	// SessionIDContextKey stores the canonical MCP session ID in the request context.
+	SessionIDContextKey ContextKey = "session_id"
 	// ToolNameContextKey stores the tool name in request/response context.
 	ToolNameContextKey ContextKey = "tool_name"
 	// PathTypeContextKey stores the execution path type (FAST_PATH / DEEP_PATH) in context.
@@ -54,6 +56,24 @@ func GetToolName(ctx context.Context) string {
 		return ""
 	}
 	if val := ctx.Value(ToolNameContextKey); val != nil {
+		if s, ok := val.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// WithSessionID binds the canonical MCP session ID to the context.
+func WithSessionID(ctx context.Context, sessionID string) context.Context {
+	return context.WithValue(ctx, SessionIDContextKey, sessionID)
+}
+
+// GetSessionID extracts the canonical MCP session ID from context, returning "" if not set.
+func GetSessionID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val := ctx.Value(SessionIDContextKey); val != nil {
 		if s, ok := val.(string); ok {
 			return s
 		}

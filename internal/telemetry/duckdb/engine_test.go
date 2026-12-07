@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -1035,6 +1036,230 @@ func BenchmarkQueryAuditLogs(b *testing.B) {
 		res, qErr := engine.QueryAuditLogs(ctx, QueryFilter{SummaryOnly: true, Limit: 50, Offset: 0})
 		if qErr != nil || res == nil || res.Total != 1000 {
 			b.Fatalf("unexpected benchmark query result: res=%+v err=%v", res, qErr)
+		}
+	}
+}
+
+func TestEngine_StrictIDPairing_SharedTraceIDDoesNotCollide(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "strict_id_pairing.duckdb")
+	engine, err := New(Config{DBPath: dbPath, BufferSize: 100, BatchFlushMs: 10})
+	if err != nil {
+		t.Fatalf("New engine failed: %v", err)
+	}
+	defer engine.Close()
+
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	const sharedTrace = "shared-trace-1"
+
+	// Same-batch requests and responses sharing an external TraceID
+	engine.LogEvent(&filter.AuditEvent{
+		ID:              "inv-a",
+		TraceID:         sharedTrace,
+		SessionID:       "sess_aaaaaaaaaaaaaaaaaaaaaaaa",
+		Timestamp:       base,
+		AgentName:       "alpha",
+		Method:          "tools/call",
+		ToolName:        "tool_a",
+		Phase:           filter.AuditPhaseRequest,
+		Decision:        filter.DecisionPending,
+		RequestDecision: filter.DecisionAllowed,
+		OriginalRequest: `{"inv":"a"}`,
+	})
+	engine.LogEvent(&filter.AuditEvent{
+		ID:               "inv-a",
+		TraceID:          sharedTrace,
+		SessionID:        "sess_aaaaaaaaaaaaaaaaaaaaaaaa",
+		Timestamp:        base.Add(5 * time.Millisecond),
+		AgentName:        "alpha",
+		Method:           "response",
+		ToolName:         "tool_a",
+		Phase:            filter.AuditPhaseResponse,
+		Decision:         filter.DecisionAllowed,
+		ResponseDecision: filter.DecisionAllowed,
+		Response:         `{"resp":"a"}`,
+	})
+	engine.LogEvent(&filter.AuditEvent{
+		ID:              "inv-b",
+		TraceID:         sharedTrace,
+		SessionID:       "sess_aaaaaaaaaaaaaaaaaaaaaaaa",
+		Timestamp:       base.Add(10 * time.Millisecond),
+		AgentName:       "alpha",
+		Method:          "tools/call",
+		ToolName:        "tool_b",
+		Phase:           filter.AuditPhaseRequest,
+		Decision:        filter.DecisionPending,
+		RequestDecision: filter.DecisionAllowed,
+		OriginalRequest: `{"inv":"b"}`,
+	})
+	if err := engine.Flush(); err != nil {
+		t.Fatalf("flush 1 failed: %v", err)
+	}
+
+	// Cross-batch response for inv-b sharing the same external TraceID must pair strictly with inv-b
+	engine.LogEvent(&filter.AuditEvent{
+		ID:               "inv-b",
+		TraceID:          sharedTrace,
+		SessionID:        "sess_aaaaaaaaaaaaaaaaaaaaaaaa",
+		Timestamp:        base.Add(20 * time.Millisecond),
+		AgentName:        "alpha",
+		Method:           "response",
+		ToolName:         "tool_b",
+		Phase:            filter.AuditPhaseResponse,
+		Decision:         filter.DecisionBlocked,
+		ResponseDecision: filter.DecisionBlocked,
+		Response:         `{"resp":"b-blocked"}`,
+	})
+	if err := engine.Flush(); err != nil {
+		t.Fatalf("flush 2 failed: %v", err)
+	}
+
+	ctx := context.Background()
+	recA, err := engine.GetAuditLogByID(ctx, "inv-a")
+	if err != nil {
+		t.Fatalf("GetAuditLogByID inv-a: %v", err)
+	}
+	if recA.Decision != filter.DecisionAllowed || recA.Response != `{"resp":"a"}` {
+		t.Fatalf("inv-a contaminated by shared TraceID: %+v", recA)
+	}
+
+	recB, err := engine.GetAuditLogByID(ctx, "inv-b")
+	if err != nil {
+		t.Fatalf("GetAuditLogByID inv-b: %v", err)
+	}
+	if recB.Decision != filter.DecisionBlocked || recB.Response != `{"resp":"b-blocked"}` {
+		t.Fatalf("inv-b did not receive its paired response: %+v", recB)
+	}
+
+	if _, err := engine.GetAuditLogByID(ctx, sharedTrace); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for GetAuditLogByID(sharedTrace), got %v", err)
+	}
+}
+
+func TestEngine_SessionIDFilterSearchAndQueryAuditSessions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sessions_query.duckdb")
+	engine, err := New(Config{DBPath: dbPath, BufferSize: 100, BatchFlushMs: 10})
+	if err != nil {
+		t.Fatalf("New engine failed: %v", err)
+	}
+	defer engine.Close()
+
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	sess1 := "sess_111111111111111111111111"
+	sess2 := "sess_222222222222222222222222"
+
+	events := []*filter.AuditEvent{
+		// Session 1: 3 calls (ALLOWED, MASKED via response completion, BLOCKED), older last_seen than sess2
+		{ID: "s1-1", TraceID: "tr-s1-1", SessionID: sess1, Timestamp: base, AgentName: "alpha", ToolName: "read", Decision: filter.DecisionAllowed, LatencyMs: 10},
+		{ID: "s1-2", TraceID: "tr-s1-2", SessionID: sess1, Timestamp: base.Add(1 * time.Minute), AgentName: "alpha", ToolName: "search", Phase: filter.AuditPhaseRequest, Decision: filter.DecisionPending, RequestDecision: filter.DecisionAllowed, LatencyMs: 10},
+		{ID: "s1-2", TraceID: "tr-s1-2", SessionID: sess1, Timestamp: base.Add(1*time.Minute + 5*time.Millisecond), AgentName: "alpha", ToolName: "search", Phase: filter.AuditPhaseResponse, Decision: filter.DecisionMasked, ResponseDecision: filter.DecisionMasked, LatencyMs: 20},
+		{ID: "s1-3", TraceID: "tr-s1-3", SessionID: sess1, Timestamp: base.Add(2 * time.Minute), AgentName: "alpha", ToolName: "exec", Decision: filter.DecisionBlocked, LatencyMs: 30},
+		// Session 2: 1 AUDIT call, newer last_seen
+		{ID: "s2-1", TraceID: "tr-s2-1", SessionID: sess2, Timestamp: base.Add(5 * time.Minute), AgentName: "beta", ToolName: "list", Decision: filter.DecisionAudit, LatencyMs: 12},
+		// Stateless call: empty SessionID must appear in QueryAuditLogs total, NOT in QueryAuditSessions
+		{ID: "st-1", TraceID: "tr-st-1", SessionID: "", Timestamp: base.Add(6 * time.Minute), AgentName: "beta", ToolName: "ping", Decision: filter.DecisionAllowed, LatencyMs: 5},
+	}
+	for _, ev := range events {
+		engine.LogEvent(ev)
+	}
+	if err := engine.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Exact SessionID CTE pushdown filter
+	filtered, err := engine.QueryAuditLogs(ctx, QueryFilter{SessionID: sess1, Limit: 20})
+	if err != nil {
+		t.Fatalf("QueryAuditLogs SessionID: %v", err)
+	}
+	if filtered.Total != 3 || len(filtered.Logs) != 3 {
+		t.Fatalf("expected 3 rows for sess1, got total=%d len=%d", filtered.Total, len(filtered.Logs))
+	}
+	if filtered.Logs[0].SessionID != sess1 {
+		t.Fatalf("expected SessionID=%q persisted on AuditRecord, got %q", sess1, filtered.Logs[0].SessionID)
+	}
+
+	// q ILIKE search on session_id
+	searched, err := engine.QueryAuditLogs(ctx, QueryFilter{Search: "222222", Limit: 20})
+	if err != nil {
+		t.Fatalf("QueryAuditLogs Search session_id: %v", err)
+	}
+	if searched.Total != 1 || searched.Logs[0].ID != "s2-1" {
+		t.Fatalf("expected 1 match for session_id search, got %+v", searched)
+	}
+
+	// QueryAuditSessions ordering, aggregation, and stateless exclusion
+	sessRes, err := engine.QueryAuditSessions(ctx, SessionQueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryAuditSessions: %v", err)
+	}
+	if sessRes.Total != 2 || len(sessRes.Sessions) != 2 {
+		t.Fatalf("expected 2 non-empty sessions, got total=%d len=%d (%+v)", sessRes.Total, len(sessRes.Sessions), sessRes)
+	}
+	if sessRes.Sessions[0].SessionID != sess2 {
+		t.Fatalf("expected newest session %q first, got %q", sess2, sessRes.Sessions[0].SessionID)
+	}
+	s2 := sessRes.Sessions[0]
+	if s2.TotalCalls != 1 || s2.AuditCount != 1 || s2.AgentName != "beta" {
+		t.Fatalf("unexpected sess2 summary: %+v", s2)
+	}
+
+	s1 := sessRes.Sessions[1]
+	if s1.SessionID != sess1 || s1.AgentName != "alpha" || s1.TotalCalls != 3 ||
+		s1.AllowedCount != 1 || s1.MaskedCount != 1 || s1.BlockedCount != 1 || s1.AuditCount != 0 {
+		t.Fatalf("unexpected sess1 summary: %+v", s1)
+	}
+	// Latency for s1-1=10, s1-2=(10+20)=30, s1-3=30 -> avg = 70/3
+	if s1.AvgLatencyMs < 23.0 || s1.AvgLatencyMs > 23.5 {
+		t.Fatalf("unexpected sess1 AvgLatencyMs: got %f", s1.AvgLatencyMs)
+	}
+
+	// Filter QueryAuditSessions by agent_name and Search
+	filteredSess, err := engine.QueryAuditSessions(ctx, SessionQueryFilter{AgentName: "alpha", Search: "111111"})
+	if err != nil {
+		t.Fatalf("QueryAuditSessions filtered: %v", err)
+	}
+	if filteredSess.Total != 1 || filteredSess.Sessions[0].SessionID != sess1 {
+		t.Fatalf("unexpected filtered sessions: %+v", filteredSess)
+	}
+}
+
+func BenchmarkEngine_QueryAuditSessions(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "bench_sessions.duckdb")
+	engine, err := New(Config{DBPath: dbPath, BufferSize: 2048, BatchFlushMs: 10})
+	if err != nil {
+		b.Fatalf("New engine failed: %v", err)
+	}
+	defer engine.Close()
+
+	base := time.Now().UTC().Add(-1 * time.Hour)
+	largePayload := strings.Repeat("payload-blob-", 512)
+	for i := 0; i < 1000; i++ {
+		engine.LogEvent(&filter.AuditEvent{
+			ID:              fmt.Sprintf("bs-%d", i),
+			TraceID:         fmt.Sprintf("btr-%d", i),
+			SessionID:       fmt.Sprintf("sess_%024x", i%25),
+			Timestamp:       base.Add(time.Duration(i) * time.Millisecond),
+			AgentName:       "alpha",
+			Method:          "tools/call",
+			ToolName:        "search",
+			Decision:        filter.DecisionAllowed,
+			LatencyMs:       float64(i%10) + 1.0,
+			OriginalRequest: largePayload,
+			Request:         largePayload,
+		})
+	}
+	if err := engine.Flush(); err != nil {
+		b.Fatalf("Flush failed: %v", err)
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		res, qErr := engine.QueryAuditSessions(ctx, SessionQueryFilter{Limit: 50, Offset: 0})
+		if qErr != nil || res == nil || res.Total != 25 {
+			b.Fatalf("unexpected benchmark session query result: res=%+v err=%v", res, qErr)
 		}
 	}
 }

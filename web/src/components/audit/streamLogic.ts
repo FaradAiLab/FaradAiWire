@@ -135,17 +135,47 @@ export function applyHydratedDetail(
   })
 }
 
+export interface LiveFilterCriteria {
+  selectedVerdict: string
+  matchedRuleFilter: string
+  filterText: string
+  sessionIdFilter?: string
+}
+
+export function mergeFilteredAuditBatchDesc(
+  prev: AuditEvent[],
+  rawBatch: unknown[],
+  filters: LiveFilterCriteria,
+  maxRows = MAX_STREAM_ROWS
+): BatchMergeResult {
+  const normalized = rawBatch.map(normalizeAuditEvent)
+  const matching = filterEventsClientSide(
+    normalized,
+    filters.selectedVerdict,
+    filters.matchedRuleFilter,
+    filters.filterText,
+    filters.sessionIdFilter ?? ''
+  )
+  return mergeAuditBatchDesc(prev, matching, maxRows)
+}
+
 export function filterEventsClientSide(
   events: AuditEvent[],
   selectedVerdict: string,
   matchedRuleFilter: string,
-  filterText: string
+  filterText: string,
+  sessionIdFilter = ''
 ): AuditEvent[] {
   const ruleQuery = matchedRuleFilter.trim().toLowerCase()
   const searchLower = filterText.trim().toLowerCase()
+  const sessionQuery = sessionIdFilter.trim()
 
   return events.filter((ev) => {
     const dec = (ev.decision || '').toUpperCase()
+
+    if (sessionQuery && ev.session_id !== sessionQuery) {
+      return false
+    }
 
     if (selectedVerdict !== 'ALL') {
       if ((selectedVerdict === 'ALLOWED' || selectedVerdict === 'ALLOW') && dec !== 'ALLOWED' && dec !== 'ALLOW') {
@@ -175,6 +205,7 @@ export function filterEventsClientSide(
         ev.matched_rule?.toLowerCase().includes(searchLower) ||
         ev.audited_rules?.some((r) => r.toLowerCase().includes(searchLower)) ||
         ev.trace_id?.toLowerCase().includes(searchLower) ||
+        ev.session_id?.toLowerCase().includes(searchLower) ||
         ev.payload_preview?.toLowerCase().includes(searchLower) ||
         ev.error?.toLowerCase().includes(searchLower)
     )

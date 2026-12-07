@@ -546,8 +546,9 @@ func (u *UpstreamSession) Close() {
 
 // AgentSessionBridge represents a client's unified SSE connection multiplexing multiple upstream MCP sessions.
 type AgentSessionBridge struct {
-	ClientSessionID string                      `json:"client_session_id"`
+	ClientSessionID string                      `json:"session_id"`
 	AgentName       string                      `json:"agent_name"`
+	OwnerAPIKeyID   string                      `json:"owner_api_key_id,omitempty"`
 	Upstreams       map[string]*UpstreamSession `json:"upstreams"`  // canonical protocol_id -> UpstreamSession
 	NameToID        map[string]string           `json:"name_to_id"` // protocol_name -> protocol_id
 	EventCh         chan SSEEvent               `json:"-"`

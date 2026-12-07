@@ -467,3 +467,91 @@ func TestPipeline_ToolsList_WithParams_And_ResponseMasked(t *testing.T) {
 		t.Fatalf("expected masked response diff preserved, got orig=%q resp=%q", rec.OriginalResponse, rec.Response)
 	}
 }
+
+type recordingPipelineAuditLogger struct {
+	events []*filter.AuditEvent
+}
+
+func (r *recordingPipelineAuditLogger) LogEvent(ev *filter.AuditEvent) {
+	if ev != nil {
+		cp := *ev
+		r.events = append(r.events, &cp)
+	}
+}
+
+func TestPipeline_SessionIDPropagation_RequestResponseAndFailure(t *testing.T) {
+	tempDir := t.TempDir()
+	engine, err := duckdb.New(duckdb.Config{
+		DBPath:       filepath.Join(tempDir, "session_prop.duckdb"),
+		BufferSize:   100,
+		BatchFlushMs: 10,
+	})
+	if err != nil {
+		t.Fatalf("duckdb.New failed: %v", err)
+	}
+	defer engine.Close()
+
+	const expectedSID = "sess_0123456789abcdef01234567"
+
+	// 1. DuckDB consolidated persistence through ProcessRequest + ProcessResponse
+	p := filter.NewPipeline(engine)
+	ctx := context.WithValue(context.Background(), filter.AgentNameContextKey, "alpha")
+	ctx = context.WithValue(ctx, filter.InvocationIDContextKey, "inv-sess-prop-1")
+	ctx = context.WithValue(ctx, filter.TraceIDContextKey, "tr-sess-prop-1")
+	ctx = types.WithSessionID(ctx, expectedSID)
+
+	req := &mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"read_file","arguments":{"path":"README.md"}}`),
+		ID:      1,
+	}
+	if _, mcpErr := p.ProcessRequest(ctx, req); mcpErr != nil {
+		t.Fatalf("ProcessRequest failed: %v", mcpErr)
+	}
+	resp := &mcp.Response{
+		JSONRPC: "2.0",
+		Result:  json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`),
+		ID:      1,
+	}
+	if _, mcpErr := p.ProcessResponse(ctx, resp); mcpErr != nil {
+		t.Fatalf("ProcessResponse failed: %v", mcpErr)
+	}
+	if err := engine.Flush(); err != nil {
+		t.Fatalf("engine.Flush failed: %v", err)
+	}
+
+	rec, err := engine.GetAuditLogByID(ctx, "inv-sess-prop-1")
+	if err != nil {
+		t.Fatalf("GetAuditLogByID failed: %v", err)
+	}
+	if rec.SessionID != expectedSID {
+		t.Fatalf("expected persisted SessionID=%q, got %q", expectedSID, rec.SessionID)
+	}
+
+	// 2. EmitResponseFailure propagates SessionID and ERROR decision
+	recLogger := &recordingPipelineAuditLogger{}
+	pSpy := filter.NewPipeline(recLogger)
+	pSpy.EmitResponseFailure(
+		ctx,
+		"inv-sess-fail-1",
+		"tr-sess-fail-1",
+		"alpha",
+		"read_file",
+		"upstream",
+		"",
+		"upstream timeout",
+		[]byte(`{"error":"timeout"}`),
+		-32603,
+	)
+	if len(recLogger.events) != 1 {
+		t.Fatalf("expected 1 emitted failure audit event, got %d", len(recLogger.events))
+	}
+	failEv := recLogger.events[0]
+	if failEv.SessionID != expectedSID {
+		t.Fatalf("expected EmitResponseFailure SessionID=%q, got %q", expectedSID, failEv.SessionID)
+	}
+	if failEv.Decision != filter.DecisionError {
+		t.Fatalf("expected Decision=%q, got %q", filter.DecisionError, failEv.Decision)
+	}
+}

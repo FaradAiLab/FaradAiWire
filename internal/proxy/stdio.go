@@ -99,6 +99,8 @@ func (s *StdioProxy) Start(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 
+	sessionID := session.GenerateSessionID("stdio")
+
 	// Bind StdioProxy as the client notification sink for guard degradation notices
 	if s.pipeline != nil {
 		if gf, ok := s.pipeline.GetFilter("guard").(*guard.GuardFilter); ok && gf != nil {
@@ -138,7 +140,7 @@ func (s *StdioProxy) Start(ctx context.Context) error {
 		}
 		s.mu.Unlock()
 
-		err := s.runOnce(runCtx, linesCh)
+		err := s.runOnce(runCtx, sessionID, linesCh)
 		if err == nil {
 			// Clean exit (e.g. host stdin closed / EOF)
 			return nil
@@ -165,7 +167,7 @@ func (s *StdioProxy) Start(ctx context.Context) error {
 }
 
 // runOnce executes a single subprocess session lifecycle.
-func (s *StdioProxy) runOnce(ctx context.Context, linesCh <-chan []byte) error {
+func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-chan []byte) error {
 	s.mu.Lock()
 	if s.isStopped {
 		s.mu.Unlock()
@@ -180,6 +182,9 @@ func (s *StdioProxy) runOnce(ctx context.Context, linesCh <-chan []byte) error {
 		UserID: "local-developer",
 		Role:   "Developer",
 	})
+	if sessionID != "" {
+		userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, sessionID)
+	}
 
 	proto := agent.ProtocolConfig{
 		ID:      "stdio-child",
@@ -190,7 +195,7 @@ func (s *StdioProxy) runOnce(ctx context.Context, linesCh <-chan []byte) error {
 	}
 
 	eventCh := make(chan session.SSEEvent, 128)
-	upSess := s.dialer.Dial(sessionCtx, proto, eventCh, "stdio-proxy-client", nil)
+	upSess := s.dialer.Dial(sessionCtx, proto, eventCh, sessionID, nil)
 	if upSess == nil || !upSess.IsHealthy() {
 		if upSess != nil {
 			upSess.Close()
@@ -311,7 +316,9 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 
 		invocationID := filter.GenerateTraceID()
 		traceID := invocationID
-		if v, ok := userCtx.Value(filter.TraceIDContextKey).(string); ok && v != "" {
+		if extracted := req.ExtractTraceID(); extracted != "" {
+			traceID = extracted
+		} else if v, ok := userCtx.Value(filter.TraceIDContextKey).(string); ok && v != "" {
 			traceID = v
 		}
 		reqCtx := context.WithValue(userCtx, filter.InvocationIDContextKey, invocationID)
@@ -333,7 +340,7 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 		}
 
 		// Execute against stdio subprocess
-		resp, callErr := upSess.CallTool(ctx, filteredReq)
+		resp, callErr := upSess.CallTool(reqCtx, filteredReq)
 		if callErr != nil {
 			if ctx.Err() != nil {
 				return

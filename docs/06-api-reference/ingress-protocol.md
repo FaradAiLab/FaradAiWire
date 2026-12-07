@@ -43,17 +43,28 @@ When an agent like Claude Code or Cursor connects to FaradAiWire via SSE:
    Connection: keep-alive
 
    event: endpoint
-   data: /message?sessionId=sess_8f91c0e3b
+   data: /message?sessionId=sess_0123456789abcdef01234567
    ```
 
 3. **Subsequent Tool Invocations:**
-   The agent posts its JSON-RPC frames to `/message?sessionId=sess_8f91c0e3b`.
+   The agent posts its JSON-RPC frames to `/message?sessionId=sess_0123456789abcdef01234567`.
 
 ---
 
-## 2. Direct HTTP JSON-RPC POST (`/message` or `/mcp`)
+## 2. Direct HTTP JSON-RPC POST (`/message` or `/mcp`) & Session Identity
 
-For automated test runners, bash scripts, or simple agents:
+FaradAiWire enforces strict gateway session boundaries across Streamable HTTP (`/mcp`), legacy SSE (`/sse` + `/message`), and stdio proxy (`stdio_<24-hex>` minted once per process startup and preserved across auto-restart):
+
+- **Cryptographic Gateway IDs & Validation:** Minted gateway session IDs use `crypto/rand` (`sess_<24-hex>` on HTTP/SSE, `stdio_<24-hex>` on Stdio). Client-supplied `Mcp-Session-Id` / `?sessionId=` values longer than `128` bytes or containing characters outside `[A-Za-z0-9._:-]` fail fast with `400 Bad Request`.
+- **Streamable HTTP (`POST /mcp`):**
+  - `initialize` (with or without header) mints a persistent session and echoes `Mcp-Session-Id: sess_<24-hex>`.
+  - Unrecognized but syntactically valid `Mcp-Session-Id` headers transparently rehydrate an `AgentSessionBridge` (no `404` session lockout for IDE clients such as Cursor, Windsurf, or Claude Code).
+  - Headerless non-`initialize` calls (for example automated `curl` single-shot `tools/call`) execute as stateless invocations with empty `session_id = ""` and omit `Mcp-Session-Id` from the response.
+- **Session Ownership Isolation:** Every active stateful session is bound at creation to `(profile, api_key_id)`. Cross-profile or cross-key reuse of an existing session ID is rejected with `403 Forbidden` (`SESSION_ACCESS_DENIED`) and logged as a control-plane security event.
+- **Bidirectional Upstream Isolation:** Client `Mcp-Session-Id` headers are stripped before forwarding upstream; upstream `Mcp-Session-Id` headers are stored internally per session rather than leaked back to agents; and Direct Mode SSE rewrites upstream `/message?...` endpoint frames behind gateway `sess_<24-hex>` session IDs.
+- **Trace Correlation (`trace_id`):** Incoming requests may supply `X-Trace-ID`, W3C `traceparent`, or JSON-RPC `params._meta.trace_id`; when omitted, `trace_id` defaults to the per-call invocation `id`.
+
+Single-shot example (stateless `session_id = ""`):
 
 ```bash
 curl -X POST http://127.0.0.1:19410/mcp/default \
