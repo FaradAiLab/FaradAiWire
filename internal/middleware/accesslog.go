@@ -17,9 +17,10 @@ type requestLogMetaKey struct{}
 // RequestLogMeta carries validated post-auth identifiers back from inner HTTP handlers
 // to the outer AccessLog middleware without logging raw URL query strings.
 type RequestLogMeta struct {
-	SessionID string
-	TraceID   string
-	AgentName string
+	SessionID  string
+	TraceID    string
+	AgentName  string
+	ClientName string
 }
 
 // GetRequestLogMeta returns the request-scoped mutable log metadata carrier if present.
@@ -129,7 +130,7 @@ func AccessLogWithLogger(port string, logger *slog.Logger, reg *metrics.Registry
 			if r.URL != nil && r.URL.Path != "" {
 				path = r.URL.Path
 			}
-			var attrBuf [10]slog.Attr
+			var attrBuf [11]slog.Attr
 			attrs := append(attrBuf[:0],
 				slog.String("port", port),
 				slog.String("method", r.Method),
@@ -147,6 +148,9 @@ func AccessLogWithLogger(port string, logger *slog.Logger, reg *metrics.Registry
 			}
 			if meta.AgentName != "" {
 				attrs = append(attrs, slog.String("agent_name", meta.AgentName))
+			}
+			if meta.ClientName != "" {
+				attrs = append(attrs, slog.String("client_name", meta.ClientName))
 			}
 			log.LogAttrs(r.Context(), level, "HTTP request", attrs...)
 		})

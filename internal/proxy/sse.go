@@ -270,9 +270,24 @@ func (s *SSEProxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 	if fwd != nil {
 		onEp := s.onDirectEndpoint(targetURLStr, directProfile, ownerAPIKeyID)
 		meta := middleware.GetRequestLogMeta(r.Context())
+		var directSID string
+		defer func() {
+			if meta != nil && directSID != "" {
+				if cs := s.getCoordinator().ClientStore(); cs != nil {
+					lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 250*time.Millisecond)
+					defer cancel()
+					if cName, _, ok := cs.Get(lookupCtx, directSID, directProfile, ownerAPIKeyID); ok && cName != "" {
+						meta.ClientName = cName
+					}
+				}
+			}
+		}()
 		fwd.ForwardDirectSSE(w, r, targetURLStr, func(gatewaySID, cleanData string) {
-			if meta != nil && gatewaySID != "" {
-				meta.SessionID = gatewaySID
+			if gatewaySID != "" {
+				directSID = gatewaySID
+				if meta != nil {
+					meta.SessionID = gatewaySID
+				}
 			}
 			onEp(gatewaySID, cleanData)
 		})
@@ -325,6 +340,17 @@ func (s *SSEProxy) handleAggregatedSSE(w http.ResponseWriter, r *http.Request, a
 			meta.TraceID = tr
 		}
 	}
+	defer func() {
+		if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && clientSessionID != "" {
+			if cs := s.getCoordinator().ClientStore(); cs != nil {
+				lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 250*time.Millisecond)
+				defer cancel()
+				if cName, _, ok := cs.Get(lookupCtx, clientSessionID, agentName, ownerAPIKeyID); ok && cName != "" {
+					meta.ClientName = cName
+				}
+			}
+		}
+	}()
 
 	bridge, err := mgr.CreateBridgeWithOwner(r.Context(), agentName, clientSessionID, ownerAPIKeyID, r.Header)
 	if err != nil {
@@ -509,6 +535,15 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if hasDirectSession {
+		if directBinding.timestamp.IsZero() || time.Since(directBinding.timestamp) >= time.Minute {
+			s.touchSessionBinding(statefulSessionID)
+		}
+		if agentName == "" && directBinding.agentName != "" {
+			agentName = directBinding.agentName
+		}
+	}
+
 	if agentName != "" {
 		userCtx = context.WithValue(userCtx, filter.AgentNameContextKey, agentName)
 		r = r.WithContext(userCtx)
@@ -545,5 +580,23 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	coord.ExecuteMessage(w, r, userCtx, execSessionID, agentName, body, req, s.resolveSessionTarget)
+	resolvedClientName := coord.ExecuteMessage(w, r, userCtx, execSessionID, agentName, body, req, s.resolveSessionTarget)
+
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && statefulSessionID != "" {
+		effectiveAgent := agentName
+		if effectiveAgent == "" && hasDirectSession {
+			effectiveAgent = directBinding.agentName
+		}
+		if effectiveAgent == "" && mgr != nil {
+			if br, ok := mgr.PeekBridge(statefulSessionID); ok && br != nil {
+				effectiveAgent = br.AgentName
+			}
+		}
+		if effectiveAgent != "" && meta.AgentName == "" {
+			meta.AgentName = effectiveAgent
+		}
+		if resolvedClientName != "" {
+			meta.ClientName = resolvedClientName
+		}
+	}
 }

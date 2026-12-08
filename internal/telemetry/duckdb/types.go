@@ -35,6 +35,8 @@ type AuditRecord struct {
 	Timestamp              time.Time `json:"timestamp"`
 	TraceID                string    `json:"trace_id,omitempty"`
 	SessionID              string    `json:"session_id,omitempty"`
+	ClientName             string    `json:"client_name,omitempty"`
+	ClientVersion          string    `json:"client_version,omitempty"`
 	AgentName              string    `json:"agent_name"`
 	ReleaseVersion         string    `json:"release_version"`
 	ToolName               string    `json:"tool_name"`
@@ -81,6 +83,7 @@ type QueryFilter struct {
 	ToolName    string
 	TraceID     string
 	SessionID   string
+	ClientName  string
 	MatchedRule string
 	Search      string
 	SummaryOnly bool
@@ -110,9 +113,11 @@ type QueryResult struct {
 
 // AuditSessionSummary represents aggregated telemetry metrics for a single MCP session.
 type AuditSessionSummary struct {
-	SessionID    string    `json:"session_id"`
-	AgentName    string    `json:"agent_name"`
-	FirstSeen    time.Time `json:"first_seen"`
+	SessionID     string    `json:"session_id"`
+	AgentName     string    `json:"agent_name"`
+	ClientName    string    `json:"client_name,omitempty"`
+	ClientVersion string    `json:"client_version,omitempty"`
+	FirstSeen     time.Time `json:"first_seen"`
 	LastSeen     time.Time `json:"last_seen"`
 	TotalCalls   int64     `json:"total_calls"`
 	AllowedCount int64     `json:"allowed_count"`
@@ -124,10 +129,11 @@ type AuditSessionSummary struct {
 
 // SessionQueryFilter defines criteria for querying grouped MCP audit sessions.
 type SessionQueryFilter struct {
-	Limit     int
-	Offset    int
-	AgentName string
-	Search    string
+	Limit      int
+	Offset     int
+	AgentName  string
+	ClientName string
+	Search     string
 	Since     *time.Time
 	Until     *time.Time
 }
@@ -146,6 +152,7 @@ type SecurityAuditRecord struct {
 	Timestamp     time.Time      `json:"timestamp"`
 	TraceID       string         `json:"trace_id,omitempty"`
 	SessionID     string         `json:"session_id,omitempty"`
+	ClientName    string         `json:"client_name,omitempty"`
 	EventType     string         `json:"event_type"`
 	ActorID       string         `json:"actor_id"`
 	ActorRole     string         `json:"actor_role"`
@@ -162,14 +169,25 @@ type SecurityAuditRecord struct {
 
 // SecurityQueryFilter defines criteria for querying control-plane security audit logs.
 type SecurityQueryFilter struct {
-	Limit     int
-	Offset    int
-	EventType string
-	ActorID   string
-	SessionID string
-	Outcome   string
-	Since     *time.Time
-	Until     *time.Time
+	Limit      int
+	Offset     int
+	EventType  string
+	ActorID    string
+	SessionID  string
+	ClientName string
+	Outcome    string
+	Since      *time.Time
+	Until      *time.Time
+}
+
+// SessionClientRecord represents a persisted MCP client identity attribution record for a session.
+type SessionClientRecord struct {
+	SessionID     string
+	AgentName     string
+	APIKeyID      string
+	ClientName    string
+	ClientVersion string
+	LastSeen      time.Time
 }
 
 // SecurityQueryResult represents the paginated result of a control-plane security audit query.

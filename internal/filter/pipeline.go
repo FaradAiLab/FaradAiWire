@@ -33,6 +33,10 @@ const (
 	TraceIDContextKey ContextKey = types.TraceIDContextKey
 	// SessionIDContextKey stores the canonical MCP session ID in the request context.
 	SessionIDContextKey ContextKey = types.SessionIDContextKey
+	// ClientNameContextKey stores the self-asserted MCP client application name in context.
+	ClientNameContextKey ContextKey = types.ClientNameContextKey
+	// ClientVersionContextKey stores the self-asserted MCP client application version in context.
+	ClientVersionContextKey ContextKey = types.ClientVersionContextKey
 	// InvocationIDContextKey stores the unique invocation record ID across request and response phases.
 	InvocationIDContextKey ContextKey = types.InvocationIDContextKey
 	// ToolNameContextKey stores the tool name in request/response context.

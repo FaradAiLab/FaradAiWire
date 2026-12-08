@@ -555,3 +555,44 @@ func TestPipeline_SessionIDPropagation_RequestResponseAndFailure(t *testing.T) {
 		t.Fatalf("expected Decision=%q, got %q", filter.DecisionError, failEv.Decision)
 	}
 }
+
+func TestPipeline_PropagatesClientIdentityAcrossAllAuditPaths(t *testing.T) {
+	recLogger := &recordingPipelineAuditLogger{}
+	p := filter.NewPipeline(recLogger)
+
+	ctx := context.WithValue(context.Background(), filter.AgentNameContextKey, "dev")
+	ctx = context.WithValue(ctx, filter.InvocationIDContextKey, "inv-client-1")
+	ctx = context.WithValue(ctx, filter.TraceIDContextKey, "tr-client-1")
+	ctx = types.WithSessionID(ctx, "sess_client_1")
+	ctx = types.WithClientName(ctx, "antigravity")
+	ctx = types.WithClientVersion(ctx, "1.9.0")
+
+	req := &mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"read_file","arguments":{"path":"README.md"}}`),
+		ID:      1,
+	}
+	if _, mcpErr := p.ProcessRequest(ctx, req); mcpErr != nil {
+		t.Fatalf("ProcessRequest failed: %v", mcpErr)
+	}
+	resp := &mcp.Response{
+		JSONRPC: "2.0",
+		Result:  json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`),
+		ID:      1,
+	}
+	if _, mcpErr := p.ProcessResponse(ctx, resp); mcpErr != nil {
+		t.Fatalf("ProcessResponse failed: %v", mcpErr)
+	}
+
+	p.EmitResponseFailure(ctx, "inv-client-fail", "tr-client-fail", "dev", "read_file", "upstream", "", "err", []byte(`{}`), -32603)
+
+	if len(recLogger.events) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(recLogger.events))
+	}
+	for i, ev := range recLogger.events {
+		if ev.ClientName != "antigravity" || ev.ClientVersion != "1.9.0" {
+			t.Fatalf("event[%d] missing client attribution: got (%q, %q)", i, ev.ClientName, ev.ClientVersion)
+		}
+	}
+}

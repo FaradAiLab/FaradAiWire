@@ -22,6 +22,7 @@ func TestContextHandler_AttachesContextFields(t *testing.T) {
 	ctx = context.WithValue(ctx, filter.InvocationIDContextKey, "inv-123")
 	ctx = context.WithValue(ctx, filter.SessionIDContextKey, "sess_0123456789abcdef01234567")
 	ctx = context.WithValue(ctx, filter.AgentNameContextKey, "agent-alpha")
+	ctx = context.WithValue(ctx, filter.ClientNameContextKey, "antigravity")
 
 	log.InfoContext(ctx, "hello trace")
 
@@ -41,6 +42,9 @@ func TestContextHandler_AttachesContextFields(t *testing.T) {
 	}
 	if decoded["agent_name"] != "agent-alpha" {
 		t.Errorf("expected top-level agent_name=agent-alpha, got %v", decoded["agent_name"])
+	}
+	if decoded["client_name"] != "antigravity" {
+		t.Errorf("expected top-level client_name=antigravity, got %v", decoded["client_name"])
 	}
 	if decoded["component"] != "proxy" {
 		t.Errorf("expected component=proxy preserved, got %v", decoded["component"])
@@ -68,7 +72,7 @@ func TestContextHandler_OmitsEmptyFields(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, key := range []string{"trace_id", "invocation_id", "session_id", "agent_name"} {
+	for _, key := range []string{"trace_id", "invocation_id", "session_id", "agent_name", "client_name"} {
 		if _, exists := decoded[key]; exists {
 			t.Errorf("did not expect %s when absent from ctx", key)
 		}
@@ -87,6 +91,21 @@ func TestContextHandler_DoesNotDuplicateExplicitSessionID(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"sess_explicit"`) {
 		t.Fatalf("expected explicit session_id preserved, got: %s", raw)
+	}
+}
+
+func TestContextHandler_DoesNotDuplicateExplicitClientName(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(NewContextHandler(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	ctx := context.WithValue(context.Background(), filter.ClientNameContextKey, "ctx-client")
+	log.InfoContext(ctx, "explicit client", slog.String("client_name", "explicit-client"))
+
+	raw := buf.String()
+	if strings.Count(raw, `"client_name"`) != 1 {
+		t.Fatalf("expected exactly 1 client_name key, got: %s", raw)
+	}
+	if !strings.Contains(raw, `"explicit-client"`) {
+		t.Fatalf("expected explicit client_name preserved, got: %s", raw)
 	}
 }
 

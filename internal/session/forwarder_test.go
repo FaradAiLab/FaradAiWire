@@ -190,6 +190,67 @@ func TestForwarder_ProcessOutgoingMessage_CorrelationLookup(t *testing.T) {
 	}
 }
 
+func TestForwarder_ScopedClientInfoResolver_TenantIsolation(t *testing.T) {
+	auditLog := &capturingAuditLogger{}
+	pipe := filter.NewPipeline(auditLog)
+	cStore := NewMemoryCorrelationStore()
+	f := NewForwarder(nil, pipe, cStore)
+
+	cs := NewSessionClientStore()
+	cs.RecordOnce("sess_victim", "dev", "key-A", "victim-client", "1.0")
+	f.SetClientInfoResolver(func(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool) {
+		return cs.Get(ctx, sessionID, agentName, ownerAPIKeyID)
+	})
+
+	// 1. Outgoing SSE response for authorized Tenant A resolves client_name cleanly.
+	cStore.Put(NewCorrelationKey("sess_victim", "req-ok"), &PendingRequest{
+		InvocationID: "inv-ok",
+		TraceID:      "tr-ok",
+		ToolName:     "my_tool",
+		AgentName:    "dev",
+		SessionID:    "sess_victim",
+		UserCtx:      &filter.UserContext{APIKeyID: "key-A"},
+		Timestamp:    time.Now(),
+	})
+	_ = f.ProcessOutgoingMessage(`{"jsonrpc":"2.0","id":"req-ok","result":{"content":[{"type":"text","text":"ok"}]}}`, "sess_victim", "")
+
+	// 2. Outgoing SSE response for unauthorized Tenant B fails closed (client_name stays empty).
+	cStore.Put(NewCorrelationKey("sess_victim", "req-deny"), &PendingRequest{
+		InvocationID: "inv-deny",
+		TraceID:      "tr-deny",
+		ToolName:     "my_tool",
+		AgentName:    "dev",
+		SessionID:    "sess_victim",
+		UserCtx:      &filter.UserContext{APIKeyID: "key-B"},
+		Timestamp:    time.Now(),
+	})
+	_ = f.ProcessOutgoingMessage(`{"jsonrpc":"2.0","id":"req-deny","result":{"content":[{"type":"text","text":"ok2"}]}}`, "sess_victim", "")
+
+	// 3. Upstream failure under unauthorized context must NOT pull Tenant A's client_name via unscoped lookup.
+	failCtx := context.WithValue(context.Background(), filter.InvocationIDContextKey, "inv-fail")
+	failCtx = context.WithValue(failCtx, filter.AgentNameContextKey, "dev")
+	failCtx = context.WithValue(failCtx, filter.UserContextKey, &filter.UserContext{APIKeyID: "key-B"})
+	f.logUpstreamFailure(failCtx, "sess_victim", nil, "forwarder", filter.DecisionError, -32603, "boom", nil)
+
+	events := auditLog.Events()
+	if len(events) < 3 {
+		t.Fatalf("expected at least 3 audit events, got %d", len(events))
+	}
+	byID := make(map[string]*filter.AuditEvent, len(events))
+	for _, ev := range events {
+		byID[ev.ID] = ev
+	}
+	if byID["inv-ok"] == nil || byID["inv-ok"].ClientName != "victim-client" {
+		t.Fatalf("expected authorized inv-ok to carry victim-client, got %+v", byID["inv-ok"])
+	}
+	if byID["inv-deny"] == nil || byID["inv-deny"].ClientName != "" {
+		t.Fatalf("expected unauthorized inv-deny to have empty ClientName, got %+v", byID["inv-deny"])
+	}
+	if byID["inv-fail"] == nil || byID["inv-fail"].ClientName != "" {
+		t.Fatalf("expected inv-fail not to leak cross-tenant ClientName, got %+v", byID["inv-fail"])
+	}
+}
+
 type capturingAuditLogger struct {
 	mu     sync.Mutex
 	events []*filter.AuditEvent

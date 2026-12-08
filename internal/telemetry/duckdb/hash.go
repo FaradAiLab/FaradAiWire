@@ -44,7 +44,7 @@ func ComputeToolLogHashV2(
 	hmacKey []byte,
 	id string,
 	ts time.Time,
-	traceID, sessionID, agentName, releaseVer, toolName, callerRole, userID, clientIP, apiKeyID, pathType string,
+	traceID, sessionID, clientName, clientVersion, agentName, releaseVer, toolName, callerRole, userID, clientIP, apiKeyID, pathType string,
 	decision, matchedRule string,
 	errCode int,
 	errMsg string,
@@ -59,6 +59,8 @@ func ComputeToolLogHashV2(
 		ts.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano),
 		traceID,
 		sessionID,
+		clientName,
+		clientVersion,
 		agentName,
 		releaseVer,
 		toolName,
@@ -119,7 +121,7 @@ func ComputeSecurityHashV2(
 	hmacKey []byte,
 	id string,
 	ts time.Time,
-	eventType, actorID, actorRole, clientIP, resourceType, resourceID, action, outcome, reason, metaJSON, sessionID string,
+	eventType, actorID, actorRole, clientIP, resourceType, resourceID, action, outcome, reason, metaJSON, sessionID, clientName string,
 ) (string, string) {
 	return ComputeV2Digest(
 		hmacKey,
@@ -136,6 +138,7 @@ func ComputeSecurityHashV2(
 		reason,
 		metaJSON,
 		sessionID,
+		clientName,
 	)
 }
 

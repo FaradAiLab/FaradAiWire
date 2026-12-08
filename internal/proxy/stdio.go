@@ -37,6 +37,30 @@ type StdioProxy struct {
 	isStopped     bool
 	currSession   *session.UpstreamSession
 	settingsCache *settings.Cache
+	clientName    string
+	clientVersion string
+}
+
+func (s *StdioProxy) recordClientInfoOnce(name, version string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.clientName == "" {
+		s.clientName = name
+		s.clientVersion = version
+	}
+	s.mu.Unlock()
+}
+
+func (s *StdioProxy) getClientInfo() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	name, ver := s.clientName, s.clientVersion
+	s.mu.Unlock()
+	return name, ver
 }
 
 // SetSettingsCache binds the dynamic atomic operational settings cache to StdioProxy.
@@ -228,6 +252,7 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 	}()
 
 	defer func() {
+		sessionCancel()
 		s.mu.Lock()
 		if s.currSession == upSess {
 			s.currSession = nil
@@ -256,6 +281,9 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 		}
 	}()
 
+	var cachedClientName string
+	cachedLineCtx := userCtx
+
 	// Inbound message dispatcher loop
 	for {
 		select {
@@ -282,18 +310,32 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 				}
 			}
 			lineCopy := line
+			req, resp, isRequest, parseErr := mcp.ParseMessage(lineCopy)
+			if parseErr == nil && isRequest && req != nil && req.Method == "initialize" && !req.IsNotification() {
+				s.recordClientInfoOnce(req.ExtractClientInfo())
+			}
+			if cachedClientName == "" {
+				if cName, cVer := s.getClientInfo(); cName != "" {
+					cachedClientName = cName
+					cachedLineCtx = context.WithValue(userCtx, filter.ClientNameContextKey, cName)
+					if cVer != "" {
+						cachedLineCtx = context.WithValue(cachedLineCtx, filter.ClientVersionContextKey, cVer)
+					}
+				}
+			}
+			lineCtx := cachedLineCtx
+
 			sessionWg.Add(1)
-			go func() {
+			go func(msgCtx context.Context, rawLine []byte, parsedReq *mcp.Request, parsedResp *mcp.Response, parsedIsReq bool, pErr error) {
 				defer sessionWg.Done()
-				s.handleInboundLine(sessionCtx, userCtx, upSess, lineCopy)
-			}()
+				s.handleInboundLine(sessionCtx, msgCtx, upSess, rawLine, parsedReq, parsedResp, parsedIsReq, pErr)
+			}(lineCtx, lineCopy, req, resp, isRequest, parseErr)
 		}
 	}
 }
 
-// handleInboundLine routes a single JSON-RPC line through request/response filters and upSess.
-func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Context, upSess *session.UpstreamSession, line []byte) {
-	req, _, isRequest, err := mcp.ParseMessage(line)
+// handleInboundLine routes a single pre-parsed JSON-RPC line through request/response filters and upSess.
+func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Context, upSess *session.UpstreamSession, line []byte, req *mcp.Request, _ *mcp.Response, isRequest bool, err error) {
 	if err != nil {
 		if ctx.Err() != nil {
 			return

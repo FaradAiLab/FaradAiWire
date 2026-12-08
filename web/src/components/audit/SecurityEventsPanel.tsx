@@ -18,6 +18,7 @@ export const SecurityEventsPanel: React.FC<SecurityEventsPanelProps> = ({
   const [offset, setOffset] = useState(0)
   const [eventType, setEventType] = useState('')
   const [actorID, setActorID] = useState('')
+  const [clientName, setClientName] = useState('')
   const [outcome, setOutcome] = useState('')
   const [sinceInput, setSinceInput] = useState('')
   const [untilInput, setUntilInput] = useState('')
@@ -34,6 +35,7 @@ export const SecurityEventsPanel: React.FC<SecurityEventsPanelProps> = ({
             offset,
             event_type: eventType.trim() || undefined,
             actor_id: actorID.trim() || undefined,
+            client_name: clientName.trim() || undefined,
             outcome: outcome || undefined,
             since: toRFC3339LocalInput(sinceInput),
             until: toRFC3339LocalInput(untilInput),
@@ -54,7 +56,7 @@ export const SecurityEventsPanel: React.FC<SecurityEventsPanelProps> = ({
           if (!signal?.aborted) setLoading(false)
         })
     },
-    [offset, eventType, actorID, outcome, sinceInput, untilInput, onError]
+    [offset, eventType, actorID, clientName, outcome, sinceInput, untilInput, onError]
   )
 
   useEffect(() => {
@@ -92,6 +94,17 @@ export const SecurityEventsPanel: React.FC<SecurityEventsPanelProps> = ({
             setActorID(e.target.value)
           }}
           className="w-48 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono"
+        />
+        <input
+          type="text"
+          aria-label="Filter security events by MCP client app"
+          placeholder="Client App (e.g. claude-code)"
+          value={clientName}
+          onChange={(e) => {
+            setOffset(0)
+            setClientName(e.target.value)
+          }}
+          className="w-44 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono"
         />
         <select
           aria-label="Filter security events by outcome"
@@ -193,6 +206,11 @@ export const SecurityEventsPanel: React.FC<SecurityEventsPanelProps> = ({
                     <span>
                       actor=<strong className="text-primary">{sev.actor_id}</strong> ({sev.actor_role})
                     </span>
+                    {sev.client_name && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50/80 text-indigo-800 border border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-200 dark:border-indigo-800/50 font-semibold">
+                        client={sev.client_name}
+                      </span>
+                    )}
                     {sev.client_ip && <span>ip={sev.client_ip}</span>}
                     {sev.reason && <span>reason={sev.reason}</span>}
                     {sev.trace_id && <span>trace={sev.trace_id}</span>}

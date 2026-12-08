@@ -277,14 +277,15 @@ func (a *AdminServer) handleSecurityAuditLogs(w http.ResponseWriter, r *http.Req
 	}
 
 	res, err := secReader.QuerySecurityAuditLogs(r.Context(), duckdb.SecurityQueryFilter{
-		Limit:     limit,
-		Offset:    offset,
-		EventType: strings.TrimSpace(q.Get("event_type")),
-		ActorID:   strings.TrimSpace(q.Get("actor_id")),
-		SessionID: strings.TrimSpace(q.Get("session_id")),
-		Outcome:   strings.TrimSpace(q.Get("outcome")),
-		Since:     since,
-		Until:     until,
+		Limit:      limit,
+		Offset:     offset,
+		EventType:  strings.TrimSpace(q.Get("event_type")),
+		ActorID:    strings.TrimSpace(q.Get("actor_id")),
+		SessionID:  strings.TrimSpace(q.Get("session_id")),
+		ClientName: strings.TrimSpace(q.Get("client_name")),
+		Outcome:    strings.TrimSpace(q.Get("outcome")),
+		Since:      since,
+		Until:      until,
 	})
 	if err != nil {
 		slog.ErrorContext(r.Context(), "Failed to query security audit logs", slog.String("error", err.Error()))

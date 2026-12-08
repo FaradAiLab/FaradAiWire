@@ -5,12 +5,14 @@ interface AuditFilterBarProps {
   filterText: string
   matchedRuleFilter: string
   sessionIdFilter: string
+  clientNameFilter: string
   sinceInput: string
   untilInput: string
   selectedVerdict: string
   onFilterTextChange: (value: string) => void
   onMatchedRuleChange: (value: string) => void
   onSessionIdChange: (value: string) => void
+  onClientNameChange: (value: string) => void
   onSinceChange: (value: string) => void
   onUntilChange: (value: string) => void
   onClearFilters: () => void
@@ -20,12 +22,14 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
   filterText,
   matchedRuleFilter,
   sessionIdFilter,
+  clientNameFilter,
   sinceInput,
   untilInput,
   selectedVerdict,
   onFilterTextChange,
   onMatchedRuleChange,
   onSessionIdChange,
+  onClientNameChange,
   onSinceChange,
   onUntilChange,
   onClearFilters,
@@ -34,6 +38,7 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
     filterText.trim() ||
       matchedRuleFilter.trim() ||
       sessionIdFilter.trim() ||
+      clientNameFilter.trim() ||
       sinceInput ||
       untilInput ||
       selectedVerdict !== 'ALL'
@@ -46,7 +51,7 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
         <input
           type="text"
           aria-label="Search tool invocation metadata"
-          placeholder="Search tool, agent, rule, error, user, trace ID..."
+          placeholder="Search tool, agent, client app, rule, error, user, trace..."
           value={filterText}
           onChange={(e) => onFilterTextChange(e.target.value)}
           className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
@@ -60,6 +65,15 @@ export const AuditFilterBar: React.FC<AuditFilterBarProps> = ({
         value={matchedRuleFilter}
         onChange={(e) => onMatchedRuleChange(e.target.value)}
         className="w-40 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
+      />
+
+      <input
+        type="text"
+        aria-label="Filter by MCP client app"
+        placeholder="Client App (e.g. claude-code)"
+        value={clientNameFilter}
+        onChange={(e) => onClientNameChange(e.target.value)}
+        className="w-44 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
       />
 
       <input

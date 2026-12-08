@@ -101,6 +101,14 @@ export const AuditEventRow: React.FC<AuditEventRowProps> = ({
           {event.agent && (
             <span className="font-mono font-medium text-primary">@{event.agent}</span>
           )}
+          {event.client_name && (
+            <span
+              className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50/80 text-indigo-800 border border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-200 dark:border-indigo-800/50 font-mono text-[10px] font-semibold"
+              title={event.client_version ? `${event.client_name} v${event.client_version}` : event.client_name}
+            >
+              {event.client_name}
+            </span>
+          )}
           <span className="text-muted" aria-hidden="true">
             /
           </span>

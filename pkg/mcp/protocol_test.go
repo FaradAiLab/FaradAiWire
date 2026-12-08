@@ -98,3 +98,86 @@ func TestExtractTraceID_ParamsMetaPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractClientInfo(t *testing.T) {
+	longUTF8 := ""
+	for i := 0; i < 70; i++ {
+		longUTF8 += "ğ"
+	}
+	wantTruncName := ""
+	for i := 0; i < 64; i++ {
+		wantTruncName += "ğ"
+	}
+	wantTruncVer := ""
+	for i := 0; i < 32; i++ {
+		wantTruncVer += "ğ"
+	}
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantName    string
+		wantVersion string
+	}{
+		{
+			name:        "standard initialize clientInfo",
+			raw:         `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"2.1.0"}}}`,
+			wantName:    "claude-code",
+			wantVersion: "2.1.0",
+		},
+		{
+			name:        "non-initialize tools/call ignored",
+			raw:         `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","clientInfo":{"name":"spoofed","version":"9.9.9"}}}`,
+			wantName:    "",
+			wantVersion: "",
+		},
+		{
+			name:        "numeric version ignored tolerantly without dropping name",
+			raw:         `{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"clientInfo":{"name":"my-sdk-agent","version":123}}}`,
+			wantName:    "my-sdk-agent",
+			wantVersion: "",
+		},
+		{
+			name:        "strips ascii, C1, bidi, and line separators before trimming",
+			raw:         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"\\u0000  \\u202ecursor\\u0085-ide\\u2028  \\u007f\",\"version\":\"\\u2029 1.0\\u0007 \"}}}",
+			wantName:    "cursor-ide",
+			wantVersion: "1.0",
+		},
+		{
+			name:        "utf8 rune-safe truncation for name (64) and version (32)",
+			raw:         `{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"clientInfo":{"name":"` + longUTF8 + `","version":"` + longUTF8 + `"}}}`,
+			wantName:    wantTruncName,
+			wantVersion: wantTruncVer,
+		},
+		{
+			name:        "orphan version discarded when name is empty",
+			raw:         `{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"clientInfo":{"name":"  \u202e  ","version":"1.2.3"}}}`,
+			wantName:    "",
+			wantVersion: "",
+		},
+		{
+			name:        "missing clientInfo returns empty",
+			raw:         `{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}`,
+			wantName:    "",
+			wantVersion: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _, isReq, err := mcp.ParseMessage([]byte(tc.raw))
+			if err != nil || !isReq || req == nil {
+				t.Fatalf("ParseMessage failed: isReq=%v err=%v", isReq, err)
+			}
+			gotName, gotVer := req.ExtractClientInfo()
+			if gotName != tc.wantName || gotVer != tc.wantVersion {
+				t.Fatalf("ExtractClientInfo() = (%q, %q), want (%q, %q)", gotName, gotVer, tc.wantName, tc.wantVersion)
+			}
+		})
+	}
+
+	var nilReq *mcp.Request
+	if gotName, gotVer := nilReq.ExtractClientInfo(); gotName != "" || gotVer != "" {
+		t.Fatalf("nil Request.ExtractClientInfo() = (%q, %q), want empty", gotName, gotVer)
+	}
+}

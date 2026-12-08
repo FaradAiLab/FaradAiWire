@@ -333,24 +333,27 @@ func TestFileAuditLogger_PersistsAndVerifiesSessionID(t *testing.T) {
 		t.Fatalf("NewFileAuditLogger: %v", err)
 	}
 	auditLog.LogEvent(&filter.AuditEvent{
-		ID:         "inv-sess-jsonl-1",
-		Timestamp:  time.Now().UTC(),
-		AgentName:  "claude-code",
-		Method:     "tools/call",
-		ToolName:   "read_file",
-		FilterName: "pipeline",
-		Decision:   filter.DecisionAllowed,
-		SessionID:  "sess_0123456789abcdef01234567",
+		ID:            "inv-sess-jsonl-1",
+		Timestamp:     time.Now().UTC(),
+		AgentName:     "claude-code",
+		Method:        "tools/call",
+		ToolName:      "read_file",
+		FilterName:    "pipeline",
+		Decision:      filter.DecisionAllowed,
+		SessionID:     "sess_0123456789abcdef01234567",
+		ClientName:    "antigravity",
+		ClientVersion: "1.4.0",
 	})
 	auditLog.LogSecurityEvent(&filter.SecurityAuditEvent{
-		ID:        "sec-sess-jsonl-1",
-		Timestamp: time.Now().UTC(),
-		SessionID: "sess_0123456789abcdef01234567",
-		EventType: "HITL_RESOLVED",
-		ActorID:   "local-operator",
-		ActorRole: "operator",
-		Action:    "hitl_resolve",
-		Outcome:   "allowed",
+		ID:         "sec-sess-jsonl-1",
+		Timestamp:  time.Now().UTC(),
+		SessionID:  "sess_0123456789abcdef01234567",
+		ClientName: "antigravity",
+		EventType:  "HITL_RESOLVED",
+		ActorID:    "local-operator",
+		ActorRole:  "operator",
+		Action:     "hitl_resolve",
+		Outcome:    "allowed",
 	})
 	if err := auditLog.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -362,6 +365,9 @@ func TestFileAuditLogger_PersistsAndVerifiesSessionID(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"session_id":"sess_0123456789abcdef01234567"`) {
 		t.Fatalf("expected session_id in JSONL output: %s", string(raw))
+	}
+	if !strings.Contains(string(raw), `"client_name":"antigravity"`) || !strings.Contains(string(raw), `"client_version":"1.4.0"`) {
+		t.Fatalf("expected client_name and client_version in JSONL output: %s", string(raw))
 	}
 	rep, vErr := logger.VerifyAuditJSONL(logPath, nil)
 	if vErr != nil || !rep.Valid || rep.EntriesChecked != 2 {

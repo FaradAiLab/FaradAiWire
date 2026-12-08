@@ -347,6 +347,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 
 		hitlReq := &HITLRequest{
 			SessionID:      types.GetSessionID(ctx),
+			ClientName:     types.GetClientName(ctx),
 			ToolName:       callParams.Name,
 			Arguments:      callParams.Arguments,
 			RiskScore:      1.0,
@@ -473,6 +474,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 
 				hitlReq := &HITLRequest{
 					SessionID:      types.GetSessionID(ctx),
+					ClientName:     types.GetClientName(ctx),
 					ToolName:       callParams.Name,
 					Arguments:      callParams.Arguments,
 					RiskScore:      result.MaliciousProbability,

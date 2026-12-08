@@ -81,6 +81,37 @@ curl -X POST http://127.0.0.1:19410/mcp/default \
   }'
 ```
 
+### MCP Client Identity (`params.clientInfo`)
+
+When multiple client applications (or custom agent scripts) share the same **Security Profile** and `Agent` API key, FaradAiWire attributes telemetry, HITL prompts, and security events to each client automatically with **zero extra headers or flags** by extracting the standard MCP `initialize` handshake's `params.clientInfo` (`name` and optional `version`).
+
+> [!NOTE]
+> `client_name` and `client_version` are **observability-only** (self-asserted by the connecting client). FaradAiWire never uses `clientInfo` for RBAC, DLP policy enforcement, routing, or rate limits.
+
+Custom agent developers only need to perform standard MCP `initialize` before calling `tools/call`:
+
+- **Python (`mcp` SDK):** Pass `client_info=Implementation(name="billing-worker", version="1.2.0")` when constructing `ClientSession(...)`, then `await session.initialize()`.
+- **TypeScript (`@modelcontextprotocol/sdk`):** Pass `{ name: "billing-worker", version: "1.2.0" }` to `new Client(...)` before `await client.connect(transport)`.
+- **Raw JSON-RPC:** Send `initialize` first on the stateful session (`Mcp-Session-Id` / `stdio`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": "2024-11-05",
+    "capabilities": {},
+    "clientInfo": {
+      "name": "billing-worker",
+      "version": "1.2.0"
+    }
+  }
+}
+```
+
+Single-shot requests without a preceding `initialize` simply record `client_name = ""`.
+
 ---
 
 ## 3. Dual Upstream Transports

@@ -62,6 +62,7 @@ func parseAuditQueryFilter(r *http.Request) (duckdb.QueryFilter, error) {
 		ToolName:    strings.TrimSpace(q.Get("tool_name")),
 		TraceID:     strings.TrimSpace(q.Get("trace_id")),
 		SessionID:   strings.TrimSpace(q.Get("session_id")),
+		ClientName:  strings.TrimSpace(q.Get("client_name")),
 		MatchedRule: strings.TrimSpace(q.Get("matched_rule")),
 		Search:      strings.TrimSpace(q.Get("q")),
 		SummaryOnly: q.Get("summary") == "1",
@@ -134,6 +135,8 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	const maxFallbackEntries = 100
 	const fallbackScannerMaxBytes = 2 * 1024 * 1024 // 2 MB > 1 MB minimum
 	sessionFilter := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	clientFilter := strings.TrimSpace(r.URL.Query().Get("client_name"))
+	clientFilterLower := strings.ToLower(clientFilter)
 
 	var parsedLogs []interface{}
 	for _, segPath := range segments {
@@ -163,25 +166,28 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 
 		for i := len(segLines) - 1; i >= 0 && len(parsedLogs) < maxFallbackEntries; i-- {
 			line := segLines[i]
+			raw := []byte(line)
 			var meta struct {
 				RecordType string `json:"record_type"`
 				Type       string `json:"type"`
 				SessionID  string `json:"session_id"`
+				ClientName string `json:"client_name"`
 			}
-			if json.Unmarshal([]byte(line), &meta) == nil {
+			if json.Unmarshal(raw, &meta) == nil {
 				if meta.RecordType == "segment_header" || meta.Type == "segment_header" || meta.RecordType == "security_audit" {
 					continue
 				}
 				if sessionFilter != "" && meta.SessionID != sessionFilter {
 					continue
 				}
-			} else if sessionFilter != "" {
-				continue
-			}
-			var obj interface{}
-			if err := json.Unmarshal([]byte(line), &obj); err == nil {
-				parsedLogs = append(parsedLogs, obj)
+				if clientFilterLower != "" && !strings.Contains(strings.ToLower(meta.ClientName), clientFilterLower) {
+					continue
+				}
+				parsedLogs = append(parsedLogs, json.RawMessage(raw))
 			} else {
+				if sessionFilter != "" || clientFilterLower != "" {
+					continue
+				}
 				parsedLogs = append(parsedLogs, line)
 			}
 		}
@@ -271,12 +277,13 @@ func (a *AdminServer) handleAuditSessions(w http.ResponseWriter, r *http.Request
 	}
 
 	res, qErr := sessionsReader.QueryAuditSessions(r.Context(), duckdb.SessionQueryFilter{
-		Limit:     limit,
-		Offset:    offset,
-		AgentName: strings.TrimSpace(q.Get("agent_name")),
-		Search:    strings.TrimSpace(q.Get("q")),
-		Since:     since,
-		Until:     until,
+		Limit:      limit,
+		Offset:     offset,
+		AgentName:  strings.TrimSpace(q.Get("agent_name")),
+		ClientName: strings.TrimSpace(q.Get("client_name")),
+		Search:     strings.TrimSpace(q.Get("q")),
+		Since:      since,
+		Until:      until,
 	})
 	if qErr != nil {
 		slog.ErrorContext(r.Context(), "Failed to query audit sessions", slog.String("error", qErr.Error()))
@@ -403,6 +410,8 @@ var csvExportHeader = []string{
 	"trace_id",
 	"session_id",
 	"agent_name",
+	"client_name",
+	"client_version",
 	"tool_name",
 	"caller_role",
 	"user_id",
@@ -435,6 +444,8 @@ func formatAuditRecordCSVRow(rec duckdb.AuditRecord) []string {
 		rec.TraceID,
 		rec.SessionID,
 		rec.AgentName,
+		rec.ClientName,
+		rec.ClientVersion,
 		rec.ToolName,
 		rec.CallerRole,
 		rec.UserID,

@@ -90,6 +90,11 @@ func (s *SSEProxy) CleanupStaleSessions(correlationMaxAge, targetMaxAge time.Dur
 	if cStore != nil {
 		cStore.Cleanup(correlationMaxAge)
 	}
+	if coord := s.getCoordinator(); coord != nil {
+		if cs := coord.ClientStore(); cs != nil {
+			cs.Cleanup(24 * time.Hour)
+		}
+	}
 
 	s.mu.Lock()
 	now := time.Now()
@@ -466,6 +471,20 @@ func (s *SSEProxy) resolveSessionBinding(sid string) (sessionBinding, bool) {
 	defer s.mu.RUnlock()
 	binding, ok := s.sessionTargets[sid]
 	return binding, ok && binding.targetURL != ""
+}
+
+// touchSessionBinding refreshes timestamp for an authenticated, authorized Direct session.
+// Never call prior to session ownership and routing validation (no-touch invariant).
+func (s *SSEProxy) touchSessionBinding(sid string) {
+	if s == nil || sid == "" {
+		return
+	}
+	s.mu.Lock()
+	if binding, ok := s.sessionTargets[sid]; ok && binding.targetURL != "" {
+		binding.timestamp = time.Now()
+		s.sessionTargets[sid] = binding
+	}
+	s.mu.Unlock()
 }
 
 func (s *SSEProxy) getCoordinator() *session.InboundCoordinator {

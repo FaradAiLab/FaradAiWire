@@ -20,6 +20,7 @@ func (e *Engine) initSecurityAuditSchema() error {
 		timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 		trace_id VARCHAR,
 		session_id VARCHAR,
+		client_name VARCHAR,
 		event_type VARCHAR NOT NULL,
 		actor_id VARCHAR NOT NULL,
 		actor_role VARCHAR NOT NULL,
@@ -43,6 +44,7 @@ func (e *Engine) initSecurityAuditSchema() error {
 		return fmt.Errorf("initialize security_audit_logs schema: %w", err)
 	}
 	_, _ = e.db.Exec("ALTER TABLE security_audit_logs ADD COLUMN IF NOT EXISTS session_id VARCHAR;")
+	_, _ = e.db.Exec("ALTER TABLE security_audit_logs ADD COLUMN IF NOT EXISTS client_name VARCHAR;")
 	_, _ = e.db.Exec("CREATE INDEX IF NOT EXISTS idx_security_audit_logs_session_id ON security_audit_logs(session_id);")
 	return nil
 }
@@ -82,10 +84,10 @@ func (e *Engine) flushSecurityBatch(batch []*filter.SecurityAuditEvent) error {
 
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO security_audit_logs (
-			id, timestamp, trace_id, session_id, event_type, actor_id, actor_role, client_ip,
+			id, timestamp, trace_id, session_id, client_name, event_type, actor_id, actor_role, client_ip,
 			resource_type, resource_id, action, outcome, reason, metadata_json,
 			integrity_hash, hash_version
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare security audit insert: %w", err)
@@ -126,7 +128,7 @@ func (e *Engine) flushSecurityBatch(batch []*filter.SecurityAuditEvent) error {
 			hash, hashVer = ComputeSecurityHashV2(
 				hmacKey,
 				id, ts, ev.EventType, actorID, actorRole, ev.ClientIP,
-				ev.ResourceType, ev.ResourceID, ev.Action, ev.Outcome, ev.Reason, metaJSON, ev.SessionID,
+				ev.ResourceType, ev.ResourceID, ev.Action, ev.Outcome, ev.Reason, metaJSON, ev.SessionID, ev.ClientName,
 			)
 		} else if hashVer == "" {
 			hashVer = "v2"
@@ -137,6 +139,7 @@ func (e *Engine) flushSecurityBatch(batch []*filter.SecurityAuditEvent) error {
 			ts,
 			nullableText(ev.TraceID),
 			nullableText(ev.SessionID),
+			nullableText(ev.ClientName),
 			ev.EventType,
 			actorID,
 			actorRole,
@@ -181,6 +184,11 @@ func (e *Engine) QuerySecurityAuditLogs(ctx context.Context, f SecurityQueryFilt
 		whereClauses = append(whereClauses, "session_id = ?")
 		args = append(args, v)
 	}
+	if v := strings.TrimSpace(f.ClientName); v != "" {
+		pattern := "%" + escapeSQLLike(v) + "%"
+		whereClauses = append(whereClauses, `client_name ILIKE ? ESCAPE '\'`)
+		args = append(args, pattern)
+	}
 	if v := strings.TrimSpace(f.Outcome); v != "" {
 		whereClauses = append(whereClauses, "UPPER(outcome) = UPPER(?)")
 		args = append(args, v)
@@ -217,7 +225,7 @@ func (e *Engine) QuerySecurityAuditLogs(ctx context.Context, f SecurityQueryFilt
 	}
 
 	querySQL := fmt.Sprintf(`
-		SELECT id, timestamp, trace_id, session_id, event_type, actor_id, actor_role, client_ip,
+		SELECT id, timestamp, trace_id, session_id, COALESCE(client_name, ''), event_type, actor_id, actor_role, client_ip,
 		       resource_type, resource_id, action, outcome, reason, metadata_json,
 		       hash_version, integrity_hash
 		FROM security_audit_logs
@@ -236,12 +244,13 @@ func (e *Engine) QuerySecurityAuditLogs(ctx context.Context, f SecurityQueryFilt
 	var events []SecurityAuditRecord
 	for rows.Next() {
 		var r SecurityAuditRecord
-		var traceID, sessionID, clientIP, resType, resID, reason, metaJSON, hashVer sql.NullString
+		var traceID, sessionID, clientName, clientIP, resType, resID, reason, metaJSON, hashVer sql.NullString
 		if scanErr := rows.Scan(
 			&r.ID,
 			&r.Timestamp,
 			&traceID,
 			&sessionID,
+			&clientName,
 			&r.EventType,
 			&r.ActorID,
 			&r.ActorRole,
@@ -262,6 +271,9 @@ func (e *Engine) QuerySecurityAuditLogs(ctx context.Context, f SecurityQueryFilt
 		}
 		if sessionID.Valid {
 			r.SessionID = sessionID.String
+		}
+		if clientName.Valid {
+			r.ClientName = clientName.String
 		}
 		if clientIP.Valid {
 			r.ClientIP = clientIP.String

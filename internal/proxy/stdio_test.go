@@ -582,6 +582,8 @@ type stdioCtxCaptureFilter struct {
 	mu       sync.Mutex
 	sessions []string
 	traces   []string
+	clients  []string
+	versions []string
 }
 
 func (f *stdioCtxCaptureFilter) Name() string { return "stdio-ctx-capture" }
@@ -591,8 +593,12 @@ func (f *stdioCtxCaptureFilter) FilterRequest(ctx context.Context, req *mcp.Requ
 	defer f.mu.Unlock()
 	sid, _ := ctx.Value(filter.SessionIDContextKey).(string)
 	tr, _ := ctx.Value(filter.TraceIDContextKey).(string)
+	cn, _ := ctx.Value(filter.ClientNameContextKey).(string)
+	cv, _ := ctx.Value(filter.ClientVersionContextKey).(string)
 	f.sessions = append(f.sessions, sid)
 	f.traces = append(f.traces, tr)
+	f.clients = append(f.clients, cn)
+	f.versions = append(f.versions, cv)
 	return req, nil
 }
 
@@ -648,5 +654,86 @@ func TestStdioProxy_PerInstanceSessionID_AutoRestartAndNotifications(t *testing.
 	}
 	if capFilter.traces[1] != "stdio-meta-tr-9" {
 		t.Fatalf("expected params._meta trace 'stdio-meta-tr-9', got %q", capFilter.traces[1])
+	}
+}
+
+func TestStdioProxy_PipelinedClientInfoAndBlockedNotifications(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "normal")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	var auditMu sync.Mutex
+	var events []*filter.AuditEvent
+	auditSpy := &stdioRecordingAuditLogger{onLog: func(ev *filter.AuditEvent) {
+		auditMu.Lock()
+		events = append(events, ev)
+		auditMu.Unlock()
+	}}
+
+	pipe := filter.NewPipeline(auditSpy)
+	capFilter := &stdioCtxCaptureFilter{}
+	pipe.SetFilters([]filter.NamedFilter{capFilter})
+
+	spy := &stdioSessionSpyDialer{failFirst: true}
+	p := NewStdioProxyWithIO(os.Args[0], []string{"-test.run=TestHelperProcess", "--"}, true, pipe, inR, outW, spy)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- p.Start(ctx)
+	}()
+
+	// Pipelined initialize + notification + tools/call written back-to-back without waiting.
+	_, _ = inW.Write([]byte(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity","version":"2.0.1"}}}` + "\n" +
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+			`{"jsonrpc":"2.0","id":"std-2","method":"tools/call","params":{"name":"echo"}}` + "\n",
+	))
+
+	sc := bufio.NewScanner(outR)
+	seen := 0
+	for seen < 2 && sc.Scan() {
+		seen++
+	}
+	if seen < 2 {
+		t.Fatalf("expected 2 responses from StdioProxy, got %d (err=%v)", seen, sc.Err())
+	}
+	_ = inW.Close()
+	<-doneCh
+
+	capFilter.mu.Lock()
+	defer capFilter.mu.Unlock()
+	if len(capFilter.clients) != 3 {
+		t.Fatalf("expected 3 captured filter calls, got %d (%v)", len(capFilter.clients), capFilter.clients)
+	}
+	for i := range capFilter.clients {
+		if capFilter.clients[i] != "antigravity" || capFilter.versions[i] != "2.0.1" {
+			t.Fatalf("call %d expected (antigravity, 2.0.1), got (%q, %q)", i, capFilter.clients[i], capFilter.versions[i])
+		}
+	}
+
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("expected emitted audit events")
+	}
+	for _, ev := range events {
+		if ev.ClientName != "antigravity" || ev.ClientVersion != "2.0.1" {
+			t.Fatalf("expected audit event client attribution (antigravity, 2.0.1), got (%q, %q) method=%s", ev.ClientName, ev.ClientVersion, ev.Method)
+		}
+	}
+}
+
+type stdioRecordingAuditLogger struct {
+	onLog func(*filter.AuditEvent)
+}
+
+func (l *stdioRecordingAuditLogger) LogEvent(ev *filter.AuditEvent) {
+	if l.onLog != nil {
+		l.onLog(ev)
 	}
 }

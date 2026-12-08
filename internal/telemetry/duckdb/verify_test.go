@@ -13,9 +13,9 @@ import (
 func TestV2CanonicalHash_RejectsDelimiterCollisionAndSupportsHMAC(t *testing.T) {
 	ts := time.Now().UTC().Truncate(time.Microsecond)
 
-	// Adjacent field boundary shift: ("ab|c", "d") vs ("ab", "c|d") and sessionID boundary shift
-	hA, verA := ComputeToolLogHashV2(nil, "id-1", ts, "", "", "ab|c", "dev", "d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
-	hB, _ := ComputeToolLogHashV2(nil, "id-1", ts, "", "", "ab", "dev", "c|d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	// Adjacent field boundary shift: ("ab|c", "d") vs ("ab", "c|d") and sessionID/clientName boundary shift
+	hA, verA := ComputeToolLogHashV2(nil, "id-1", ts, "", "", "", "", "ab|c", "dev", "d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	hB, _ := ComputeToolLogHashV2(nil, "id-1", ts, "", "", "", "", "ab", "dev", "c|d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
 	if hA == hB {
 		t.Fatalf("delimiter collision detected between distinct field tuples: %q", hA)
 	}
@@ -23,14 +23,20 @@ func TestV2CanonicalHash_RejectsDelimiterCollisionAndSupportsHMAC(t *testing.T) 
 		t.Fatalf("expected v2:sha256 digest and v2 hash_version, got ver=%q hash=%q", verA, hA)
 	}
 
-	hSessA, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr|1", "s1", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
-	hSessB, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr", "1|s1", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	hSessA, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr|1", "s1", "", "", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	hSessB, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr", "1|s1", "", "", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
 	if hSessA == hSessB {
 		t.Fatalf("delimiter collision detected between traceID and sessionID: %q", hSessA)
 	}
 
+	hClientA, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr", "s|1", "cli", "", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	hClientB, _ := ComputeToolLogHashV2(nil, "id-1", ts, "tr", "s", "1|cli", "", "alpha", "dev", "read", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	if hClientA == hClientB {
+		t.Fatalf("delimiter collision detected between sessionID and clientName: %q", hClientA)
+	}
+
 	hmacKey := []byte("super-secret-hmac-key")
-	hHMAC, verHMAC := ComputeToolLogHashV2(hmacKey, "id-1", ts, "", "sess_0123456789abcdef01234567", "ab|c", "dev", "d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
+	hHMAC, verHMAC := ComputeToolLogHashV2(hmacKey, "id-1", ts, "", "sess_0123456789abcdef01234567", "claude-code", "1.0.0", "ab|c", "dev", "d", "role", "", "", "", "", "ALLOWED", "", 0, "", 1.0, "", "", "", "", "", false, "", "")
 	if verHMAC != "v2-hmac" || !strings.HasPrefix(hHMAC, "v2:hmac-sha256:") {
 		t.Fatalf("expected v2:hmac-sha256 digest and v2-hmac hash_version, got ver=%q hash=%q", verHMAC, hHMAC)
 	}
@@ -293,5 +299,82 @@ func TestVerifyIntegrity_DetectsSessionIDTampering(t *testing.T) {
 	}
 	if len(tamperedRep.SecurityAuditLogs.TamperedIDs) != 1 || tamperedRep.SecurityAuditLogs.TamperedIDs[0] != "sec-sess-tamper-1" {
 		t.Fatalf("expected sec-sess-tamper-1 in SecurityAuditLogs.TamperedIDs, got %+v", tamperedRep.SecurityAuditLogs.TamperedIDs)
+	}
+}
+
+func TestVerifyIntegrity_DetectsClientNameTampering(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "verify-client-tamper.duckdb")
+	eng, err := New(Config{
+		DBPath:       dbPath,
+		BufferSize:   100,
+		BatchFlushMs: 10,
+	})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	eng.LogEvent(&filter.AuditEvent{
+		ID:            "inv-cli-tamper-1",
+		Timestamp:     time.Now().UTC(),
+		SessionID:     "sess_0123456789abcdef01234567",
+		ClientName:    "claude-code",
+		ClientVersion: "1.2.3",
+		AgentName:     "alpha",
+		ToolName:      "read",
+		Decision:      filter.DecisionAllowed,
+	})
+	eng.LogSecurityEvent(&filter.SecurityAuditEvent{
+		ID:           "sec-cli-tamper-1",
+		Timestamp:    time.Now().UTC(),
+		SessionID:    "sess_0123456789abcdef01234567",
+		ClientName:   "claude-code",
+		EventType:    "HITL_RESOLVED",
+		ActorID:      "key_op_1",
+		ActorRole:    "admin",
+		ResourceType: "hitl",
+		Action:       "approve",
+		Outcome:      "allowed",
+	})
+	if err := eng.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	initialRep, err := eng.VerifyIntegrity(context.Background(), nil)
+	if err != nil || !initialRep.Valid {
+		t.Fatalf("expected valid initial report, got rep=%+v err=%v", initialRep, err)
+	}
+
+	if _, err := eng.DB().Exec(`
+		CREATE TEMP TABLE _t_tool_cli AS SELECT * FROM tool_audit_logs WHERE id = 'inv-cli-tamper-1';
+		UPDATE _t_tool_cli SET client_name = 'spoofed-client';
+		DELETE FROM tool_audit_logs WHERE id = 'inv-cli-tamper-1';
+		INSERT INTO tool_audit_logs SELECT * FROM _t_tool_cli;
+		DROP TABLE _t_tool_cli;
+	`); err != nil {
+		t.Fatalf("tamper tool_audit_logs client_name: %v", err)
+	}
+	if _, err := eng.DB().Exec(`
+		CREATE TEMP TABLE _t_sec_cli AS SELECT * FROM security_audit_logs WHERE id = 'sec-cli-tamper-1';
+		UPDATE _t_sec_cli SET client_name = 'spoofed-client';
+		DELETE FROM security_audit_logs WHERE id = 'sec-cli-tamper-1';
+		INSERT INTO security_audit_logs SELECT * FROM _t_sec_cli;
+		DROP TABLE _t_sec_cli;
+	`); err != nil {
+		t.Fatalf("tamper security_audit_logs client_name: %v", err)
+	}
+
+	tamperedRep, err := eng.VerifyIntegrity(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("VerifyIntegrity after client_name tamper: %v", err)
+	}
+	if tamperedRep.Valid {
+		t.Fatal("expected VerifyIntegrity Valid=false after client_name tampering")
+	}
+	if len(tamperedRep.ToolAuditLogs.TamperedIDs) != 1 || tamperedRep.ToolAuditLogs.TamperedIDs[0] != "inv-cli-tamper-1" {
+		t.Fatalf("expected inv-cli-tamper-1 in ToolAuditLogs.TamperedIDs, got %+v", tamperedRep.ToolAuditLogs.TamperedIDs)
+	}
+	if len(tamperedRep.SecurityAuditLogs.TamperedIDs) != 1 || tamperedRep.SecurityAuditLogs.TamperedIDs[0] != "sec-cli-tamper-1" {
+		t.Fatalf("expected sec-cli-tamper-1 in SecurityAuditLogs.TamperedIDs, got %+v", tamperedRep.SecurityAuditLogs.TamperedIDs)
 	}
 }

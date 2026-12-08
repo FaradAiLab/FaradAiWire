@@ -131,6 +131,7 @@ func TestAccessLog_RequestLogMetaCarrier_EmitsSessionWithoutQueryLeak(t *testing
 			meta.SessionID = "sess_0123456789abcdef01234567"
 			meta.TraceID = "tr_abc"
 			meta.AgentName = "claude-dev"
+			meta.ClientName = "claude-code"
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -146,7 +147,7 @@ func TestAccessLog_RequestLogMetaCarrier_EmitsSessionWithoutQueryLeak(t *testing
 	if err := json.Unmarshal(logBuf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal access log: %v", err)
 	}
-	if decoded["session_id"] != "sess_0123456789abcdef01234567" || decoded["trace_id"] != "tr_abc" || decoded["agent_name"] != "claude-dev" {
+	if decoded["session_id"] != "sess_0123456789abcdef01234567" || decoded["trace_id"] != "tr_abc" || decoded["agent_name"] != "claude-dev" || decoded["client_name"] != "claude-code" {
 		t.Fatalf("expected RequestLogMeta fields in access log, got %+v", decoded)
 	}
 }

@@ -485,4 +485,79 @@ describe('formatter utilities & edge cases', () => {
     assert.equal(completedMerge.nextEvents[0].decision, 'MASKED')
     assert.equal(completedMerge.nextEvents[0].latency_ms, 7)
   })
+
+  it('normalizes and filters live SSE events by client_name and preserves client_version on merge', () => {
+    const initial = [
+      normalizeAuditEvent({
+        id: 'ev-cli-1',
+        session_id: 'sess_cli_1',
+        client_name: 'claude-code',
+        client_version: '1.0.2',
+        decision: 'PENDING',
+        phase: 'request',
+        tool_name: 'read_file',
+        latency_ms: 1,
+      }),
+      normalizeAuditEvent({
+        id: 'ev-cli-2',
+        session_id: 'sess_cli_2',
+        client_name: 'cursor',
+        client_version: '0.49.1',
+        decision: 'ALLOWED',
+        tool_name: 'search_docs',
+      }),
+    ]
+
+    assert.equal(initial[0].client_name, 'claude-code')
+    assert.equal(initial[0].client_version, '1.0.2')
+
+    // Case-insensitive substring clientNameFilter
+    const byClient = filterEventsClientSide(initial, 'ALL', '', '', '', 'CLAUDE')
+    assert.deepEqual(
+      byClient.map((e) => e.id),
+      ['ev-cli-1']
+    )
+
+    // Free-text search also matches client_name
+    const bySearch = filterEventsClientSide(initial, 'ALL', '', 'Curs')
+    assert.deepEqual(
+      bySearch.map((e) => e.id),
+      ['ev-cli-2']
+    )
+
+    // Response merge preserves client_name and client_version when response omits them
+    const merged = mergeFilteredAuditBatchDesc(
+      initial,
+      [
+        {
+          id: 'ev-cli-1',
+          session_id: 'sess_cli_1',
+          decision: 'ALLOWED',
+          response_decision: 'ALLOWED',
+          phase: 'response',
+          tool_name: 'read_file',
+          latency_ms: 4,
+        },
+        {
+          id: 'ev-cli-3',
+          session_id: 'sess_cli_3',
+          client_name: 'cursor',
+          decision: 'ALLOWED',
+          tool_name: 'write_file',
+        },
+      ],
+      {
+        selectedVerdict: 'ALL',
+        matchedRuleFilter: '',
+        filterText: '',
+        clientNameFilter: 'claude',
+      }
+    )
+
+    const updated = merged.nextEvents.find((e) => e.id === 'ev-cli-1')
+    assert.ok(updated)
+    assert.equal(updated.client_name, 'claude-code')
+    assert.equal(updated.client_version, '1.0.2')
+    assert.equal(merged.nextEvents.find((e) => e.id === 'ev-cli-3'), undefined)
+  })
 })

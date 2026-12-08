@@ -13,7 +13,7 @@ FaradAiWire provides comprehensive, tamper-evident audit logging for every MCP t
 
 Telemetry is recorded across two synchronized local stores:
 1. **Structured JSONL File (`~/.faradaiwire/logs/faradai_audit.jsonl`):** Append-only newline-delimited JSON stream (`JSONLAuditLine` envelopes chained after an initial `segment_header` anchor line) for SIEM ingestion, `jq` parsing, or `tail -f`.
-2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs`) for microsecond SQL queries and Web Console reporting.
+2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, `security_audit_logs`, and `mcp_session_clients`) for microsecond SQL queries, cold-miss client identity recovery across daemon restarts, and Web Console reporting.
 
 ```mermaid
 graph LR
@@ -35,6 +35,8 @@ Each log entry records complete execution and provenance metadata:
   "id": "call-9a81b2c4",
   "trace_id": "trc-a1b2c3d4",
   "session_id": "sess_0123456789abcdef01234567",
+  "client_name": "claude-code",
+  "client_version": "1.0.2",
   "timestamp": "2026-10-30T21:10:00.124Z",
   "gateway_id": "faradaiwire-gw-local-01",
   "agent_name": "claude-code",
@@ -95,6 +97,7 @@ LIMIT 20;
 ```sql
 SELECT session_id,
        MAX(agent_name) AS agent_name,
+       ANY_VALUE(client_name) FILTER (WHERE NULLIF(client_name, '') IS NOT NULL) AS client_name,
        MIN(timestamp) AS first_seen,
        MAX(timestamp) AS last_seen,
        COUNT(*) AS total_calls,
@@ -105,6 +108,8 @@ GROUP BY session_id
 ORDER BY last_seen DESC
 LIMIT 20;
 ```
+
+Stateful session-to-client identity bindings (`client_name`, `client_version`) captured during MCP `initialize` are also persisted write-once in `mcp_session_clients` (subject to the same retention sweep) so active sessions retain client attribution even after gateway restarts.
 
 ---
 
@@ -126,7 +131,7 @@ Limits are live-tunable through runtime settings (no restart):
 
 ## Tamper-Evident Integrity
 
-Every entry in JSONL, `tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs` is chained using length-prefixed `v2` canonical hashing (including canonical `session_id` in both DuckDB tables; pre-auth `401` and Admin Console mutations keep `session_id = ""`, while `tool_audit_responses` pairs strictly by invocation `id`). Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256 (`v2-hmac`).
+Every entry in JSONL, `tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs` is chained using length-prefixed `v2` canonical hashing (including canonical `session_id` and `client_name` / `client_version` in `tool_audit_logs`, and `session_id` / `client_name` in `security_audit_logs`; pre-auth `401` and Admin Console mutations leave them empty, while `tool_audit_responses` pairs strictly by invocation `id`). Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256 (`v2-hmac`).
 
 - **CLI:** `faradaiwire audit verify` (see [`faradaiwire audit`](/docs/wire/05-cli-reference/audit/)).
 - **Live:** `GET /admin/audit/verify` verifies DuckDB tables and the JSONL hash chain in-process. When no custom path is configured, both `faradaiwire audit verify` and `GET /admin/audit/verify` default to `~/.faradaiwire/logs/faradai_audit.jsonl`, returning `valid: true` (`segments_checked: 0`) cleanly on a fresh gateway before any log files are created.

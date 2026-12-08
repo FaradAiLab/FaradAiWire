@@ -28,20 +28,22 @@ func (h *ContextHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.next.Enabled(ctx, level)
 }
 
-// Handle clones the record lazily and appends trace_id, invocation_id, session_id, and
-// agent_name from ctx only when at least one non-empty value is missing from r.
+// Handle clones the record lazily and appends trace_id, invocation_id, session_id,
+// agent_name, and client_name from ctx only when at least one non-empty value is missing from r.
 func (h *ContextHandler) Handle(ctx context.Context, r slog.Record) error {
 	if ctx != nil {
 		traceID, _ := ctx.Value(filter.TraceIDContextKey).(string)
 		invID, _ := ctx.Value(filter.InvocationIDContextKey).(string)
 		sessionID, _ := ctx.Value(filter.SessionIDContextKey).(string)
 		agentName, _ := ctx.Value(filter.AgentNameContextKey).(string)
+		clientName, _ := ctx.Value(filter.ClientNameContextKey).(string)
 
-		if traceID != "" || invID != "" || sessionID != "" || agentName != "" {
+		if traceID != "" || invID != "" || sessionID != "" || agentName != "" || clientName != "" {
 			needTrace := traceID != ""
 			needInvocation := invID != ""
 			needSession := sessionID != ""
 			needAgent := agentName != ""
+			needClient := clientName != ""
 
 			r.Attrs(func(a slog.Attr) bool {
 				switch a.Key {
@@ -53,24 +55,37 @@ func (h *ContextHandler) Handle(ctx context.Context, r slog.Record) error {
 					needSession = false
 				case "agent_name":
 					needAgent = false
+				case "client_name":
+					needClient = false
 				}
-				return needTrace || needInvocation || needSession || needAgent
+				return needTrace || needInvocation || needSession || needAgent || needClient
 			})
 
-			if needTrace || needInvocation || needSession || needAgent {
-				cloned := r.Clone()
+			if needTrace || needInvocation || needSession || needAgent || needClient {
+				var buf [5]slog.Attr
+				n := 0
 				if needTrace {
-					cloned.AddAttrs(slog.String("trace_id", traceID))
+					buf[n] = slog.String("trace_id", traceID)
+					n++
 				}
 				if needInvocation {
-					cloned.AddAttrs(slog.String("invocation_id", invID))
+					buf[n] = slog.String("invocation_id", invID)
+					n++
 				}
 				if needSession {
-					cloned.AddAttrs(slog.String("session_id", sessionID))
+					buf[n] = slog.String("session_id", sessionID)
+					n++
 				}
 				if needAgent {
-					cloned.AddAttrs(slog.String("agent_name", agentName))
+					buf[n] = slog.String("agent_name", agentName)
+					n++
 				}
+				if needClient {
+					buf[n] = slog.String("client_name", clientName)
+					n++
+				}
+				cloned := r.Clone()
+				cloned.AddAttrs(buf[:n]...)
 				r = cloned
 			}
 		}

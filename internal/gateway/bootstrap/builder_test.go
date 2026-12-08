@@ -14,6 +14,8 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
+	"github.com/FaradAiLab/FaradAiWire/internal/session"
+	duckdbTelemetry "github.com/FaradAiLab/FaradAiWire/internal/telemetry/duckdb"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -375,6 +377,7 @@ func TestHitlResolutionSecurityCallback_PropagatesSessionID(t *testing.T) {
 	cb(hitltypes.HITLResolutionInfo{
 		CallID:          "call-hitl-1",
 		SessionID:       "sess_hitl_0123456789abcdef",
+		ClientName:      "claude-code",
 		ToolName:        "exec_cmd",
 		Approved:        true,
 		ApprovedBy:      "local-operator",
@@ -383,7 +386,43 @@ func TestHitlResolutionSecurityCallback_PropagatesSessionID(t *testing.T) {
 		ActorIP:         "127.0.0.1",
 		DecisionEngine:  "STRICT_HITL_GATE",
 	})
-	if len(capLog.events) != 1 || capLog.events[0].SessionID != "sess_hitl_0123456789abcdef" {
-		t.Fatalf("expected SecurityAuditEvent with SessionID, got %+v", capLog.events)
+	if len(capLog.events) != 1 || capLog.events[0].SessionID != "sess_hitl_0123456789abcdef" || capLog.events[0].ClientName != "claude-code" {
+		t.Fatalf("expected SecurityAuditEvent with SessionID and ClientName, got %+v", capLog.events)
+	}
+}
+
+func TestDuckDBClientBackingAdapter_ColdMissRehydration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "rehydrate.duckdb")
+	eng, err := duckdbTelemetry.New(duckdbTelemetry.Config{
+		DBPath:       dbPath,
+		BufferSize:   64,
+		BatchFlushMs: 10,
+	})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	adapter := &duckdbClientBackingAdapter{engine: eng}
+	store1 := session.NewSessionClientStore()
+	store1.SetBackingStore(adapter)
+
+	store1.RecordOnce("sess_boot_1", "alpha", "key_owner_1", "antigravity", "2.1.0")
+	if err := eng.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Simulate daemon restart with a fresh empty in-memory ClientStore sharing the DuckDB backing store
+	store2 := session.NewSessionClientStore()
+	store2.SetBackingStore(adapter)
+
+	name, ver, ok := store2.Get(context.Background(), "sess_boot_1", "alpha", "key_owner_1")
+	if !ok || name != "antigravity" || ver != "2.1.0" {
+		t.Fatalf("expected cold-miss rehydration from DuckDB, got name=%q ver=%q ok=%v", name, ver, ok)
+	}
+
+	// Fail-closed: wrong owner APIKeyID must NOT rehydrate across tenants
+	if nameWrong, _, okWrong := store2.Get(context.Background(), "sess_boot_1", "alpha", "key_other"); okWrong || nameWrong != "" {
+		t.Fatalf("expected fail-closed mismatch on different APIKeyID, got name=%q ok=%v", nameWrong, okWrong)
 	}
 }

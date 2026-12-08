@@ -103,6 +103,7 @@ func hitlResolutionSecurityCallback(secLogger filter.SecurityAuditLogger) func(h
 			ID:           id,
 			Timestamp:    time.Now().UTC(),
 			SessionID:    info.SessionID,
+			ClientName:   info.ClientName,
 			EventType:    "HITL_RESOLVED",
 			ActorID:      cmp.Or(info.ApprovedBy, "local-operator"),
 			ActorRole:    actorRole,
@@ -604,6 +605,15 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	}
 	deps.ToolDispatcher = dispatcher
 	coordinator := session.NewInboundCoordinator(pipe, agentRepo, sessionMgr, aggregator, dispatcher, cStore, fwd, cfg.SSE.TargetURL)
+	if deps.TelemetryEngine != nil {
+		coordinator.ClientStore().SetBackingStore(&duckdbClientBackingAdapter{engine: deps.TelemetryEngine})
+	}
+	fwd.SetClientInfoResolver(func(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool) {
+		if cs := coordinator.ClientStore(); cs != nil {
+			return cs.Get(ctx, sessionID, agentName, ownerAPIKeyID)
+		}
+		return "", "", false
+	})
 	deps.Coordinator = coordinator
 
 	if cfg.Mode == "stdio" {
@@ -779,4 +789,40 @@ func ResolveGuardDiscoveryEndpoint(d config.DiscoveryConfig) (baseURL string, us
 		return d.GetEffectiveDockerURL(), false
 	}
 	return d.GetEffectiveOllamaURL(), strings.EqualFold(strings.TrimSpace(d.Mode), "ollama")
+}
+
+type duckdbClientBackingAdapter struct {
+	engine *duckdbTelemetry.Engine
+}
+
+func (a *duckdbClientBackingAdapter) SaveSessionClientInfo(rec session.SessionClientRecord) {
+	if a == nil || a.engine == nil {
+		return
+	}
+	a.engine.SaveSessionClientInfo(duckdbTelemetry.SessionClientRecord{
+		SessionID:     rec.SessionID,
+		AgentName:     rec.AgentName,
+		APIKeyID:      rec.OwnerAPIKeyID,
+		ClientName:    rec.ClientName,
+		ClientVersion: rec.ClientVersion,
+		LastSeen:      rec.LastSeen,
+	})
+}
+
+func (a *duckdbClientBackingAdapter) LookupSessionClientInfo(ctx context.Context, sessionID string) (session.SessionClientRecord, bool, error) {
+	if a == nil || a.engine == nil {
+		return session.SessionClientRecord{}, false, nil
+	}
+	rec, found, err := a.engine.LookupSessionClientInfo(ctx, sessionID)
+	if err != nil || !found {
+		return session.SessionClientRecord{}, found, err
+	}
+	return session.SessionClientRecord{
+		SessionID:     rec.SessionID,
+		AgentName:     rec.AgentName,
+		OwnerAPIKeyID: rec.APIKeyID,
+		ClientName:    rec.ClientName,
+		ClientVersion: rec.ClientVersion,
+		LastSeen:      rec.LastSeen,
+	}, true, nil
 }

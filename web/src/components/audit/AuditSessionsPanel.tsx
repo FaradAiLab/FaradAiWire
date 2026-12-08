@@ -20,19 +20,21 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
   const [offset, setOffset] = useState(0)
   const [searchQuery, setSearchQuery] = useState('')
   const [agentName, setAgentName] = useState('')
+  const [clientName, setClientName] = useState('')
   const [sinceInput, setSinceInput] = useState('')
   const [untilInput, setUntilInput] = useState('')
   const [telemetryEnabled, setTelemetryEnabled] = useState(true)
   const [loading, setLoading] = useState(false)
 
   const hasFilters = Boolean(
-    searchQuery.trim() || agentName.trim() || sinceInput || untilInput
+    searchQuery.trim() || agentName.trim() || clientName.trim() || sinceInput || untilInput
   )
 
   const clearFilters = () => {
     setOffset(0)
     setSearchQuery('')
     setAgentName('')
+    setClientName('')
     setSinceInput('')
     setUntilInput('')
   }
@@ -47,6 +49,7 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
             limit: PAGE_SIZE,
             offset,
             agent_name: agentName.trim() || undefined,
+            client_name: clientName.trim() || undefined,
             q: searchQuery.trim() || undefined,
             since: toRFC3339LocalInput(sinceInput),
             until: toRFC3339LocalInput(untilInput),
@@ -68,7 +71,7 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
           if (!signal?.aborted) setLoading(false)
         })
     },
-    [offset, agentName, searchQuery, sinceInput, untilInput, onError]
+    [offset, agentName, clientName, searchQuery, sinceInput, untilInput, onError]
   )
 
   useEffect(() => {
@@ -94,8 +97,8 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
           <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
           <input
             type="text"
-            aria-label="Search sessions by ID or agent profile"
-            placeholder="Search session_id or agent profile..."
+            aria-label="Search sessions by ID, agent profile, or client app"
+            placeholder="Search session_id, agent profile, or client app..."
             value={searchQuery}
             onChange={(e) => {
               setOffset(0)
@@ -113,6 +116,18 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
           onChange={(e) => {
             setOffset(0)
             setAgentName(e.target.value)
+          }}
+          className="w-44 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
+        />
+
+        <input
+          type="text"
+          aria-label="Filter sessions by MCP client app"
+          placeholder="Client App (e.g. claude-code)"
+          value={clientName}
+          onChange={(e) => {
+            setOffset(0)
+            setClientName(e.target.value)
           }}
           className="w-44 px-3 py-1.5 rounded-lg bg-canvas border border-subtle text-xs text-primary placeholder:text-muted focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40 font-mono transition-colors"
         />
@@ -218,6 +233,15 @@ export const AuditSessionsPanel: React.FC<AuditSessionsPanelProps> = ({
                       <span className="px-2 py-0.5 rounded-md bg-surface border border-subtle text-[11px] font-mono text-secondary">
                         @{sess.agent_name || 'unknown'}
                       </span>
+                      {sess.client_name && (
+                        <span
+                          className="px-2 py-0.5 rounded-md bg-indigo-50/80 text-indigo-800 border border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-200 dark:border-indigo-800/50 text-[11px] font-mono font-semibold"
+                          title={sess.client_version ? `${sess.client_name} v${sess.client_version}` : sess.client_name}
+                        >
+                          {sess.client_name}
+                          {sess.client_version ? ` v${sess.client_version}` : ''}
+                        </span>
+                      )}
                     </div>
 
                     <div className="inline-flex items-center gap-1 text-xs font-semibold text-sky-700 dark:text-cyan-300 shrink-0">

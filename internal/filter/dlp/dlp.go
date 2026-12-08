@@ -281,6 +281,7 @@ func (d *DLPFilter) requestHITLApproval(
 
 	hitlReq := &hitltypes.HITLRequest{
 		SessionID:      types.GetSessionID(ctx),
+		ClientName:     types.GetClientName(ctx),
 		ToolName:       toolName,
 		Arguments:      arguments,
 		RiskScore:      1.0,

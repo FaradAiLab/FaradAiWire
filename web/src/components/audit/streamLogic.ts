@@ -56,6 +56,8 @@ function mergeUpdatedRow(existing: AuditEvent, item: AuditEvent): AuditEvent {
       severity: severityFromDecision(mergedDec, existing.severity),
       response_decision: item.response_decision || item.decision,
       matched_rule: mergedRule,
+      client_name: item.client_name || existing.client_name,
+      client_version: item.client_version || existing.client_version,
       latency_ms: (existing.latency_ms || 0) + (item.latency_ms || 0),
       error: item.error || existing.error,
       error_message: item.error_message || existing.error_message,
@@ -140,6 +142,7 @@ export interface LiveFilterCriteria {
   matchedRuleFilter: string
   filterText: string
   sessionIdFilter?: string
+  clientNameFilter?: string
 }
 
 export function mergeFilteredAuditBatchDesc(
@@ -149,13 +152,21 @@ export function mergeFilteredAuditBatchDesc(
   maxRows = MAX_STREAM_ROWS
 ): BatchMergeResult {
   const normalized = rawBatch.map(normalizeAuditEvent)
-  const matching = filterEventsClientSide(
-    normalized,
-    filters.selectedVerdict,
-    filters.matchedRuleFilter,
-    filters.filterText,
-    filters.sessionIdFilter ?? ''
-  )
+  const matching = normalized.filter((item) => {
+    if ((item.phase === 'response' || item.phase === 'complete') && findMatchingIndex(prev, item) >= 0) {
+      return true
+    }
+    return (
+      filterEventsClientSide(
+        [item],
+        filters.selectedVerdict,
+        filters.matchedRuleFilter,
+        filters.filterText,
+        filters.sessionIdFilter ?? '',
+        filters.clientNameFilter ?? ''
+      ).length > 0
+    )
+  })
   return mergeAuditBatchDesc(prev, matching, maxRows)
 }
 
@@ -164,16 +175,22 @@ export function filterEventsClientSide(
   selectedVerdict: string,
   matchedRuleFilter: string,
   filterText: string,
-  sessionIdFilter = ''
+  sessionIdFilter = '',
+  clientNameFilter = ''
 ): AuditEvent[] {
   const ruleQuery = matchedRuleFilter.trim().toLowerCase()
   const searchLower = filterText.trim().toLowerCase()
   const sessionQuery = sessionIdFilter.trim()
+  const clientQuery = clientNameFilter.trim().toLowerCase()
 
   return events.filter((ev) => {
     const dec = (ev.decision || '').toUpperCase()
 
     if (sessionQuery && ev.session_id !== sessionQuery) {
+      return false
+    }
+
+    if (clientQuery && !(ev.client_name || '').toLowerCase().includes(clientQuery)) {
       return false
     }
 
@@ -206,6 +223,7 @@ export function filterEventsClientSide(
         ev.audited_rules?.some((r) => r.toLowerCase().includes(searchLower)) ||
         ev.trace_id?.toLowerCase().includes(searchLower) ||
         ev.session_id?.toLowerCase().includes(searchLower) ||
+        ev.client_name?.toLowerCase().includes(searchLower) ||
         ev.payload_preview?.toLowerCase().includes(searchLower) ||
         ev.error?.toLowerCase().includes(searchLower)
     )

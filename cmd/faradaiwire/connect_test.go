@@ -717,3 +717,62 @@ func TestRunBridge_RejectsOversizedSSEFrame(t *testing.T) {
 		t.Fatalf("expected oversized SSE frame error %q, got %v", errSSEFrameTooLarge, err)
 	}
 }
+
+func TestRunBridge_ForwardsInitializeClientInfoVerbatim(t *testing.T) {
+	t.Parallel()
+
+	postedCh := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse/dev":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /sse/dev/message?sessionId=sess_connect_test_1\n\n")
+			flusher.Flush()
+			<-r.Context().Done()
+		case "/sse/dev/message":
+			raw, _ := io.ReadAll(r.Body)
+			select {
+			case postedCh <- string(raw):
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	initPayload := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-desktop","version":"1.2.3"}}}` + "\n"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var out, errOut bytes.Buffer
+	err := runBridgeWithOptions(ctx, bridgeOptions{
+		profile: "dev",
+		scheme:  "http",
+		host:    h,
+		port:    port,
+		token:   "tok",
+		in:      strings.NewReader(initPayload),
+		out:     &out,
+		errOut:  &errOut,
+	})
+	if err != nil {
+		t.Fatalf("runBridgeWithOptions failed: %v (errOut=%s)", err, errOut.String())
+	}
+
+	select {
+	case got := <-postedCh:
+		if !strings.Contains(got, `"clientInfo":{"name":"claude-desktop","version":"1.2.3"}`) {
+			t.Fatalf("expected verbatim clientInfo forwarded by connect bridge, got %s", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for POST to gateway")
+	}
+}

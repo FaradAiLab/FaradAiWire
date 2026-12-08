@@ -96,6 +96,7 @@ export const HITLModal: React.FC = () => {
             if (data.type === 'HITL_APPROVAL_REQUIRED') {
               setActiveRequest({
                 call_id: data.call_id,
+                client_name: data.client_name,
                 tool_name: data.tool_name,
                 arguments: data.arguments || {},
                 risk_score: data.risk_score || 0,
@@ -238,12 +239,17 @@ export const HITLModal: React.FC = () => {
         {/* Target Tool and Arguments */}
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs font-mono">
-            <div className="flex items-center gap-1.5 text-primary font-semibold">
+            <div className="flex items-center gap-1.5 text-primary font-semibold flex-wrap">
               <Terminal className="w-3.5 h-3.5 text-accent" />
               <span>Target Tool:</span>
               <span className="text-sky-700 dark:text-cyan-300 bg-sky-50 dark:bg-cyan-950/40 px-2 py-0.5 rounded border border-sky-200 dark:border-cyan-500/20">
                 {activeRequest.tool_name}
               </span>
+              {activeRequest.client_name && (
+                <span className="text-indigo-800 dark:text-indigo-200 bg-indigo-50/80 dark:bg-indigo-950/40 px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-700/50">
+                  Client: {activeRequest.client_name}
+                </span>
+              )}
             </div>
             <span className="text-muted text-[11px]">JSON-RPC Payload</span>
           </div>

@@ -231,6 +231,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 		d.notifyResolved(hitltypes.HITLResolutionInfo{
 			CallID:          req.CallID,
 			SessionID:       req.SessionID,
+			ClientName:      req.ClientName,
 			ToolName:        req.ToolName,
 			Approved:        false,
 			ApprovedBy:      "system:fail_closed",
@@ -275,6 +276,8 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 		wsHub.Broadcast(map[string]interface{}{
 			"type":            "HITL_APPROVAL_REQUIRED",
 			"call_id":         req.CallID,
+			"session_id":      req.SessionID,
+			"client_name":     req.ClientName,
 			"tool_name":       req.ToolName,
 			"arguments":       req.Arguments,
 			"risk_score":      req.RiskScore,
@@ -344,6 +347,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			d.notifyResolved(hitltypes.HITLResolutionInfo{
 				CallID:          req.CallID,
 				SessionID:       req.SessionID,
+				ClientName:      req.ClientName,
 				ToolName:        req.ToolName,
 				Approved:        false,
 				ApprovedBy:      "system:timeout",
@@ -375,6 +379,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			d.notifyResolved(hitltypes.HITLResolutionInfo{
 				CallID:          req.CallID,
 				SessionID:       req.SessionID,
+				ClientName:      req.ClientName,
 				ToolName:        req.ToolName,
 				Approved:        false,
 				ApprovedBy:      "system:cancelled",
@@ -540,6 +545,7 @@ func (d *HITLDispatcher) ResolveWithContext(callID string, approved bool, channe
 	d.notifyResolved(hitltypes.HITLResolutionInfo{
 		CallID:          callID,
 		SessionID:       pa.req.SessionID,
+		ClientName:      pa.req.ClientName,
 		ToolName:        pa.req.ToolName,
 		Approved:        approved,
 		ApprovedBy:      actorID,

@@ -27,6 +27,7 @@ type InboundCoordinator struct {
 	toolDispatcher     ToolDispatcher
 	correlationStore   CorrelationStore
 	forwarder          UpstreamForwarder
+	clientStore        *SessionClientStore
 	defaultTargetURL   string
 	mu                 sync.RWMutex
 }
@@ -50,6 +51,7 @@ func NewInboundCoordinator(
 		toolDispatcher:     toolDispatcher,
 		correlationStore:   correlationStore,
 		forwarder:          forwarder,
+		clientStore:        NewSessionClientStore(),
 		defaultTargetURL:   defaultTargetURL,
 	}
 }
@@ -162,6 +164,26 @@ func (c *InboundCoordinator) ToolDispatcher() ToolDispatcher {
 	return c.toolDispatcher
 }
 
+// ClientStore returns the active session client identity store (nil-safe).
+func (c *InboundCoordinator) ClientStore() *SessionClientStore {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.clientStore
+}
+
+// SetClientStore replaces the session client identity store.
+func (c *InboundCoordinator) SetClientStore(cs *SessionClientStore) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clientStore = cs
+}
+
 // ExecuteMessage coordinates request authentication verification, in-flight correlation tracking,
 // filter pipeline execution, tools/list synthesis, local tool execution, and upstream forwarding.
 func (c *InboundCoordinator) ExecuteMessage(
@@ -173,7 +195,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 	body []byte,
 	req *mcp.Request,
 	sessionTargetResolver func(sessionID string) (string, bool),
-) {
+) string {
 	c.mu.RLock()
 	pipeline := c.pipeline
 	agentRepo := c.agentRepo
@@ -182,6 +204,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 	dispatcher := c.toolDispatcher
 	cStore := c.correlationStore
 	forwarder := c.forwarder
+	clientStore := c.clientStore
 	defaultTargetURL := c.defaultTargetURL
 	c.mu.RUnlock()
 
@@ -208,7 +231,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write(respBytes)
-			return
+			return ""
 		}
 		if bridge.OwnerAPIKeyID != "" && bridge.OwnerAPIKeyID != callerAPIKeyID {
 			errMsg := fmt.Sprintf("SESSION_ACCESS_DENIED: session bridge '%s' is owned by a different API key", clientSessionID)
@@ -221,7 +244,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write(respBytes)
-			return
+			return ""
 		}
 		bridge.Touch()
 		if agentName == "" && bridge.AgentName != "" {
@@ -232,6 +255,34 @@ func (c *InboundCoordinator) ExecuteMessage(
 	}
 
 	auditSessionID, _ := userCtx.Value(filter.SessionIDContextKey).(string)
+	storeSessionID := auditSessionID
+	if storeSessionID == "" && clientSessionID != "" && !strings.HasPrefix(clientSessionID, "ephem_") {
+		storeSessionID = clientSessionID
+	}
+
+	var initClientName, initClientVersion string
+	if req != nil && req.Method == "initialize" && !req.IsNotification() {
+		initClientName, initClientVersion = req.ExtractClientInfo()
+	}
+
+	var resolvedClientName, resolvedClientVersion string
+	if clientStore != nil && storeSessionID != "" {
+		resolvedClientName, resolvedClientVersion, _ = clientStore.Get(userCtx, storeSessionID, agentName, callerAPIKeyID)
+	}
+	if resolvedClientName == "" && initClientName != "" {
+		// Temporarily bind extracted clientInfo to context so blocked/panicked initialize attempts are audited,
+		// while deferring write-once persistence until after pipeline.ProcessRequest succeeds.
+		resolvedClientName = initClientName
+		resolvedClientVersion = initClientVersion
+	}
+	if resolvedClientName != "" {
+		userCtx = context.WithValue(userCtx, filter.ClientNameContextKey, resolvedClientName)
+		if resolvedClientVersion != "" {
+			userCtx = context.WithValue(userCtx, filter.ClientVersionContextKey, resolvedClientVersion)
+		}
+		r = r.WithContext(userCtx)
+	}
+
 	isMCPPath := strings.HasPrefix(r.URL.Path, "/mcp")
 	writeMCPJSON := func(status int, payload []byte) {
 		if auditSessionID != "" && isMCPPath {
@@ -311,7 +362,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 					reqIDStr := fmt.Sprintf("%v", req.ID)
 					cStore.Remove(NewCorrelationKey(clientSessionID, reqIDStr))
 				}
-				return
+				return resolvedClientName
 			}
 			if finalReq != nil {
 				req = finalReq
@@ -319,6 +370,11 @@ func (c *InboundCoordinator) ExecuteMessage(
 					body = syncRequestBodyWithParams(body, req.Params)
 				}
 			}
+		}
+
+		// Commit write-once MCP Client Identity strictly AFTER pipeline validation succeeds.
+		if clientStore != nil && req.Method == "initialize" && !req.IsNotification() && initClientName != "" && storeSessionID != "" {
+			clientStore.RecordOnce(storeSessionID, agentName, callerAPIKeyID, initClientName, initClientVersion)
 		}
 
 		// MCP protocol lifecycle: initialize
@@ -357,13 +413,13 @@ func (c *InboundCoordinator) ExecuteMessage(
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(respBytes)
-			return
+			return resolvedClientName
 		}
 
 		// MCP protocol lifecycle: notifications (e.g. notifications/initialized)
 		if req.Method == "notifications/initialized" || strings.HasPrefix(req.Method, "notifications/") {
 			w.WriteHeader(http.StatusAccepted)
-			return
+			return resolvedClientName
 		}
 
 		// MCP protocol lifecycle: ping
@@ -375,7 +431,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 			}
 			respBytes, _ := json.Marshal(jsonResp)
 			writeMCPJSON(http.StatusOK, respBytes)
-			return
+			return resolvedClientName
 		}
 
 		// Aggregated tools/list handling via ManifestAggregator
@@ -420,7 +476,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						errResp := mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
 						respBytes, _ := json.Marshal(errResp)
 						writeMCPJSON(http.StatusOK, respBytes)
-						return
+						return resolvedClientName
 					}
 				}
 				if req.ID != nil && cStore != nil {
@@ -428,7 +484,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				}
 				respBytes, _ := json.Marshal(filteredResp)
 				writeMCPJSON(http.StatusOK, respBytes)
-				return
+				return resolvedClientName
 			}
 		}
 	}
@@ -476,7 +532,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "protocol_whitelist", filter.DecisionBlocked, errMsg, respBytes)
 					}
 					writeMCPJSON(http.StatusOK, respBytes)
-					return
+					return resolvedClientName
 				}
 
 				agentCfg, _ := agentRepo.GetAgentConfig(effectiveAgent)
@@ -498,7 +554,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "tool_scoping", filter.DecisionBlocked, errMsg, respBytes)
 					}
 					writeMCPJSON(http.StatusOK, respBytes)
-					return
+					return resolvedClientName
 				}
 			}
 		}
@@ -519,7 +575,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				pipeline.EmitResponseFailure(userCtx, invocationID, traceID, bridge.AgentName, toolName, "dispatcher", filter.DecisionError, dispatchErr.Error(), respBytes)
 			}
 			writeMCPJSON(http.StatusOK, respBytes)
-			return
+			return resolvedClientName
 		}
 
 		if dispatchRes != nil {
@@ -548,7 +604,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 						errResp := mcp.NewErrorResponse(reqID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
 						respBytes, _ := json.Marshal(errResp)
 						writeMCPJSON(http.StatusOK, respBytes)
-						return
+						return resolvedClientName
 					}
 				}
 
@@ -559,7 +615,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 
 				respBytes, _ := json.Marshal(filteredResp)
 				writeMCPJSON(http.StatusOK, respBytes)
-				return
+				return resolvedClientName
 			}
 
 			if dispatchRes.TargetURL != "" {
@@ -634,6 +690,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 	} else {
 		http.Error(w, "upstream forwarder not configured", http.StatusInternalServerError)
 	}
+	return resolvedClientName
 }
 
 // rewriteToolCallBody rewrites the "params.name" field in the JSON-RPC body to rawToolName.

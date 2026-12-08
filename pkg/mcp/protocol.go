@@ -5,6 +5,8 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
 )
 
 // Standard JSON-RPC 2.0 and MCP Error Codes
@@ -91,6 +93,65 @@ func extractTraceFromMetaMap(metaMap map[string]interface{}) string {
 		}
 	}
 	return ""
+}
+
+// ExtractClientInfo extracts and sanitizes params.clientInfo from MCP initialize requests.
+// Non-initialize methods return ("", ""); an empty sanitized name discards any orphan version.
+func (r *Request) ExtractClientInfo() (name, version string) {
+	if r == nil || r.Method != "initialize" || len(r.Params) == 0 {
+		return "", ""
+	}
+	var params struct {
+		ClientInfo struct {
+			Name    json.RawMessage `json:"name"`
+			Version json.RawMessage `json:"version"`
+		} `json:"clientInfo"`
+	}
+	if err := json.Unmarshal(r.Params, &params); err != nil {
+		return "", ""
+	}
+	name = sanitizeClientField(decodeJSONString(params.ClientInfo.Name), 64)
+	if name == "" {
+		return "", ""
+	}
+	version = sanitizeClientField(decodeJSONString(params.ClientInfo.Version), 32)
+	return name, version
+}
+
+func decodeJSONString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func sanitizeClientField(raw string, maxRunes int) string {
+	if raw == "" || maxRunes <= 0 {
+		return ""
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, raw)
+	trimmed := strings.TrimSpace(cleaned)
+	if trimmed == "" {
+		return ""
+	}
+	count := 0
+	for idx := range trimmed {
+		if count == maxRunes {
+			trimmed = trimmed[:idx]
+			break
+		}
+		count++
+	}
+	return strings.TrimSpace(trimmed)
 }
 
 // Response represents a JSON-RPC 2.0 response

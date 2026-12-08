@@ -27,11 +27,12 @@ type flushBarrier struct {
 	done chan struct{}
 }
 
-// eventOrBarrier encapsulates an audit event, a control-plane security event, or a flush barrier token.
+// eventOrBarrier encapsulates an audit event, a control-plane security event, a session client identity record, or a flush barrier token.
 type eventOrBarrier struct {
-	event    *filter.AuditEvent
-	secEvent *filter.SecurityAuditEvent
-	barrier  *flushBarrier
+	event         *filter.AuditEvent
+	secEvent      *filter.SecurityAuditEvent
+	sessionClient *SessionClientRecord
+	barrier       *flushBarrier
 }
 
 // Engine represents an embedded DuckDB telemetry engine with an asynchronous write-behind buffer.
@@ -182,6 +183,8 @@ func (e *Engine) initSchema() error {
 		timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 		trace_id VARCHAR,
 		session_id VARCHAR,
+		client_name VARCHAR,
+		client_version VARCHAR,
 		agent_name VARCHAR NOT NULL,
 		release_version VARCHAR NOT NULL,
 		tool_name VARCHAR NOT NULL,
@@ -228,6 +231,8 @@ func (e *Engine) initSchema() error {
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS original_payload_preview TEXT;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS session_id VARCHAR;",
+		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS client_name VARCHAR;",
+		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS client_version VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS request_decision VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS response_decision VARCHAR;",
 		"ALTER TABLE tool_audit_logs ADD COLUMN IF NOT EXISTS error_message TEXT;",
@@ -289,6 +294,20 @@ func (e *Engine) initSchema() error {
 		if _, aErr := e.db.Exec(stmt); aErr != nil {
 			slog.Debug("Optional response audit schema migration note", slog.String("stmt", stmt), slog.String("info", aErr.Error()))
 		}
+	}
+
+	sessionClientSchema := `
+	CREATE TABLE IF NOT EXISTS mcp_session_clients (
+		session_id VARCHAR PRIMARY KEY,
+		agent_name VARCHAR,
+		api_key_id VARCHAR,
+		client_name VARCHAR NOT NULL,
+		client_version VARCHAR,
+		last_seen TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+	);
+	`
+	if _, err := e.db.Exec(sessionClientSchema); err != nil {
+		return fmt.Errorf("failed to initialize mcp_session_clients table: %w", err)
 	}
 
 	return e.initSecurityAuditSchema()
@@ -361,6 +380,7 @@ func (e *Engine) writeLoop() {
 
 	batch := make([]*filter.AuditEvent, 0, 100)
 	secBatch := make([]*filter.SecurityAuditEvent, 0, 100)
+	clientBatch := make([]*SessionClientRecord, 0, 100)
 
 	flush := func() {
 		if len(batch) > 0 {
@@ -376,6 +396,13 @@ func (e *Engine) writeLoop() {
 			}
 			clear(secBatch)
 			secBatch = secBatch[:0]
+		}
+		if len(clientBatch) > 0 {
+			if err := e.flushSessionClientsBatch(clientBatch); err != nil {
+				slog.Error("Failed to flush DuckDB session client batch", slog.String("error", err.Error()), slog.Int("count", len(clientBatch)))
+			}
+			clear(clientBatch)
+			clientBatch = clientBatch[:0]
 		}
 	}
 
@@ -395,6 +422,12 @@ func (e *Engine) writeLoop() {
 					if item.secEvent != nil {
 						secBatch = append(secBatch, item.secEvent)
 						if len(secBatch) >= 100 {
+							flush()
+						}
+					}
+					if item.sessionClient != nil {
+						clientBatch = append(clientBatch, item.sessionClient)
+						if len(clientBatch) >= 100 {
 							flush()
 						}
 					}
@@ -422,6 +455,12 @@ func (e *Engine) writeLoop() {
 			if item.secEvent != nil {
 				secBatch = append(secBatch, item.secEvent)
 				if len(secBatch) >= 100 {
+					flush()
+				}
+			}
+			if item.sessionClient != nil {
+				clientBatch = append(clientBatch, item.sessionClient)
+				if len(clientBatch) >= 100 {
 					flush()
 				}
 			}
@@ -472,6 +511,8 @@ type normalizedEventFields struct {
 	ts              time.Time
 	traceID         string
 	sessionID       string
+	clientName      string
+	clientVersion   string
 	agentName       string
 	releaseVer      string
 	toolName        string
@@ -603,6 +644,8 @@ func (e *Engine) normalizeEvent(ev *filter.AuditEvent, maxBytes int) normalizedE
 		ts:              ts,
 		traceID:         ev.TraceID,
 		sessionID:       ev.SessionID,
+		clientName:      ev.ClientName,
+		clientVersion:   ev.ClientVersion,
 		agentName:       agentName,
 		releaseVer:      releaseVer,
 		toolName:        toolName,
@@ -655,7 +698,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 
 	insertStmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO tool_audit_logs (
-			id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
+			id, timestamp, trace_id, session_id, client_name, client_version, agent_name, release_version, tool_name, caller_role,
 			user_id, client_ip, api_key_id, path_type,
 			decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 			human_approved, approved_by, approval_channel, error_message,
@@ -663,7 +706,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 			raw_payload_preview, original_payload_preview,
 			original_request, request, original_response, response,
 			hash_version, integrity_hash
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare insert statement: %w", err)
@@ -747,7 +790,7 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 		if hash == "" {
 			hash, hashVer = ComputeToolLogHashV2(
 				hmacKey,
-				nf.id, nf.ts, nf.traceID, nf.sessionID, nf.agentName, nf.releaseVer, nf.toolName, nf.callerRole,
+				nf.id, nf.ts, nf.traceID, nf.sessionID, nf.clientName, nf.clientVersion, nf.agentName, nf.releaseVer, nf.toolName, nf.callerRole,
 				nf.userID, nf.clientIP, nf.apiKeyID, nf.pathType,
 				nf.decision, nf.matchedRule, ev.ErrorCode, nf.errorMsg, ev.LatencyMs,
 				nf.preview, nf.origReq, nf.req, nf.origResp, nf.resp,
@@ -760,6 +803,8 @@ func (e *Engine) flushBatch(batch []*filter.AuditEvent) error {
 			nf.ts,
 			nullableText(nf.traceID),
 			nullableText(nf.sessionID),
+			nullableText(nf.clientName),
+			nullableText(nf.clientVersion),
 			nf.agentName,
 			nf.releaseVer,
 			nf.toolName,
@@ -840,6 +885,8 @@ consolidated AS (
 		l.timestamp,
 		l.trace_id,
 		l.session_id,
+		l.client_name,
+		l.client_version,
 		l.agent_name,
 		l.release_version,
 		l.tool_name,
@@ -917,6 +964,11 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 		logClauses = append(logClauses, "session_id = ?")
 		logArgs = append(logArgs, v)
 	}
+	if v := strings.TrimSpace(f.ClientName); v != "" {
+		pattern := "%" + escapeSQLLike(v) + "%"
+		logClauses = append(logClauses, `client_name ILIKE ? ESCAPE '\'`)
+		logArgs = append(logArgs, pattern)
+	}
 	if f.Since != nil {
 		logClauses = append(logClauses, "timestamp >= ?")
 		logArgs = append(logArgs, *f.Since)
@@ -950,9 +1002,10 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 			error_message ILIKE ? ESCAPE '\' OR
 			user_id ILIKE ? ESCAPE '\' OR
 			trace_id ILIKE ? ESCAPE '\' OR
-			session_id ILIKE ? ESCAPE '\'
+			session_id ILIKE ? ESCAPE '\' OR
+			client_name ILIKE ? ESCAPE '\'
 		)`)
-		baseConsArgs = append(baseConsArgs, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+		baseConsArgs = append(baseConsArgs, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 
 	consClauses := append([]string(nil), baseConsClauses...)
@@ -1048,7 +1101,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 	}
 
 	selectCols := `
-		id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
+		id, timestamp, trace_id, session_id, COALESCE(client_name, ''), COALESCE(client_version, ''), agent_name, release_version, tool_name, caller_role,
 		user_id, client_ip, api_key_id, path_type,
 		decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 		human_approved, approved_by, approval_channel, error_message,
@@ -1058,7 +1111,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 		hash_version, integrity_hash`
 	if f.SummaryOnly {
 		selectCols = `
-			id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
+			id, timestamp, trace_id, session_id, COALESCE(client_name, ''), COALESCE(client_version, ''), agent_name, release_version, tool_name, caller_role,
 			user_id, client_ip, api_key_id, path_type,
 			decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 			human_approved, approved_by, approval_channel, error_message,
@@ -1110,7 +1163,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 func buildSessionSummaryCTE(logsWhereSQL string) string {
 	return fmt.Sprintf(`
 WITH filtered_logs AS (
-	SELECT id, session_id, agent_name, timestamp, decision, request_decision, latency_ms
+	SELECT id, session_id, agent_name, client_name, client_version, timestamp, decision, request_decision, latency_ms
 	FROM tool_audit_logs
 	%s
 ),
@@ -1123,8 +1176,11 @@ latest_resp AS (
 ),
 consolidated AS (
 	SELECT
+		l.id,
 		l.session_id,
 		l.agent_name,
+		l.client_name,
+		l.client_version,
 		l.timestamp,
 		CASE
 			WHEN r.invocation_id IS NULL THEN l.decision
@@ -1155,10 +1211,15 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 		logClauses = append(logClauses, "agent_name = ?")
 		logArgs = append(logArgs, v)
 	}
+	if v := strings.TrimSpace(f.ClientName); v != "" {
+		pattern := "%" + escapeSQLLike(v) + "%"
+		logClauses = append(logClauses, `client_name ILIKE ? ESCAPE '\'`)
+		logArgs = append(logArgs, pattern)
+	}
 	if v := strings.TrimSpace(f.Search); v != "" {
 		pattern := "%" + escapeSQLLike(v) + "%"
-		logClauses = append(logClauses, `(session_id ILIKE ? ESCAPE '\' OR agent_name ILIKE ? ESCAPE '\')`)
-		logArgs = append(logArgs, pattern, pattern)
+		logClauses = append(logClauses, `(session_id ILIKE ? ESCAPE '\' OR agent_name ILIKE ? ESCAPE '\' OR client_name ILIKE ? ESCAPE '\')`)
+		logArgs = append(logArgs, pattern, pattern, pattern)
 	}
 	if f.Since != nil {
 		logClauses = append(logClauses, "timestamp >= ?")
@@ -1193,17 +1254,34 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 	querySQL := cteSQL + `
 		SELECT
 			session_id,
-			COALESCE(MAX(agent_name), '') AS agent_name,
-			MIN(timestamp) AS first_seen,
-			MAX(timestamp) AS last_seen,
-			COUNT(*) AS total_calls,
-			COALESCE(SUM(CASE WHEN UPPER(decision) IN ('ALLOWED', 'ALLOW') THEN 1 ELSE 0 END), 0) AS allowed_count,
-			COALESCE(SUM(CASE WHEN UPPER(decision) = 'MASKED' THEN 1 ELSE 0 END), 0) AS masked_count,
-			COALESCE(SUM(CASE WHEN UPPER(decision) = 'AUDIT' THEN 1 ELSE 0 END), 0) AS audit_count,
-			COALESCE(SUM(CASE WHEN UPPER(decision) IN ('BLOCKED', 'ERROR', 'CRITICAL') THEN 1 ELSE 0 END), 0) AS blocked_count,
-			COALESCE(AVG(CASE WHEN latency_ms >= 0 THEN latency_ms END), 0) AS avg_latency_ms
-		FROM consolidated
-		GROUP BY session_id
+			COALESCE(agent_name, '') AS agent_name,
+			COALESCE(client_pair.n, '') AS client_name,
+			COALESCE(client_pair.v, '') AS client_version,
+			first_seen,
+			last_seen,
+			total_calls,
+			allowed_count,
+			masked_count,
+			audit_count,
+			blocked_count,
+			avg_latency_ms
+		FROM (
+			SELECT
+				session_id,
+				MAX(agent_name) AS agent_name,
+				arg_max(struct_pack(n := client_name, v := client_version), struct_pack(ts := timestamp, id := id))
+					FILTER (WHERE NULLIF(client_name, '') IS NOT NULL) AS client_pair,
+				MIN(timestamp) AS first_seen,
+				MAX(timestamp) AS last_seen,
+				COUNT(*) AS total_calls,
+				COALESCE(SUM(CASE WHEN UPPER(decision) IN ('ALLOWED', 'ALLOW') THEN 1 ELSE 0 END), 0) AS allowed_count,
+				COALESCE(SUM(CASE WHEN UPPER(decision) = 'MASKED' THEN 1 ELSE 0 END), 0) AS masked_count,
+				COALESCE(SUM(CASE WHEN UPPER(decision) = 'AUDIT' THEN 1 ELSE 0 END), 0) AS audit_count,
+				COALESCE(SUM(CASE WHEN UPPER(decision) IN ('BLOCKED', 'ERROR', 'CRITICAL') THEN 1 ELSE 0 END), 0) AS blocked_count,
+				COALESCE(AVG(CASE WHEN latency_ms >= 0 THEN latency_ms END), 0) AS avg_latency_ms
+			FROM consolidated
+			GROUP BY session_id
+		) grouped
 		ORDER BY last_seen DESC, session_id ASC
 		LIMIT ? OFFSET ?
 	`
@@ -1230,6 +1308,8 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 		if scanErr := rows.Scan(
 			&s.SessionID,
 			&s.AgentName,
+			&s.ClientName,
+			&s.ClientVersion,
 			&s.FirstSeen,
 			&s.LastSeen,
 			&s.TotalCalls,
@@ -1267,7 +1347,7 @@ func (e *Engine) GetAuditLogByID(ctx context.Context, id string) (*AuditRecord, 
 	}
 
 	querySQL := buildConsolidatedAuditCTE("WHERE id = ?") + `
-		SELECT id, timestamp, trace_id, session_id, agent_name, release_version, tool_name, caller_role,
+		SELECT id, timestamp, trace_id, session_id, COALESCE(client_name, ''), COALESCE(client_version, ''), agent_name, release_version, tool_name, caller_role,
 		       user_id, client_ip, api_key_id, path_type,
 		       decision, request_decision, response_decision, matched_rule, error_code, audited_rules,
 		       human_approved, approved_by, approval_channel, error_message,
@@ -1294,15 +1374,15 @@ type auditRowScanner interface {
 func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 	var r AuditRecord
 	var (
-		traceID, sessionID, userID, clientIP, apiKeyID, pathType sql.NullString
-		reqDec, respDec, matchedRule, errMsg                     sql.NullString
-		auditedRules, approvedBy, approvalChannel                sql.NullString
-		hashVersion                                              sql.NullString
-		errCode                                                  sql.NullInt32
-		humanApproved                                            sql.NullBool
-		inputBytes, outputBytes                                  sql.NullInt32
-		rawPreview, origPreview                                  sql.NullString
-		origReq, sentReq, origResp, finalResp                    sql.NullString
+		traceID, sessionID, clientName, clientVersion, userID, clientIP, apiKeyID, pathType sql.NullString
+		reqDec, respDec, matchedRule, errMsg                                                  sql.NullString
+		auditedRules, approvedBy, approvalChannel                                             sql.NullString
+		hashVersion                                                                           sql.NullString
+		errCode                                                                               sql.NullInt32
+		humanApproved                                                                         sql.NullBool
+		inputBytes, outputBytes                                                               sql.NullInt32
+		rawPreview, origPreview                                                               sql.NullString
+		origReq, sentReq, origResp, finalResp                                                 sql.NullString
 	)
 
 	if err := row.Scan(
@@ -1310,6 +1390,8 @@ func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 		&r.Timestamp,
 		&traceID,
 		&sessionID,
+		&clientName,
+		&clientVersion,
 		&r.AgentName,
 		&r.ReleaseVersion,
 		&r.ToolName,
@@ -1348,6 +1430,12 @@ func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 	}
 	if sessionID.Valid {
 		r.SessionID = sessionID.String
+	}
+	if clientName.Valid {
+		r.ClientName = clientName.String
+	}
+	if clientVersion.Valid {
+		r.ClientVersion = clientVersion.String
 	}
 	if userID.Valid {
 		r.UserID = userID.String

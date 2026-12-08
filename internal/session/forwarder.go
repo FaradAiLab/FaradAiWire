@@ -44,13 +44,14 @@ type directBackendBinding struct {
 // Forwarder manages upstream reverse proxying, credential injection, 10MB payload enforcement,
 // and response filter pipeline execution for remote MCP endpoints.
 type Forwarder struct {
-	httpClient       *http.Client
-	pipeline         *filter.Pipeline
-	correlationStore CorrelationStore
-	settingsCache    *settings.Cache
-	mu               sync.RWMutex
-	backendPath      string
-	sessionBindings  map[string]directBackendBinding
+	httpClient         *http.Client
+	pipeline           *filter.Pipeline
+	correlationStore   CorrelationStore
+	settingsCache      *settings.Cache
+	clientInfoResolver func(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool)
+	mu                 sync.RWMutex
+	backendPath        string
+	sessionBindings    map[string]directBackendBinding
 }
 
 // NewForwarder initializes a new upstream Forwarder.
@@ -95,6 +96,14 @@ func (f *Forwarder) SetSettingsCache(c *settings.Cache) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.settingsCache = c
+}
+
+// SetClientInfoResolver configures a tenant-scoped session client identity lookup
+// used as a fallback for late async SSE responses after correlation TTL expiry.
+func (f *Forwarder) SetClientInfoResolver(fn func(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientInfoResolver = fn
 }
 
 func (f *Forwarder) getMaxPayloadBytes() int64 {
@@ -658,6 +667,7 @@ func (f *Forwarder) ProcessOutgoingMessage(data, clientSessionID, targetURL stri
 	f.mu.RLock()
 	pipeline := f.pipeline
 	cStore := f.correlationStore
+	resolver := f.clientInfoResolver
 	f.mu.RUnlock()
 
 	if err != nil || isRequest || jsonResp == nil || pipeline == nil {
@@ -702,6 +712,24 @@ func (f *Forwarder) ProcessOutgoingMessage(data, clientSessionID, targetURL stri
 	}
 	if resolvedSessionID != "" {
 		userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, resolvedSessionID)
+		if resolver != nil {
+			existingName, _ := userCtx.Value(filter.ClientNameContextKey).(string)
+			if existingName == "" {
+				agentName, _ := userCtx.Value(filter.AgentNameContextKey).(string)
+				ownerAPIKeyID := ""
+				if uVal := userCtx.Value(filter.UserContextKey); uVal != nil {
+					if u, ok := uVal.(*filter.UserContext); ok && u != nil {
+						ownerAPIKeyID = u.APIKeyID
+					}
+				}
+				if cName, cVer, ok := resolver(userCtx, resolvedSessionID, agentName, ownerAPIKeyID); ok && cName != "" {
+					userCtx = context.WithValue(userCtx, filter.ClientNameContextKey, cName)
+					if cVer != "" {
+						userCtx = context.WithValue(userCtx, filter.ClientVersionContextKey, cVer)
+					}
+				}
+			}
+		}
 	}
 
 	filteredResp, mcpErr := pipeline.ProcessResponse(userCtx, jsonResp)

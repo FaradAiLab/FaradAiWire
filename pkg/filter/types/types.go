@@ -12,6 +12,10 @@ const (
 	TraceIDContextKey ContextKey = "trace_id"
 	// SessionIDContextKey stores the canonical MCP session ID in the request context.
 	SessionIDContextKey ContextKey = "session_id"
+	// ClientNameContextKey stores the self-asserted MCP client application name in context.
+	ClientNameContextKey ContextKey = "client_name"
+	// ClientVersionContextKey stores the self-asserted MCP client application version in context.
+	ClientVersionContextKey ContextKey = "client_version"
 	// ToolNameContextKey stores the tool name in request/response context.
 	ToolNameContextKey ContextKey = "tool_name"
 	// PathTypeContextKey stores the execution path type (FAST_PATH / DEEP_PATH) in context.
@@ -74,6 +78,42 @@ func GetSessionID(ctx context.Context) string {
 		return ""
 	}
 	if val := ctx.Value(SessionIDContextKey); val != nil {
+		if s, ok := val.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// WithClientName binds the MCP client application name to the context.
+func WithClientName(ctx context.Context, clientName string) context.Context {
+	return context.WithValue(ctx, ClientNameContextKey, clientName)
+}
+
+// GetClientName extracts the MCP client application name from context, returning "" if not set.
+func GetClientName(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val := ctx.Value(ClientNameContextKey); val != nil {
+		if s, ok := val.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// WithClientVersion binds the MCP client application version to the context.
+func WithClientVersion(ctx context.Context, clientVersion string) context.Context {
+	return context.WithValue(ctx, ClientVersionContextKey, clientVersion)
+}
+
+// GetClientVersion extracts the MCP client application version from context, returning "" if not set.
+func GetClientVersion(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val := ctx.Value(ClientVersionContextKey); val != nil {
 		if s, ok := val.(string); ok {
 			return s
 		}

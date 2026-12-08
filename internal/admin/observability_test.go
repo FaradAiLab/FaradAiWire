@@ -846,3 +846,127 @@ func TestAdminServer_SessionObservabilityAndStrictDetail(t *testing.T) {
 		t.Fatalf("unexpected JSONL fallback session_id filtering: code=%d body=%s", recFB.Code, recFB.Body.String())
 	}
 }
+
+func TestAdminClientNameFilteringAndCSVExport(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "client_attr_admin.duckdb")
+	eng, err := duckdb.New(duckdb.Config{
+		DBPath:       dbPath,
+		BufferSize:   64,
+		BatchFlushMs: 10,
+	})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	base := time.Now().UTC().Add(-2 * time.Minute)
+	eng.LogEvent(&filter.AuditEvent{
+		ID:            "adm-cli-1",
+		TraceID:       "tr-cli-1",
+		SessionID:     "sess_claude_001",
+		ClientName:    "claude-code",
+		ClientVersion: "1.0.2",
+		Timestamp:     base,
+		AgentName:     "alpha",
+		ToolName:      "read_file",
+		Decision:      filter.DecisionAllowed,
+	})
+	eng.LogEvent(&filter.AuditEvent{
+		ID:            "adm-cli-2",
+		TraceID:       "tr-cli-2",
+		SessionID:     "sess_cursor_001",
+		ClientName:    "cursor",
+		ClientVersion: "0.49.1",
+		Timestamp:     base.Add(time.Second),
+		AgentName:     "alpha",
+		ToolName:      "search_docs",
+		Decision:      filter.DecisionAllowed,
+	})
+	eng.LogSecurityEvent(&filter.SecurityAuditEvent{
+		ID:           "adm-sec-cli-1",
+		Timestamp:    base,
+		SessionID:    "sess_claude_001",
+		ClientName:   "claude-code",
+		EventType:    "HITL_RESOLVED",
+		ActorID:      "op_1",
+		ActorRole:    "operator",
+		ResourceType: "hitl_request",
+		Action:       "hitl_resolve",
+		Outcome:      "allowed",
+	})
+	if err := eng.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	enabled := true
+	srv := newTestAdminServer(func(d *AdminDependencies) {
+		d.Config = &config.Config{
+			AdminHost: "127.0.0.1",
+			Telemetry: config.TelemetryConfig{Enabled: &enabled},
+		}
+		d.TelemetryEngine = eng
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	h := srv.Handler()
+
+	// 1. /admin/audit-logs?client_name=CLAUDE
+	recLogs := httptest.NewRecorder()
+	h.ServeHTTP(recLogs, httptest.NewRequest(http.MethodGet, "/admin/audit-logs?client_name=CLAUDE", nil))
+	if recLogs.Code != http.StatusOK || !strings.Contains(recLogs.Body.String(), "adm-cli-1") || strings.Contains(recLogs.Body.String(), "adm-cli-2") {
+		t.Fatalf("unexpected DuckDB client_name filter output: code=%d body=%s", recLogs.Code, recLogs.Body.String())
+	}
+
+	// 2. /admin/audit-sessions?client_name=curs
+	recSess := httptest.NewRecorder()
+	h.ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/admin/audit-sessions?client_name=curs", nil))
+	if recSess.Code != http.StatusOK || !strings.Contains(recSess.Body.String(), "sess_cursor_001") || strings.Contains(recSess.Body.String(), "sess_claude_001") {
+		t.Fatalf("unexpected DuckDB session client_name filter output: code=%d body=%s", recSess.Code, recSess.Body.String())
+	}
+
+	// 3. /admin/audit-logs/export?format=csv&client_name=claude
+	recCSV := httptest.NewRecorder()
+	h.ServeHTTP(recCSV, httptest.NewRequest(http.MethodGet, "/admin/audit-logs/export?format=csv&client_name=claude", nil))
+	if recCSV.Code != http.StatusOK {
+		t.Fatalf("GET /admin/audit-logs/export = %d", recCSV.Code)
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(recCSV.Body.String())).ReadAll()
+	if err != nil || len(csvRows) != 2 {
+		t.Fatalf("expected 2 CSV rows, got %d (err=%v): %s", len(csvRows), err, recCSV.Body.String())
+	}
+	if csvRows[0][5] != "client_name" || csvRows[0][6] != "client_version" || csvRows[1][5] != "claude-code" || csvRows[1][6] != "1.0.2" {
+		t.Fatalf("unexpected CSV client columns/values: header=%v row=%v", csvRows[0], csvRows[1])
+	}
+
+	// 4. /admin/security-audit-logs?client_name=claude
+	recSec := httptest.NewRecorder()
+	h.ServeHTTP(recSec, httptest.NewRequest(http.MethodGet, "/admin/security-audit-logs?client_name=claude", nil))
+	if recSec.Code != http.StatusOK || !strings.Contains(recSec.Body.String(), "adm-sec-cli-1") {
+		t.Fatalf("expected adm-sec-cli-1 for security client_name filter, got code=%d body=%s", recSec.Code, recSec.Body.String())
+	}
+
+	// 5. JSONL fallback ?client_name=antigrav
+	jsonlPath := filepath.Join(tempDir, "fallback_clients.jsonl")
+	fl, fErr := logger.NewFileAuditLogger(jsonlPath)
+	if fErr != nil {
+		t.Fatalf("NewFileAuditLogger: %v", fErr)
+	}
+	fl.LogEvent(&filter.AuditEvent{ID: "fb-c-1", SessionID: "s1", ClientName: "antigravity", Timestamp: base, ToolName: "tool_ag", Decision: "ALLOWED"})
+	fl.LogEvent(&filter.AuditEvent{ID: "fb-c-2", SessionID: "s2", ClientName: "cursor", Timestamp: base, ToolName: "tool_cur", Decision: "ALLOWED"})
+	if err := fl.Close(); err != nil {
+		t.Fatalf("Close fileLog: %v", err)
+	}
+	fbSrv := newTestAdminServer(func(d *AdminDependencies) {
+		d.Config = &config.Config{
+			AdminHost: "127.0.0.1",
+			AuditLog:  config.AuditLogConfig{Enabled: true, Path: jsonlPath},
+		}
+	})
+	defer func() { _ = fbSrv.Shutdown(context.Background()) }()
+
+	recFB := httptest.NewRecorder()
+	fbSrv.Handler().ServeHTTP(recFB, httptest.NewRequest(http.MethodGet, "/admin/audit-logs?client_name=ANTIGRAV", nil))
+	if recFB.Code != http.StatusOK || !strings.Contains(recFB.Body.String(), "tool_ag") || strings.Contains(recFB.Body.String(), "tool_cur") {
+		t.Fatalf("unexpected JSONL fallback client_name filtering: code=%d body=%s", recFB.Code, recFB.Body.String())
+	}
+}

@@ -120,6 +120,7 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
     stream.filterText.trim() ||
       stream.matchedRuleFilter.trim() ||
       stream.sessionIdFilter.trim() ||
+      stream.clientNameFilter.trim() ||
       stream.sinceInput ||
       stream.untilInput ||
       stream.selectedVerdict !== 'ALL'
@@ -242,12 +243,14 @@ export const AuditLogsTab: React.FC<AuditLogsTabProps> = ({
             filterText={stream.filterText}
             matchedRuleFilter={stream.matchedRuleFilter}
             sessionIdFilter={stream.sessionIdFilter}
+            clientNameFilter={stream.clientNameFilter}
             sinceInput={stream.sinceInput}
             untilInput={stream.untilInput}
             selectedVerdict={stream.selectedVerdict}
             onFilterTextChange={stream.setFilterText}
             onMatchedRuleChange={stream.setMatchedRuleFilter}
             onSessionIdChange={stream.setSessionIdFilter}
+            onClientNameChange={stream.setClientNameFilter}
             onSinceChange={stream.setSinceInput}
             onUntilChange={stream.setUntilInput}
             onClearFilters={stream.clearFilters}

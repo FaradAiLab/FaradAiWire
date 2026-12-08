@@ -37,6 +37,7 @@ func FormatTimeoutError(timeout time.Duration) string {
 type HITLRequest struct {
 	CallID          string                 `json:"call_id"`
 	SessionID       string                 `json:"session_id,omitempty"`
+	ClientName      string                 `json:"client_name,omitempty"`
 	ToolName        string                 `json:"tool_name"`
 	Arguments       map[string]interface{} `json:"arguments"`
 	RiskScore       float64                `json:"risk_score"`
@@ -54,6 +55,7 @@ type HITLRequest struct {
 type HITLResolutionInfo struct {
 	CallID          string
 	SessionID       string
+	ClientName      string
 	ToolName        string
 	Approved        bool
 	ApprovedBy      string

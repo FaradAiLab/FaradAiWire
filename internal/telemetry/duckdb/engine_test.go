@@ -1224,6 +1224,111 @@ func TestEngine_SessionIDFilterSearchAndQueryAuditSessions(t *testing.T) {
 	}
 }
 
+func TestEngine_ClientAttribution_QueryAndSessions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "client_attr.duckdb")
+	engine, err := New(Config{DBPath: dbPath, BufferSize: 128, BatchFlushMs: 10})
+	if err != nil {
+		t.Fatalf("New engine failed: %v", err)
+	}
+	defer engine.Close()
+
+	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	sessA := "sess_aaaaaaaaaaaaaaaaaaaaaaaa"
+	sessB := "sess_bbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// Equal-timestamp rows inside sessA with lexicographically ordered IDs to verify deterministic
+	// struct_pack(ts := timestamp, id := id) arg_max pairing across (client_name, client_version).
+	engine.LogEvent(&filter.AuditEvent{
+		ID:            "ev-a-1",
+		TraceID:       "tr-a-1",
+		SessionID:     sessA,
+		ClientName:    "claude-code",
+		ClientVersion: "1.0.0",
+		Timestamp:     base,
+		AgentName:     "alpha",
+		ToolName:      "read_file",
+		Decision:      filter.DecisionAllowed,
+		LatencyMs:     5.0,
+	})
+	engine.LogEvent(&filter.AuditEvent{
+		ID:            "ev-a-2",
+		TraceID:       "tr-a-2",
+		SessionID:     sessA,
+		ClientName:    "antigravity",
+		ClientVersion: "2.5.1",
+		Timestamp:     base,
+		AgentName:     "alpha",
+		ToolName:      "read_file",
+		Decision:      filter.DecisionAllowed,
+		LatencyMs:     7.0,
+	})
+	engine.LogEvent(&filter.AuditEvent{
+		ID:            "ev-b-1",
+		TraceID:       "tr-b-1",
+		SessionID:     sessB,
+		ClientName:    "cursor",
+		ClientVersion: "0.49.0",
+		Timestamp:     base.Add(2 * time.Second),
+		AgentName:     "alpha",
+		ToolName:      "search_docs",
+		Decision:      filter.DecisionAllowed,
+		LatencyMs:     4.0,
+	})
+	if err := engine.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// GetAuditLogByID preserves client_name and client_version
+	single, err := engine.GetAuditLogByID(ctx, "ev-a-1")
+	if err != nil {
+		t.Fatalf("GetAuditLogByID failed: %v", err)
+	}
+	if single.ClientName != "claude-code" || single.ClientVersion != "1.0.0" {
+		t.Fatalf("expected claude-code/1.0.0, got %+v", single)
+	}
+
+	// QueryAuditLogs case-insensitive substring ClientName filter
+	byClient, err := engine.QueryAuditLogs(ctx, QueryFilter{ClientName: "CLAUDE", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryAuditLogs ClientName failed: %v", err)
+	}
+	if byClient.Total != 1 || byClient.Logs[0].ID != "ev-a-1" {
+		t.Fatalf("expected 1 claude match, got %+v", byClient)
+	}
+
+	// QueryAuditLogs SummaryOnly also returns client_name and client_version
+	summaryRes, err := engine.QueryAuditLogs(ctx, QueryFilter{ClientName: "cursor", SummaryOnly: true, Limit: 10})
+	if err != nil || summaryRes.Total != 1 || summaryRes.Logs[0].ClientName != "cursor" || summaryRes.Logs[0].ClientVersion != "0.49.0" {
+		t.Fatalf("expected SummaryOnly cursor/0.49.0, got res=%+v err=%v", summaryRes, err)
+	}
+
+	// QueryAuditLogs Search (q) matches client_name
+	bySearch, err := engine.QueryAuditLogs(ctx, QueryFilter{Search: "AntiGrav", Limit: 10})
+	if err != nil || bySearch.Total != 1 || bySearch.Logs[0].ID != "ev-a-2" {
+		t.Fatalf("expected 1 search match on client_name, got res=%+v err=%v", bySearch, err)
+	}
+
+	// QueryAuditSessions equal-timestamp deterministic arg_max picks ev-a-2 (antigravity/2.5.1) for sessA
+	sessRes, err := engine.QueryAuditSessions(ctx, SessionQueryFilter{ClientName: "GRAV", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryAuditSessions ClientName failed: %v", err)
+	}
+	if sessRes.Total != 1 || len(sessRes.Sessions) != 1 || sessRes.Sessions[0].SessionID != sessA {
+		t.Fatalf("expected 1 session match for GRAV, got %+v", sessRes)
+	}
+	if sessRes.Sessions[0].ClientName != "antigravity" || sessRes.Sessions[0].ClientVersion != "2.5.1" {
+		t.Fatalf("expected paired antigravity/2.5.1 from deterministic arg_max, got %+v", sessRes.Sessions[0])
+	}
+
+	// QueryAuditSessions Search matches client_name
+	sessSearch, err := engine.QueryAuditSessions(ctx, SessionQueryFilter{Search: "curs", Limit: 10})
+	if err != nil || sessSearch.Total != 1 || sessSearch.Sessions[0].SessionID != sessB || sessSearch.Sessions[0].ClientName != "cursor" {
+		t.Fatalf("expected sessB from session client_name search, got res=%+v err=%v", sessSearch, err)
+	}
+}
+
 func BenchmarkEngine_QueryAuditSessions(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "bench_sessions.duckdb")
 	engine, err := New(Config{DBPath: dbPath, BufferSize: 2048, BatchFlushMs: 10})

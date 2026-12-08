@@ -16,9 +16,19 @@ export const InspectorMetaFooter: React.FC<InspectorMetaFooterProps> = ({
         <span className="text-muted">Layer:</span> {event.layer || 'pipeline'}
       </div>
       <div className="truncate">
-        <span className="text-muted">Client:</span>{' '}
+        <span className="text-muted">Client IP:</span>{' '}
         {event.client_ip || 'localhost'}
       </div>
+      {event.client_name && (
+        <div
+          className="truncate"
+          title={event.client_version ? `${event.client_name} v${event.client_version}` : event.client_name}
+        >
+          <span className="text-muted">Client App:</span>{' '}
+          {event.client_name}
+          {event.client_version ? ` v${event.client_version}` : ''}
+        </div>
+      )}
       <div className="truncate" title={event.trace_id || ''}>
         <span className="text-muted">Trace:</span>{' '}
         {event.trace_id ? `${event.trace_id.substring(0, 14)}…` : 'none'}

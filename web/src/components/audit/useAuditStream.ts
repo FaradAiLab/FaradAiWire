@@ -36,6 +36,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   const [filterText, setFilterText] = useState('')
   const [matchedRuleFilter, setMatchedRuleFilter] = useState('')
   const [sessionIdFilter, setSessionIdFilter] = useState('')
+  const [clientNameFilter, setClientNameFilter] = useState('')
   const [sinceInput, setSinceInput] = useState('')
   const [untilInput, setUntilInput] = useState('')
   const [selectedVerdict, setSelectedVerdict] = useState<string>('ALL')
@@ -57,6 +58,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   const filterTextRef = useRef(filterText)
   const matchedRuleFilterRef = useRef(matchedRuleFilter)
   const sessionIdFilterRef = useRef(sessionIdFilter)
+  const clientNameFilterRef = useRef(clientNameFilter)
   const selectedVerdictRef = useRef(selectedVerdict)
 
   eventsRef.current = events
@@ -68,6 +70,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   filterTextRef.current = filterText
   matchedRuleFilterRef.current = matchedRuleFilter
   sessionIdFilterRef.current = sessionIdFilter
+  clientNameFilterRef.current = clientNameFilter
   selectedVerdictRef.current = selectedVerdict
 
   const isHistoricalMode = useMemo(() => {
@@ -82,11 +85,12 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
       decision: selectedVerdict !== 'ALL' ? selectedVerdict : undefined,
       matched_rule: matchedRuleFilter.trim() || undefined,
       session_id: sessionIdFilter.trim() || undefined,
+      client_name: clientNameFilter.trim() || undefined,
       q: filterText.trim() || undefined,
       since: toRFC3339LocalInput(sinceInput),
       until: toRFC3339LocalInput(untilInput),
     }
-  }, [offset, selectedVerdict, matchedRuleFilter, sessionIdFilter, filterText, sinceInput, untilInput])
+  }, [offset, selectedVerdict, matchedRuleFilter, sessionIdFilter, clientNameFilter, filterText, sinceInput, untilInput])
 
   const fetchDetail = useCallback((rowKey: string, ev: AuditEvent) => {
     const lookupId = ev.id || ev.trace_id
@@ -190,6 +194,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
             matchedRuleFilter: matchedRuleFilterRef.current,
             filterText: filterTextRef.current,
             sessionIdFilter: sessionIdFilterRef.current,
+            clientNameFilter: clientNameFilterRef.current,
           },
           MAX_STREAM_ROWS
         )
@@ -303,6 +308,7 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
     setFilterText('')
     setMatchedRuleFilter('')
     setSessionIdFilter('')
+    setClientNameFilter('')
     setSinceInput('')
     setUntilInput('')
     setSelectedVerdict('ALL')
@@ -315,8 +321,16 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
   }, [])
 
   const filteredEvents = useMemo(
-    () => filterEventsClientSide(events, selectedVerdict, matchedRuleFilter, filterText, sessionIdFilter),
-    [events, selectedVerdict, matchedRuleFilter, filterText, sessionIdFilter]
+    () =>
+      filterEventsClientSide(
+        events,
+        selectedVerdict,
+        matchedRuleFilter,
+        filterText,
+        sessionIdFilter,
+        clientNameFilter
+      ),
+    [events, selectedVerdict, matchedRuleFilter, filterText, sessionIdFilter, clientNameFilter]
   )
 
   const summary = useMemo(
@@ -365,6 +379,11 @@ export function useAuditStream({ enabled }: UseAuditStreamOptions) {
     setSessionIdFilter: (v: string) => {
       setOffset(0)
       setSessionIdFilter(v)
+    },
+    clientNameFilter,
+    setClientNameFilter: (v: string) => {
+      setOffset(0)
+      setClientNameFilter(v)
     },
     sinceInput,
     setSinceInput: (v: string) => {
