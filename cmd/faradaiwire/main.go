@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/audit"
 	"github.com/FaradAiLab/FaradAiWire/internal/gateway"
 	"github.com/FaradAiLab/FaradAiWire/internal/logger"
 	"github.com/FaradAiLab/FaradAiWire/internal/processguard"
@@ -36,10 +37,43 @@ func isHelpArg(arg string) bool {
 	return arg == "-h" || arg == "--help" || arg == "-help" || arg == "help"
 }
 
-// parseAuditArgs extracts target path/URL and JSON flag independently of argument ordering.
-// It supports --json=true/--json=false and the -- end-of-flags delimiter.
-func parseAuditArgs(args []string) (target string, jsonOutput bool, showHelp bool, err error) {
+type auditCLIOptions struct {
+	Targets       []string
+	ListRules     bool
+	Format        string // "text" | "json" | "sarif"
+	FailOn        string
+	DisabledRules []string
+	Timeout       time.Duration
+	ShowHelp      bool
+}
+
+// parseAuditArgsV2 extracts targets, output format, severity gate, disabled rules, and timeout independently of flag order.
+func parseAuditArgsV2(args []string) (auditCLIOptions, error) {
+	opts := auditCLIOptions{
+		Format:  "text",
+		FailOn:  audit.SeverityHigh,
+		Timeout: audit.DefaultRemoteTimeout,
+	}
+
+	formatExplicit := false
+	jsonExplicit := false
 	endOfFlags := false
+
+	takeValue := func(flagName string, i *int) (string, error) {
+		if *i+1 >= len(args) {
+			return "", fmt.Errorf("flag %s requires a value", flagName)
+		}
+		*i++
+		return args[*i], nil
+	}
+
+	readFlagValue := func(arg string, i *int) (string, error) {
+		if strings.Contains(arg, "=") {
+			return strings.SplitN(arg, "=", 2)[1], nil
+		}
+		return takeValue(arg, i)
+	}
+
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !endOfFlags {
@@ -48,37 +82,132 @@ func parseAuditArgs(args []string) (target string, jsonOutput bool, showHelp boo
 				continue
 			}
 			if arg == "-h" || arg == "--help" || arg == "-help" {
-				return "", false, true, nil
+				opts.ShowHelp = true
+				return opts, nil
 			}
-			if arg == "help" && i == 0 && !jsonOutput {
+			if arg == "help" && i == 0 && len(opts.Targets) == 0 && !opts.ListRules {
 				if _, statErr := os.Stat(arg); statErr != nil {
-					return "", false, true, nil
+					opts.ShowHelp = true
+					return opts, nil
 				}
 			}
-			if arg == "-json" || arg == "--json" {
-				jsonOutput = true
+
+			switch {
+			case arg == "-list-rules" || arg == "--list-rules":
+				opts.ListRules = true
 				continue
-			}
-			if strings.HasPrefix(arg, "-json=") || strings.HasPrefix(arg, "--json=") {
+
+			case strings.HasPrefix(arg, "-list-rules=") || strings.HasPrefix(arg, "--list-rules="):
 				parts := strings.SplitN(arg, "=", 2)
 				parsedBool, bErr := strconv.ParseBool(parts[1])
 				if bErr != nil {
-					return "", false, false, fmt.Errorf("invalid boolean value %q for %s", parts[1], parts[0])
+					return opts, fmt.Errorf("invalid boolean value %q for %s", parts[1], parts[0])
 				}
-				jsonOutput = parsedBool
+				opts.ListRules = parsedBool
 				continue
-			}
-			if strings.HasPrefix(arg, "-") {
-				return "", false, false, fmt.Errorf("unknown flag: %s", arg)
+
+			case arg == "-json" || arg == "--json":
+				if formatExplicit && opts.Format != "json" {
+					return opts, fmt.Errorf("conflicting flags: --json cannot be combined with --format %s", opts.Format)
+				}
+				opts.Format = "json"
+				jsonExplicit = true
+				continue
+
+			case strings.HasPrefix(arg, "-json=") || strings.HasPrefix(arg, "--json="):
+				parts := strings.SplitN(arg, "=", 2)
+				parsedBool, bErr := strconv.ParseBool(parts[1])
+				if bErr != nil {
+					return opts, fmt.Errorf("invalid boolean value %q for %s", parts[1], parts[0])
+				}
+				if parsedBool {
+					if formatExplicit && opts.Format != "json" {
+						return opts, fmt.Errorf("conflicting flags: %s cannot be combined with --format %s", arg, opts.Format)
+					}
+					opts.Format = "json"
+					jsonExplicit = true
+				} else if !formatExplicit {
+					opts.Format = "text"
+				}
+				continue
+
+			case arg == "-format" || arg == "--format" || strings.HasPrefix(arg, "-format=") || strings.HasPrefix(arg, "--format="):
+				val, vErr := readFlagValue(arg, &i)
+				if vErr != nil {
+					return opts, vErr
+				}
+				norm := strings.ToLower(strings.TrimSpace(val))
+				if norm != "text" && norm != "json" && norm != "sarif" {
+					return opts, fmt.Errorf("invalid format %q: expected text, json, or sarif", val)
+				}
+				if jsonExplicit && norm != "json" {
+					return opts, fmt.Errorf("conflicting flags: --json cannot be combined with --format %s", norm)
+				}
+				opts.Format = norm
+				formatExplicit = true
+				continue
+
+			case arg == "-fail-on" || arg == "--fail-on" || strings.HasPrefix(arg, "-fail-on=") || strings.HasPrefix(arg, "--fail-on="):
+				val, vErr := readFlagValue(arg, &i)
+				if vErr != nil {
+					return opts, vErr
+				}
+				sev, sErr := audit.ParseSeverity(val)
+				if sErr != nil {
+					return opts, sErr
+				}
+				opts.FailOn = sev
+				continue
+
+			case arg == "-disable-rule" || arg == "--disable-rule" || strings.HasPrefix(arg, "-disable-rule=") || strings.HasPrefix(arg, "--disable-rule="):
+				val, vErr := readFlagValue(arg, &i)
+				if vErr != nil {
+					return opts, vErr
+				}
+				parts := strings.Split(val, ",")
+				added := 0
+				for _, p := range parts {
+					trimmed := strings.TrimSpace(p)
+					if trimmed != "" {
+						opts.DisabledRules = append(opts.DisabledRules, trimmed)
+						added++
+					}
+				}
+				if added == 0 {
+					return opts, errors.New("--disable-rule requires a non-empty rule ID")
+				}
+				continue
+
+			case arg == "-timeout" || arg == "--timeout" || strings.HasPrefix(arg, "-timeout=") || strings.HasPrefix(arg, "--timeout="):
+				val, vErr := readFlagValue(arg, &i)
+				if vErr != nil {
+					return opts, vErr
+				}
+				dur, dErr := time.ParseDuration(strings.TrimSpace(val))
+				if dErr != nil || dur <= 0 {
+					return opts, fmt.Errorf("invalid timeout %q: expected positive Go duration (e.g. 30s, 1m)", val)
+				}
+				opts.Timeout = dur
+				continue
+
+			case strings.HasPrefix(arg, "-"):
+				return opts, fmt.Errorf("unknown flag: %s", arg)
 			}
 		}
-		if target == "" {
-			target = arg
-		} else {
-			return "", false, false, fmt.Errorf("unexpected argument: %s", arg)
+
+		opts.Targets = append(opts.Targets, arg)
+	}
+
+	if opts.ListRules {
+		if len(opts.Targets) > 0 {
+			return opts, errors.New("--list-rules does not accept positional target arguments")
+		}
+		if formatExplicit && opts.Format == "sarif" {
+			return opts, errors.New("--list-rules supports text or json output, not --format sarif")
 		}
 	}
-	return target, jsonOutput, false, nil
+
+	return opts, nil
 }
 
 // parseGuardModelArgs extracts target model ID and optional config path independently of argument ordering.
@@ -264,30 +393,31 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return executeAuditCommand(args[1:], stdout, stderr)
 
 	case "skill-audit":
-		target, jsonOutput, showHelp, err := parseAuditArgs(args[1:])
-		if showHelp {
+		opts, err := parseAuditArgsV2(args[1:])
+		if opts.ShowHelp {
 			printSkillAuditUsage(stdout)
 			return 0
 		}
+		isJSON := opts.Format == "json" || hasJSONFlag(args[1:])
 		if err != nil {
-			if jsonOutput {
-				emitAuditJSONError(stdout, target, err.Error())
+			if isJSON {
+				emitAuditJSONError(stdout, "", err.Error())
 			} else {
 				fmt.Fprintf(stderr, "Error: %v\n", err)
 				printSkillAuditUsage(stderr)
 			}
 			return 1
 		}
-		if target == "" {
-			msg := "skill-audit command requires a path or URL. Usage: faradaiwire skill-audit <path|url> [--json]"
-			if jsonOutput {
+		if !opts.ListRules && len(opts.Targets) == 0 {
+			msg := "skill-audit command requires at least one path or URL (or --list-rules). Usage: faradaiwire skill-audit <target>... [flags]"
+			if isJSON {
 				emitAuditJSONError(stdout, "", msg)
 			} else {
 				fmt.Fprintf(stderr, "Error: %s\n", msg)
 			}
 			return 1
 		}
-		return executeAuditWithStreams(target, jsonOutput, stdout, stderr)
+		return executeSkillAudit(opts, stdout, stderr)
 
 	case "guard":
 		preCfgPath, guardArgs, showHelp, preErr := extractGuardPreFlags(args[1:])

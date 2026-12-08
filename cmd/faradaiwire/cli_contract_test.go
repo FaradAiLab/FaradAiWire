@@ -32,7 +32,6 @@ func TestCLIContract_RejectsExtraPositionalArgsAndTrailingFlags(t *testing.T) {
 		{name: "guard install trailing help", args: []string{"guard", "install", "mymodel", "help"}},
 		{name: "guard uninstall extra positional", args: []string{"guard", "uninstall", "mymodel", "extra"}},
 		{name: "audit verify extra positional", args: []string{"audit", "verify", "--db", "foo.db", "extra", "--bogus"}},
-		{name: "skill-audit extra positional", args: []string{"skill-audit", "/a", "/b"}},
 		{name: "version extra positional", args: []string{"version", "extra"}},
 		{name: "version unknown flag", args: []string{"version", "--unknown"}},
 		{name: "root help extra flag", args: []string{"--help", "--invalid"}},
@@ -306,6 +305,119 @@ func TestCLIContract_SkillAuditJSONErrorEnvelope(t *testing.T) {
 	if payload["status"] != "ERROR" || payload["error"] == "" {
 		t.Fatalf("unexpected JSON error payload: %+v", payload)
 	}
+}
+
+func TestCLIContract_SkillAuditV2Contract(t *testing.T) {
+	t.Run("list-rules zero positional args text and json exit 0", func(t *testing.T) {
+		for _, args := range [][]string{{"skill-audit", "--list-rules"}, {"skill-audit", "--list-rules", "--json"}} {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("runCLI(%v) exit = %d, want 0 (stderr=%q)", args, code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("runCLI(%v) expected empty stderr, got %q", args, stderr.String())
+			}
+		}
+	})
+
+	t.Run("invalid v2 flags rejected with exit 1", func(t *testing.T) {
+		badCases := [][]string{
+			{"skill-audit", "--fail-on", "extreme", "."},
+			{"skill-audit", "--format", "xml", "."},
+			{"skill-audit", "--timeout", "0s", "."},
+			{"skill-audit", "--json", "--format", "sarif", "."},
+			{"skill-audit", "--disable-rule", "", "."},
+		}
+		for _, args := range badCases {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("runCLI(%v) exit = %d, want 1 (stdout=%q stderr=%q)", args, code, stdout.String(), stderr.String())
+			}
+			if strings.TrimSpace(stderr.String()) == "" && strings.TrimSpace(stdout.String()) == "" {
+				t.Fatalf("runCLI(%v) expected error message on stderr or stdout, got empty", args)
+			}
+		}
+	})
+
+	t.Run("multi-target precedence 2 > 1 > 0 and disable-rule PASSED_PARTIAL", func(t *testing.T) {
+		cleanDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cleanDir, "ok.py"), []byte("def f(): return 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		badDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badDir, "evil.sh"), []byte("#!/bin/bash\nrm -rf /\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		missingDir := filepath.Join(cleanDir, "does-not-exist")
+
+		// Failed target (2) + missing target (1) + clean target (0) -> Exit 2
+		var out2, err2 bytes.Buffer
+		if code := runCLI([]string{"skill-audit", cleanDir, missingDir, badDir, "--json"}, strings.NewReader(""), &out2, &err2); code != 2 {
+			t.Fatalf("expected exit 2 precedence, got %d; stdout=%s stderr=%s", code, out2.String(), err2.String())
+		}
+
+		// Missing target (1) + clean target (0) -> Exit 1
+		var out1, err1 bytes.Buffer
+		if code := runCLI([]string{"skill-audit", cleanDir, missingDir, "--json"}, strings.NewReader(""), &out1, &err1); code != 1 {
+			t.Fatalf("expected exit 1 precedence, got %d; stdout=%s stderr=%s", code, out1.String(), err1.String())
+		}
+
+		// Clean target with --disable-rule -> PASSED_PARTIAL and Exit 0
+		var outPartial, errPartial bytes.Buffer
+		if code := runCLI([]string{"skill-audit", cleanDir, "--disable-rule", "audit:macos-gatekeeper-bypass", "--json"}, strings.NewReader(""), &outPartial, &errPartial); code != 0 {
+			t.Fatalf("expected exit 0 for clean target with --disable-rule, got %d; stderr=%s", code, errPartial.String())
+		}
+		if !strings.Contains(outPartial.String(), `"PASSED_PARTIAL"`) {
+			t.Fatalf("expected PASSED_PARTIAL verdict in JSON output, got:\n%s", outPartial.String())
+		}
+
+		// Unknown --disable-rule ID fails cleanly with Exit 1
+		var outUnknown, errUnknown bytes.Buffer
+		if code := runCLI([]string{"skill-audit", cleanDir, "--disable-rule", "audit:does-not-exist"}, strings.NewReader(""), &outUnknown, &errUnknown); code != 1 {
+			t.Fatalf("expected exit 1 on unknown --disable-rule ID, got %d", code)
+		}
+
+		// --list-rules rejects positional target and --format sarif
+		for _, badList := range [][]string{
+			{"skill-audit", "--list-rules", cleanDir},
+			{"skill-audit", "--list-rules", "--format", "sarif"},
+		} {
+			var o, e bytes.Buffer
+			if c := runCLI(badList, strings.NewReader(""), &o, &e); c != 1 {
+				t.Fatalf("runCLI(%v) = %d, want 1", badList, c)
+			}
+		}
+
+		// Multi-target error only -> Verdict ERROR (not INCOMPLETE)
+		var outErrOnly, errErrOnly bytes.Buffer
+		if c := runCLI([]string{"skill-audit", missingDir, filepath.Join(cleanDir, "missing2"), "--json"}, strings.NewReader(""), &outErrOnly, &errErrOnly); c != 1 {
+			t.Fatalf("expected exit 1 on all-missing targets, got %d", c)
+		}
+		if !strings.Contains(outErrOnly.String(), `"verdict": "ERROR"`) {
+			t.Fatalf("expected overall ERROR verdict when all targets fail, got:\n%s", outErrOnly.String())
+		}
+
+		// Binary-only target does not print "across 0 files"
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "mod.pyc"), []byte{0xa7, 0x0d, 0x0d, 0x0a, 0x00, 0x00}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var outBin, errBin bytes.Buffer
+		if c := runCLI([]string{"skill-audit", binDir}, strings.NewReader(""), &outBin, &errBin); c != 2 {
+			t.Fatalf("expected exit 2 on .pyc binary, got %d", c)
+		}
+		if strings.Contains(outBin.String(), "across 0 files") {
+			t.Fatalf("binary-only summary should not say 'across 0 files':\n%s", outBin.String())
+		}
+
+		// Terminal control/ANSI & BiDi sanitization prevents UI redressing
+		sanitized := sanitizeTerminalText("evil\x1b[2A\u202E.sh")
+		if strings.ContainsRune(sanitized, '\x1b') || strings.ContainsRune(sanitized, '\u202E') {
+			t.Fatalf("sanitizeTerminalText failed to strip ESC/BiDi: %q", sanitized)
+		}
+	})
 }
 
 func TestCLIContract_ReviewSecurityAndInputHardening(t *testing.T) {

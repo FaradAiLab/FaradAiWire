@@ -135,14 +135,14 @@ func TestCLI_RunCLI_HelpAndDispatch(t *testing.T) {
 			name:       "skill-audit --help prints skill-audit usage",
 			args:       []string{"skill-audit", "--help"},
 			wantExit:   0,
-			wantOutput: "Usage:\n  faradaiwire skill-audit <path|url> [flags]",
+			wantOutput: "Usage:\n  faradaiwire skill-audit <target>... [flags]",
 			isStderr:   false,
 		},
 		{
 			name:       "skill-audit missing target prints error",
 			args:       []string{"skill-audit"},
 			wantExit:   1,
-			wantOutput: "Error: skill-audit command requires a path or URL",
+			wantOutput: "skill-audit command requires at least one path or URL",
 			isStderr:   true,
 		},
 		{
@@ -342,16 +342,21 @@ func TestCLI_AuditCommand(t *testing.T) {
 	}
 
 	var bufClean strings.Builder
-	cleanExit := executeAudit(cleanDir, false, &bufClean)
+	var bufCleanErr strings.Builder
+	cleanExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{cleanDir},
+		Format:  "text",
+		FailOn:  audit.SeverityHigh,
+	}, &bufClean, &bufCleanErr)
 	if cleanExit != 0 {
-		t.Errorf("expected clean audit exit code 0, got %d. Output: %s", cleanExit, bufClean.String())
+		t.Errorf("expected clean audit exit code 0, got %d. Output: %s Err: %s", cleanExit, bufClean.String(), bufCleanErr.String())
 	}
 	cleanOut := bufClean.String()
-	if !strings.Contains(cleanOut, "Audit Result: PASSED (No threat signatures detected)") {
+	if !strings.Contains(cleanOut, "Audit Result: PASSED (No findings matched active static rules") {
 		t.Errorf("expected PASSED result in clean output: %s", cleanOut)
 	}
-	if !strings.Contains(cleanOut, "[✓] No malicious shell invocations found") {
-		t.Errorf("expected category checkmark in output: %s", cleanOut)
+	if !strings.Contains(cleanOut, "Disclaimer:") {
+		t.Errorf("expected epistemic disclaimer in output: %s", cleanOut)
 	}
 	if !strings.Contains(cleanOut, "Exit Code: 0") {
 		t.Errorf("expected Exit Code: 0 in output: %s", cleanOut)
@@ -359,19 +364,27 @@ func TestCLI_AuditCommand(t *testing.T) {
 
 	// 1b. Test clean directory with JSON output
 	var bufCleanJSON strings.Builder
-	cleanJSONExit := executeAudit(cleanDir, true, &bufCleanJSON)
+	var bufCleanJSONErr strings.Builder
+	cleanJSONExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{cleanDir},
+		Format:  "json",
+		FailOn:  audit.SeverityHigh,
+	}, &bufCleanJSON, &bufCleanJSONErr)
 	if cleanJSONExit != 0 {
-		t.Errorf("expected clean json audit exit code 0, got %d. Output: %s", cleanJSONExit, bufCleanJSON.String())
+		t.Errorf("expected clean json audit exit code 0, got %d. Output: %s Err: %s", cleanJSONExit, bufCleanJSON.String(), bufCleanJSONErr.String())
 	}
-	var cleanReport audit.AuditReport
-	if err := json.Unmarshal([]byte(bufCleanJSON.String()), &cleanReport); err != nil {
+	var cleanRun audit.AuditRunReport
+	if err := json.Unmarshal([]byte(bufCleanJSON.String()), &cleanRun); err != nil {
 		t.Fatalf("failed to parse clean JSON report: %v, raw: %s", err, bufCleanJSON.String())
 	}
-	if cleanReport.ScannedFilesCount != 1 {
-		t.Errorf("expected 1 scanned file in JSON report, got %d", cleanReport.ScannedFilesCount)
+	if cleanRun.SchemaVersion != "2.0" || len(cleanRun.Targets) != 1 {
+		t.Fatalf("unexpected v2 clean JSON run report: %+v", cleanRun)
 	}
-	if len(cleanReport.Issues) != 0 {
-		t.Errorf("expected 0 issues in clean JSON report, got %d", len(cleanReport.Issues))
+	if cleanRun.Targets[0].ScannedFilesCount != 1 {
+		t.Errorf("expected 1 scanned file in JSON report, got %d", cleanRun.Targets[0].ScannedFilesCount)
+	}
+	if cleanRun.Summary.IssuesTotal != 0 {
+		t.Errorf("expected 0 issues in clean JSON report, got %d", cleanRun.Summary.IssuesTotal)
 	}
 
 	// 1c. Test clean directory via runCLI("skill-audit", ...)
@@ -388,9 +401,14 @@ func TestCLI_AuditCommand(t *testing.T) {
 	}
 
 	var bufDirty strings.Builder
-	dirtyExit := executeAudit(dirtyDir, false, &bufDirty)
+	var bufDirtyErr strings.Builder
+	dirtyExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{dirtyDir},
+		Format:  "text",
+		FailOn:  audit.SeverityHigh,
+	}, &bufDirty, &bufDirtyErr)
 	if dirtyExit != 2 {
-		t.Errorf("expected dirty audit exit code 2, got %d. Output: %s", dirtyExit, bufDirty.String())
+		t.Errorf("expected dirty audit exit code 2, got %d. Output: %s Err: %s", dirtyExit, bufDirty.String(), bufDirtyErr.String())
 	}
 	dirtyOut := bufDirty.String()
 	if !strings.Contains(dirtyOut, "Audit Result: FAILED") {
@@ -405,71 +423,87 @@ func TestCLI_AuditCommand(t *testing.T) {
 
 	// 2b. Test malicious directory with JSON output
 	var bufDirtyJSON strings.Builder
-	dirtyJSONExit := executeAudit(dirtyDir, true, &bufDirtyJSON)
+	var bufDirtyJSONErr strings.Builder
+	dirtyJSONExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{dirtyDir},
+		Format:  "json",
+		FailOn:  audit.SeverityHigh,
+	}, &bufDirtyJSON, &bufDirtyJSONErr)
 	if dirtyJSONExit != 2 {
-		t.Errorf("expected dirty json audit exit code 2, got %d. Output: %s", dirtyJSONExit, bufDirtyJSON.String())
+		t.Errorf("expected dirty json audit exit code 2, got %d. Output: %s Err: %s", dirtyJSONExit, bufDirtyJSON.String(), bufDirtyJSONErr.String())
 	}
-	var dirtyReport audit.AuditReport
-	if err := json.Unmarshal([]byte(bufDirtyJSON.String()), &dirtyReport); err != nil {
+	var dirtyRun audit.AuditRunReport
+	if err := json.Unmarshal([]byte(bufDirtyJSON.String()), &dirtyRun); err != nil {
 		t.Fatalf("failed to parse dirty JSON report: %v, raw: %s", err, bufDirtyJSON.String())
 	}
-	if len(dirtyReport.Issues) == 0 {
+	if dirtyRun.Summary.IssuesTotal == 0 {
 		t.Errorf("expected issues in dirty JSON report, got 0")
 	}
 
 	// 3. Test non-existent path
-	var bufMissing strings.Builder
-	missingExit := executeAudit(filepath.Join(cleanDir, "non_existent"), false, &bufMissing)
+	var bufMissing, bufMissingErr strings.Builder
+	missingExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{filepath.Join(cleanDir, "non_existent")},
+		Format:  "text",
+		FailOn:  audit.SeverityHigh,
+	}, &bufMissing, &bufMissingErr)
 	if missingExit != 1 {
 		t.Errorf("expected missing path exit code 1, got %d", missingExit)
 	}
-	if !strings.Contains(bufMissing.String(), "Error: Audit scan failed") {
-		t.Errorf("expected error message for missing path: %s", bufMissing.String())
+	if !strings.Contains(bufMissingErr.String(), "Error: Audit scan failed") {
+		t.Errorf("expected error message for missing path: stdout=%s stderr=%s", bufMissing.String(), bufMissingErr.String())
 	}
 
 	// 3b. Test non-existent path with JSON output
-	var bufMissingJSON strings.Builder
-	missingJSONExit := executeAudit(filepath.Join(cleanDir, "non_existent"), true, &bufMissingJSON)
+	var bufMissingJSON, bufMissingJSONErr strings.Builder
+	missingJSONExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{filepath.Join(cleanDir, "non_existent")},
+		Format:  "json",
+		FailOn:  audit.SeverityHigh,
+	}, &bufMissingJSON, &bufMissingJSONErr)
 	if missingJSONExit != 1 {
 		t.Errorf("expected missing json exit code 1, got %d", missingJSONExit)
 	}
-	var errReport map[string]interface{}
-	if err := json.Unmarshal([]byte(bufMissingJSON.String()), &errReport); err != nil {
+	var errRun audit.AuditRunReport
+	if err := json.Unmarshal([]byte(bufMissingJSON.String()), &errRun); err != nil {
 		t.Fatalf("failed to parse error JSON: %v, raw: %s", err, bufMissingJSON.String())
 	}
-	if errReport["status"] != "ERROR" {
-		t.Errorf("expected status ERROR in json error report, got %v", errReport["status"])
+	if errRun.Verdict != audit.VerdictError || len(errRun.Targets) != 1 || errRun.Targets[0].Error == "" {
+		t.Errorf("expected ERROR verdict & target error in json report, got %+v", errRun)
 	}
 
 	// 4. Test remote URL failure
-	var bufRemote strings.Builder
-	remoteExit := executeAudit("https://invalid-host-for-test.local/skill.git", false, &bufRemote)
+	var bufRemote, bufRemoteErr strings.Builder
+	remoteExit := executeSkillAudit(auditCLIOptions{
+		Targets: []string{"https://invalid-host-for-test.local/skill.git"},
+		Format:  "text",
+		FailOn:  audit.SeverityHigh,
+	}, &bufRemote, &bufRemoteErr)
 	if remoteExit != 1 {
 		t.Errorf("expected remote clone failure exit code 1, got %d", remoteExit)
 	}
-	if !strings.Contains(bufRemote.String(), "Error: Audit scan failed") {
-		t.Errorf("expected error message for remote failure: %s", bufRemote.String())
+	if !strings.Contains(bufRemoteErr.String(), "Error: Audit scan failed") {
+		t.Errorf("expected error message for remote failure: stdout=%s stderr=%s", bufRemote.String(), bufRemoteErr.String())
 	}
 }
 
 func TestParseAuditArgs_HelpVsLocalDirectoryNamedHelp(t *testing.T) {
-	// Without local ./help directory, `audit help` displays usage
+	// Without local ./help directory, `skill-audit help` displays usage
 	tmpEmpty := t.TempDir()
 	origWD, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 	_ = os.Chdir(tmpEmpty)
 
-	_, _, showHelp, err := parseAuditArgs([]string{"help"})
-	if err != nil || !showHelp {
-		t.Fatalf("expected showHelp=true when ./help does not exist, got showHelp=%v err=%v", showHelp, err)
+	optsHelp, err := parseAuditArgsV2([]string{"help"})
+	if err != nil || !optsHelp.ShowHelp {
+		t.Fatalf("expected ShowHelp=true when ./help does not exist, got ShowHelp=%v err=%v", optsHelp.ShowHelp, err)
 	}
 
-	// With local ./help directory, `audit help` targets that directory instead of printing help
+	// With local ./help directory, `skill-audit help` targets that directory instead of printing help
 	_ = os.Mkdir(filepath.Join(tmpEmpty, "help"), 0755)
-	target, jsonOut, showHelp2, err := parseAuditArgs([]string{"help", "--json"})
-	if err != nil || showHelp2 || target != "help" || !jsonOut {
-		t.Fatalf("expected target='help', json=true, showHelp=false; got target=%q json=%v showHelp=%v err=%v",
-			target, jsonOut, showHelp2, err)
+	optsDir, err := parseAuditArgsV2([]string{"help", "--json"})
+	if err != nil || optsDir.ShowHelp || len(optsDir.Targets) != 1 || optsDir.Targets[0] != "help" || optsDir.Format != "json" {
+		t.Fatalf("expected target='help', format='json', ShowHelp=false; got %+v err=%v", optsDir, err)
 	}
 }
 

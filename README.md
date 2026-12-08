@@ -160,9 +160,10 @@ Run the comprehensive test suite:
 make test
 ```
 
-Scan a downloaded agent skill folder for dangerous commands or credential harvesting:
+Scan downloaded AI agent skills, multi-skill packs, or remote Git repositories (incl. `--list-rules`, clustered v2 `--json`, and `--format sarif`):
 ```bash
 ./faradaiwire skill-audit /path/to/skill-folder
+./faradaiwire skill-audit --list-rules
 ```
 
 ---

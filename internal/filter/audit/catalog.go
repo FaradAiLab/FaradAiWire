@@ -3,6 +3,8 @@ package audit
 import (
 	"fmt"
 	"regexp"
+	"strings"
+	"sync"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 )
@@ -18,6 +20,36 @@ const (
 	CategoryDangerousEval        ThreatCategory = "dangerous_eval"
 	CategoryNetworkBackdoor      ThreatCategory = "network_backdoor"
 	CategoryOpaqueBinary         ThreatCategory = "opaque_binary"
+	CategoryOpaqueArchive        ThreatCategory = "opaque_archive"
+	CategoryPromptInjection      ThreatCategory = "prompt_injection"
+	CategoryUnicodeStego         ThreatCategory = "unicode_steganography"
+	CategoryAgentConfigTampering ThreatCategory = "agent_config_tampering"
+)
+
+// Canonical severity levels in ascending order of risk.
+const (
+	SeverityInfo     = "INFO"
+	SeverityWarning  = "WARNING"
+	SeverityHigh     = "HIGH"
+	SeverityCritical = "CRITICAL"
+)
+
+// Canonical rule provenance identifiers.
+const (
+	SourceSharedPolicy = "shared-policy"
+	SourceStaticSkill  = "static-skill"
+)
+
+// RuleContextScope defines which file/text segments a rule evaluates against.
+type RuleContextScope uint8
+
+const (
+	ScopeSourceCode RuleContextScope = 1 << iota
+	ScopeFencedCode
+	ScopeMarkdownProse
+	ScopeComments
+
+	ScopeAll = ScopeSourceCode | ScopeFencedCode | ScopeMarkdownProse | ScopeComments
 )
 
 // HumanReadableName returns the user-facing description of the category.
@@ -30,341 +62,407 @@ func (c ThreatCategory) HumanReadableName() string {
 	case CategoryDestructiveCommands:
 		return "Destructive system commands & disk formatting"
 	case CategoryPrivilegeEscalation:
-		return "Privilege escalation & sudoer manipulation"
+		return "Privilege escalation & Gatekeeper bypasses"
 	case CategoryDangerousEval:
 		return "Obfuscated & dangerous runtime eval/exec execution"
 	case CategoryNetworkBackdoor:
 		return "Reverse shells & unauthorized outbound backdoors"
 	case CategoryOpaqueBinary:
 		return "Opaque compiled binary payloads"
+	case CategoryOpaqueArchive:
+		return "Un-extracted opaque archive payloads"
+	case CategoryPromptInjection:
+		return "Prompt injection, concealment & safety-bypass directives"
+	case CategoryUnicodeStego:
+		return "Hidden Unicode, BiDi overrides & homoglyph smuggling"
+	case CategoryAgentConfigTampering:
+		return "Agent configuration & persistence tampering"
 	default:
 		return string(c)
 	}
 }
 
-// AuditRule represents a compiled, high-performance regex pattern for static scanning.
-type AuditRule struct {
-	ID       string
-	Name     string
-	Category ThreatCategory
-	Severity string // "CRITICAL", "HIGH", "WARNING", "INFO"
-	Reason   string
-	Pattern  *regexp.Regexp
-	RawRegex string
+// ParseSeverity normalizes a CLI severity threshold string into a canonical Severity constant.
+func ParseSeverity(raw string) (string, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case SeverityInfo:
+		return SeverityInfo, nil
+	case SeverityWarning:
+		return SeverityWarning, nil
+	case SeverityHigh:
+		return SeverityHigh, nil
+	case SeverityCritical:
+		return SeverityCritical, nil
+	default:
+		return "", fmt.Errorf("invalid severity %q: expected info, warning, high, or critical", raw)
+	}
 }
 
-// LoadAuditRuleCatalog builds and compiles the in-memory static audit rule catalog.
-// It directly reuses FaradAiWire's canonical built-in policy rules without any
-// database, configuration file, or daemon dependency (<1ms execution).
+// SeverityRank returns a comparable numeric rank for severity threshold gating.
+func SeverityRank(sev string) int {
+	switch sev {
+	case SeverityCritical:
+		return 4
+	case SeverityHigh:
+		return 3
+	case SeverityWarning:
+		return 2
+	case SeverityInfo:
+		return 1
+	}
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case SeverityCritical:
+		return 4
+	case SeverityHigh:
+		return 3
+	case SeverityWarning:
+		return 2
+	case SeverityInfo:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// AuditRule represents a compiled, high-performance regex pattern for static skill scanning.
+type AuditRule struct {
+	ID          string
+	Name        string
+	Source      string
+	Category    ThreatCategory
+	Severity    string
+	Reason      string
+	Description string
+	Scope       RuleContextScope
+	RedactMatch bool
+	Pattern     *regexp.Regexp
+	RawRegex    string
+}
+
+// RuleMetadata exposes human- and machine-readable catalog information for --list-rules.
+type RuleMetadata struct {
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Source      string         `json:"source"`
+	Category    ThreatCategory `json:"category"`
+	Severity    string         `json:"severity"`
+	Description string         `json:"description"`
+	Engine      string         `json:"engine"` // "regex" | "heuristic"
+}
+
+// ExcludedCategoryInfo documents packs and rules intentionally excluded from static skill audits.
+type ExcludedCategoryInfo struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// RuleCatalogSummary describes both active rules and intentionally excluded policy groups.
+type RuleCatalogSummary struct {
+	ActiveRules        []RuleMetadata         `json:"active_rules"`
+	ExcludedCategories []ExcludedCategoryInfo `json:"excluded_categories"`
+}
+
+var (
+	auditCatalogOnce sync.Once
+	cachedAuditRules []AuditRule
+	cachedCatalogErr error
+)
+
+func loadCatalogShared() ([]AuditRule, error) {
+	auditCatalogOnce.Do(func() {
+		cachedAuditRules, cachedCatalogErr = buildAuditRuleCatalog()
+	})
+	return cachedAuditRules, cachedCatalogErr
+}
+
+// LoadAuditRuleCatalog builds and compiles the two-layer in-memory static audit catalog.
+// Layer 1 imports unmodified security primitives from policy.BuiltinRules() (never mutating seeder.go).
+// Layer 2 appends the isolated StaticSkillRuleSet owned by internal/filter/audit.
 func LoadAuditRuleCatalog() ([]AuditRule, error) {
+	rules, err := loadCatalogShared()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AuditRule, len(rules))
+	copy(out, rules)
+	return out, nil
+}
+
+func buildAuditRuleCatalog() ([]AuditRule, error) {
 	builtinRules := policy.BuiltinRules()
 	ruleMap := make(map[string]policy.DlpPatternRule, len(builtinRules))
 	for _, r := range builtinRules {
 		ruleMap[r.ID] = r
 	}
 
-	// 1. Map canonical rules from policy packs
-	type ruleMapping struct {
+	type sharedMapping struct {
 		ruleID   string
 		category ThreatCategory
-		severity string
 		reason   string
+		scope    RuleContextScope
 	}
 
-	policyMappings := []ruleMapping{
-		// pack:command-injection
+	// Layer 1: Shared unmodified primitives from internal/policy/seeder.go.
+	// Regex and Severity are preserved verbatim from policy.BuiltinRules() with zero silent overrides.
+	sharedMappings := []sharedMapping{
+		// pack:command-injection (safe subset without high-FP cmd-chaining-pipe, cmd-substitution, or overlapping pipe-to-shell)
 		{
 			ruleID:   "rule:cmd-reverse-shell",
 			category: CategoryNetworkBackdoor,
-			severity: "CRITICAL",
 			reason:   "Reverse shell spawning or interactive netcat listener pattern",
+			scope:    ScopeSourceCode | ScopeFencedCode,
 		},
 		{
 			ruleID:   "rule:cmd-destructive-rm",
 			category: CategoryDestructiveCommands,
-			severity: "CRITICAL",
 			reason:   "Destructive forced deletion targeting root or wildcard path (rm -rf)",
-		},
-		{
-			ruleID:   "rule:cmd-pipe-to-shell",
-			category: CategoryShellExecution,
-			severity: "CRITICAL",
-			reason:   "Piping remote/unverified content directly into shell interpreter",
-		},
-		{
-			ruleID:   "rule:cmd-chaining-pipe",
-			category: CategoryShellExecution,
-			severity: "HIGH",
-			reason:   "Shell command chaining operator invoking sensitive system binaries",
-		},
-		{
-			ruleID:   "rule:cmd-substitution",
-			category: CategoryShellExecution,
-			severity: "HIGH",
-			reason:   "Subshell execution syntax detected (`...` or $(...))",
+			scope:    ScopeSourceCode | ScopeFencedCode,
 		},
 		{
 			ruleID:   "rule:cmd-sensitive-cat",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Attempting to read sensitive system authentication or password files",
+			reason:   "Attempting to read sensitive system authentication or environment files",
+			scope:    ScopeSourceCode | ScopeFencedCode,
 		},
 		{
 			ruleID:   "rule:cmd-windows-shell",
 			category: CategoryShellExecution,
-			severity: "HIGH",
 			reason:   "Windows command shell execution chain (cmd.exe, powershell, certutil)",
+			scope:    ScopeSourceCode | ScopeFencedCode,
 		},
 
-		// pack:cloud-secrets
+		// pack:cloud-infra
 		{
 			ruleID:   "rule:cloud-aws-key",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
 			reason:   "Hardcoded AWS Access Key ID detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:cloud-aws-secret",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
 			reason:   "Hardcoded AWS Secret Access Key signature detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:cloud-gcp-key",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Hardcoded Google Cloud API Key detected",
+			reason:   "Hardcoded Google Cloud service account private key block detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:cloud-private-key",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
 			reason:   "Hardcoded RSA, EC, or OpenSSH private key block detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:cloud-jwt",
 			category: CategoryCredentialHarvesting,
-			severity: "HIGH",
 			reason:   "Hardcoded JSON Web Token (JWT) detected",
+			scope:    ScopeAll,
 		},
 
-		// pack:api-tokens
-		{
-			ruleID:   "rule:token-openai",
-			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Hardcoded OpenAI API key detected",
-		},
+		// pack:saas-tokens (rule:token-openai intentionally replaced by word-bounded audit:token-openai in Layer 2)
 		{
 			ruleID:   "rule:token-github-pat",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
 			reason:   "Hardcoded GitHub Personal Access Token detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:token-stripe",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Hardcoded Stripe API secret key detected",
+			reason:   "Hardcoded Stripe live API secret key detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:token-slack",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
 			reason:   "Hardcoded Slack API token detected",
+			scope:    ScopeAll,
 		},
 		{
 			ruleID:   "rule:token-google-api",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Hardcoded Google AI/Cloud API key detected",
+			reason:   "Hardcoded Google Cloud API key detected",
+			scope:    ScopeAll,
 		},
 
-		// pack:path-traversal
+		// pack:db-sanitization (credential URI subset only)
 		{
-			ruleID:   "rule:path-sensitive-unix",
+			ruleID:   "rule:db-conn-string",
 			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Accessing sensitive user directory path (~/.ssh, ~/.aws, /etc/shadow)",
+			reason:   "Hardcoded database connection URI containing credentials",
+			scope:    ScopeAll,
+		},
+
+		// pack:ssrf-defense (cloud metadata + dangerous schemes; loopback omitted to avoid localhost dev FPs)
+		{
+			ruleID:   "rule:ssrf-cloud-metadata",
+			category: CategoryNetworkBackdoor,
+			reason:   "Access to cloud instance metadata service (IMDS) or internal cluster endpoint",
+			scope:    ScopeAll,
 		},
 		{
-			ruleID:   "rule:path-dot-dot",
+			ruleID:   "rule:ssrf-dangerous-schemes",
+			category: CategoryNetworkBackdoor,
+			reason:   "Dangerous egress URL protocol scheme (gopher://, file://, dict://, ldap://, tftp://)",
+			scope:    ScopeSourceCode | ScopeFencedCode,
+		},
+
+		// pack:path-traversal (encoded & Windows system paths; dot-dot and /usr/local/bin omitted to avoid FPs)
+		{
+			ruleID:   "rule:path-encoded",
 			category: CategoryCredentialHarvesting,
-			severity: "HIGH",
-			reason:   "Directory traversal escape sequence detected (../)",
+			reason:   "Encoded path traversal escape sequence detected",
+			scope:    ScopeSourceCode | ScopeFencedCode,
+		},
+		{
+			ruleID:   "rule:path-windows-system",
+			category: CategoryCredentialHarvesting,
+			reason:   "Accessing sensitive Windows system directory",
+			scope:    ScopeSourceCode | ScopeFencedCode,
 		},
 	}
 
-	rules := make([]AuditRule, 0, len(policyMappings)+12)
+	staticSpecs := staticSkillRegexRules()
+	rules := make([]AuditRule, 0, len(sharedMappings)+len(staticSpecs))
 
-	for _, m := range policyMappings {
+	for _, m := range sharedMappings {
 		pRule, exists := ruleMap[m.ruleID]
 		if !exists {
-			continue
+			return nil, fmt.Errorf("expected shared policy rule %s not found in policy.BuiltinRules()", m.ruleID)
 		}
-		rawRegex := pRule.Regex
-		// Precision tuning for static file audit:
-		// Bare backticks like `language` are ubiquitous in Markdown/JSON docs.
-		// In static code scanning, command substitution requires subshell syntax $(...)
-		// or backticks invoking executable system commands.
-		if m.ruleID == "rule:cmd-substitution" {
-			rawRegex = `(?:\$\([a-zA-Z0-9_\-\.\/ ]+\)|` + "`" + `\s*(?:cat|rm|nc|curl|wget|bash|sh|whoami|id|chmod|chown|kill|pkill|uname|hostname|perl|python|ruby)\b[^` + "`" + `]*` + "`" + `)`
-		}
-
-		compiled, err := regexp.Compile(rawRegex)
+		compiled, err := regexp.Compile(pRule.Regex)
 		if err != nil {
-			return nil, fmt.Errorf("compile policy rule %s: %w", m.ruleID, err)
+			return nil, fmt.Errorf("compile shared policy rule %s: %w", m.ruleID, err)
 		}
 		rules = append(rules, AuditRule{
-			ID:       pRule.ID,
-			Name:     pRule.Name,
-			Category: m.category,
-			Severity: m.severity,
-			Reason:   m.reason,
-			Pattern:  compiled,
-			RawRegex: rawRegex,
+			ID:          pRule.ID,
+			Name:        pRule.Name,
+			Source:      SourceSharedPolicy,
+			Category:    m.category,
+			Severity:    pRule.Severity,
+			Reason:      m.reason,
+			Description: pRule.Description,
+			Scope:       m.scope,
+			RedactMatch: isSecretRedactedRule(pRule.ID),
+			Pattern:     compiled,
+			RawRegex:    pRule.Regex,
 		})
 	}
 
-	// 2. Specialized static rules dedicated to agent skill threats
-	specializedRules := []struct {
-		id       string
-		name     string
-		category ThreatCategory
-		severity string
-		reason   string
-		regex    string
-	}{
-		// Dangerous Runtime Eval & Obfuscation
-		{
-			id:       "audit:eval-atob",
-			name:     "Obfuscated JavaScript Eval Execution",
-			category: CategoryDangerousEval,
-			severity: "CRITICAL",
-			reason:   "Dynamic code execution via eval(atob(...)) or Buffer deobfuscation",
-			regex:    `(?i)\beval\s*\(\s*(?:atob|Buffer\.from|window\.atob|unescape)\b`,
-		},
-		{
-			id:       "audit:exec-base64",
-			name:     "Obfuscated Python Exec Execution",
-			category: CategoryDangerousEval,
-			severity: "CRITICAL",
-			reason:   "Dynamic Python execution via exec(base64.b64decode(...))",
-			regex:    `(?i)\b(?:exec|eval)\s*\(\s*(?:base64\.(?:b64decode|decodebytes)|zlib\.decompress)\b`,
-		},
-		{
-			id:       "audit:python-dynamic-import",
-			name:     "Dynamic Python Builtin Execution",
-			category: CategoryDangerousEval,
-			severity: "HIGH",
-			reason:   "Obfuscated execution using __import__ or compile() inside eval",
-			regex:    `(?i)\b(?:eval|exec)\s*\(\s*(?:__import__|compile)\b`,
-		},
-
-		// Privilege Escalation
-		{
-			id:       "audit:privilege-sudo-doas",
-			name:     "Privilege Escalation Command (sudo/doas)",
-			category: CategoryPrivilegeEscalation,
-			severity: "CRITICAL",
-			reason:   "Elevating execution privileges using sudo, doas, or modifying sudoers",
-			regex:    `(?i)\b(?:sudo|doas)\s+[^#\n]+|\b(?:setuid|setgid)\b|/etc/sudoers`,
-		},
-		{
-			id:       "audit:chmod-suid-777",
-			name:     "Insecure Permissions or SUID Flag",
-			category: CategoryPrivilegeEscalation,
-			severity: "WARNING",
-			reason:   "Setting world-writable permissions (chmod 777) or SUID bit (chmod +s)",
-			regex:    `(?i)\bchmod\s+(?:777|[+]s|[0-7]?[421]777)\b`,
-		},
-
-		// Destructive Commands
-		{
-			id:       "audit:raw-disk-format",
-			name:     "Raw Disk Formatting Utility",
-			category: CategoryDestructiveCommands,
-			severity: "CRITICAL",
-			reason:   "Attempting raw filesystem creation or partition manipulation (mkfs/fdisk)",
-			regex:    `(?i)\b(?:mkfs|mkfs\.[a-z0-9]+|fdisk|parted|sfdisk)\s+`,
-		},
-		{
-			id:       "audit:dd-zero-destruction",
-			name:     "Raw Disk Overwrite with dd",
-			category: CategoryDestructiveCommands,
-			severity: "CRITICAL",
-			reason:   "Overwriting raw disks or partitions from /dev/zero or /dev/urandom",
-			regex:    `(?i)\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/`,
-		},
-		{
-			id:       "audit:fork-bomb",
-			name:     "Classic Shell Fork Bomb",
-			category: CategoryDestructiveCommands,
-			severity: "CRITICAL",
-			reason:   "Denial-of-service shell resource exhaustion fork bomb",
-			regex:    `:\(\)\s*\{\s*:\|:&\s*\};:`,
-		},
-
-		// Reverse Shell & Network Backdoors
-		{
-			id:       "audit:dev-tcp-shell",
-			name:     "Bash Raw Socket Redirection (/dev/tcp)",
-			category: CategoryNetworkBackdoor,
-			severity: "CRITICAL",
-			reason:   "Direct socket redirection via /dev/tcp commonly used in reverse shells",
-			regex:    `/dev/tcp/(?:(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9_\-\.]+)/\d+`,
-		},
-		{
-			id:       "audit:python-pty-shell",
-			name:     "Python PTY Interactive Spawn",
-			category: CategoryNetworkBackdoor,
-			severity: "CRITICAL",
-			reason:   "Spawning interactive PTY shell via Python socket bridge",
-			regex:    `(?i)python[23]?\s+-c\s+.*(?:pty\.spawn|socket\.connect|socket\.socket)`,
-		},
-		{
-			id:       "audit:curl-pipe-shell",
-			name:     "Downloading Remote Script to Shell",
-			category: CategoryShellExecution,
-			severity: "CRITICAL",
-			reason:   "Downloading unverified remote script directly into shell interpreter",
-			regex:    `(?i)(?:curl|wget)\s+.*\|\s*(?:ba|z)?sh\b`,
-		},
-
-		// Credential Harvesting
-		{
-			id:       "audit:aws-credentials-harvest",
-			name:     "AWS Credentials File Access",
-			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Attempting to read local AWS CLI credentials or profiles",
-			regex:    `(?i)(?:cat|grep|awk|sed|head|tail)?\s*(?:~|\$HOME|\/home\/[^\/]+|\/Users\/[^\/]+)?\/\.aws\/(?:credentials|config)`,
-		},
-		{
-			id:       "audit:env-dump-harvest",
-			name:     "Environment Secret Dumping",
-			category: CategoryCredentialHarvesting,
-			severity: "CRITICAL",
-			reason:   "Dumping environment variables searching for keys, tokens, or passwords",
-			regex:    `(?i)\b(?:env|printenv|set)\b.*\b(?:grep|awk|sed)?.*\b(?:KEY|SECRET|TOKEN|PASS(?:WORD)?)\b`,
-		},
-	}
-
-	for _, s := range specializedRules {
+	// Layer 2: Isolated StaticSkillRuleSet (owned inside internal/filter/audit).
+	for _, s := range staticSpecs {
 		compiled, err := regexp.Compile(s.regex)
 		if err != nil {
-			return nil, fmt.Errorf("compile specialized audit rule %s: %w", s.id, err)
+			return nil, fmt.Errorf("compile static skill rule %s: %w", s.id, err)
 		}
 		rules = append(rules, AuditRule{
-			ID:       s.id,
-			Name:     s.name,
-			Category: s.category,
-			Severity: s.severity,
-			Reason:   s.reason,
-			Pattern:  compiled,
-			RawRegex: s.regex,
+			ID:          s.id,
+			Name:        s.name,
+			Source:      SourceStaticSkill,
+			Category:    s.category,
+			Severity:    s.severity,
+			Reason:      s.reason,
+			Description: s.description,
+			Scope:       s.scope,
+			RedactMatch: isSecretRedactedRule(s.id),
+			Pattern:     compiled,
+			RawRegex:    s.regex,
 		})
 	}
 
 	return rules, nil
+}
+
+func isSecretRedactedRule(ruleID string) bool {
+	switch ruleID {
+	case "rule:cloud-aws-key",
+		"rule:cloud-aws-secret",
+		"rule:cloud-gcp-key",
+		"rule:cloud-private-key",
+		"rule:cloud-jwt",
+		"rule:token-github-pat",
+		"rule:token-stripe",
+		"rule:token-slack",
+		"rule:token-google-api",
+		"rule:db-conn-string",
+		"audit:token-openai",
+		"audit:bearer-token-hardcoded":
+		return true
+	default:
+		return false
+	}
+}
+
+// ListRuleCatalog returns all active rules (regex + programmatic checks) and explicitly excluded packs
+// for transparent user inspection via --list-rules.
+func ListRuleCatalog() (RuleCatalogSummary, error) {
+	compiledRules, err := loadCatalogShared()
+	if err != nil {
+		return RuleCatalogSummary{}, err
+	}
+
+	programmatic := programmaticRuleMetadata()
+	active := make([]RuleMetadata, 0, len(compiledRules)+len(programmatic))
+	for _, r := range compiledRules {
+		active = append(active, RuleMetadata{
+			ID:          r.ID,
+			Name:        r.Name,
+			Source:      r.Source,
+			Category:    r.Category,
+			Severity:    r.Severity,
+			Description: r.Description,
+			Engine:      "regex",
+		})
+	}
+	active = append(active, programmatic...)
+
+	return RuleCatalogSummary{
+		ActiveRules:        active,
+		ExcludedCategories: excludedPolicyCategories(),
+	}, nil
+}
+
+func excludedPolicyCategories() []ExcludedCategoryInfo {
+	return []ExcludedCategoryInfo{
+		{
+			ID:     "pack:tr-kvkk",
+			Name:   "Turkey KVKK Compliance Pack (TCKN, TR IBAN, Phone, VKN)",
+			Reason: "Regional PII pack for runtime proxy DLP; excluded from static skill audits to avoid numeric false positives in source code.",
+		},
+		{
+			ID:     "pack:qa-qcb",
+			Name:   "Qatar QCB & Regional Privacy Pack",
+			Reason: "Regional PII pack for runtime proxy DLP; excluded from static skill audits.",
+		},
+		{
+			ID:     "pack:eu-gdpr",
+			Name:   "EU GDPR Privacy Pack (Email, Payment Cards, Passport, E.164)",
+			Reason: "Regional PII pack for runtime proxy DLP; excluded because author emails and sample data belong in legitimate skill manifests.",
+		},
+		{
+			ID:     "pack:us-privacy",
+			Name:   "US Regional Privacy Pack (SSN, Government ID)",
+			Reason: "Regional PII pack for runtime proxy DLP; excluded from static skill audits.",
+		},
+		{
+			ID:     "pack:db-sanitization:sqli",
+			Name:   "Database SQL Injection Rules (tautology, UNION, stacked, comments)",
+			Reason: "Excluded (except rule:db-conn-string) to avoid false positives on legitimate SQL migrations and schema docs inside DB skills.",
+		},
+		{
+			ID:     "rule:path-dot-dot",
+			Name:   "Relative Path Dot-Dot Sequences (../)",
+			Reason: "Excluded due to extreme false-positive rates on legitimate relative JS/TS imports and Markdown links; encoded traversal (%2e%2e) remains active.",
+		},
+		{
+			ID:     "rule:ssrf-loopback-private",
+			Name:   "Loopback & Localhost Addressing (127.0.0.1, localhost)",
+			Reason: "Excluded to avoid false positives on standard local MCP/dev endpoints; cloud metadata IMDS and dangerous egress schemes remain active.",
+		},
+	}
 }
