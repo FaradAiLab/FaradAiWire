@@ -162,7 +162,7 @@ export const ApiKeysTab: React.FC = () => {
   )
   const adminRotateCmd = allowStdio
     ? 'faradaiwire token --rotate'
-    : 'docker exec -it <container_name> faradaiwire token --rotate'
+    : 'docker exec <container_name> faradaiwire token --rotate'
 
   // The unmasked token of the newly created key (fallback gracefully)
   const resolvedCreatedToken = useMemo(() => {

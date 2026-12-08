@@ -32,7 +32,7 @@ Over 95% of developer MCP tools (e.g. filesystem access, git, sqlite, local scri
 ---
 
 ### Can I run FaradAiWire in containerized environments?
-Yes. Deploy with `deploy/docker/docker-compose.yml` (`FARADAI_WIRE_ALLOW_STDIO=false`, which fronts Remote SSE / Streamable HTTP MCP upstreams and disables local `stdio` subprocesses) and bind listeners with `faradaiwire run --host 0.0.0.0`. Recover your Bootstrap Master Key via `docker exec -it faradaiwire faradaiwire token`.
+Yes. Deploy with `deploy/docker/docker-compose.yml` (`FARADAI_WIRE_ALLOW_STDIO=false`, which fronts Remote SSE / Streamable HTTP MCP upstreams and disables local `stdio` subprocesses) and bind listeners with `faradaiwire run --host 0.0.0.0`. Recover your Bootstrap Master Key via `docker exec faradaiwire faradaiwire token`.
 
 ---
 

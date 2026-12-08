@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react'
+import React, { useState, useCallback, useEffect, useRef } from 'react'
 import { Lock, KeyRound, Eye, EyeOff, Terminal, Copy, Check, AlertTriangle, Shield } from 'lucide-react'
 import { api, ProbeError } from '../api'
 import { Button } from './ui/Button'
@@ -8,16 +8,26 @@ export interface AuthGateModalProps {
   onAuthenticated: () => void
 }
 
-const DOCKER_TOKEN_RECOVERY_CMD = 'docker exec -it <container_name> faradaiwire token'
-const LOCAL_TOKEN_RECOVERY_CMD = 'faradaiwire token'
-
 export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenticated }) => {
   const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [retryAfterSec, setRetryAfterSec] = useState<number>(0)
-  const [copiedCmd, setCopiedCmd] = useState<'docker' | 'local' | null>(null)
+  const [envMode, setEnvMode] = useState<'docker' | 'local'>('docker')
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => clearCopyTimer()
+  }, [clearCopyTimer])
 
   useEffect(() => {
     if (retryAfterSec <= 0) return
@@ -26,6 +36,15 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
     }, 1000)
     return () => window.clearInterval(timer)
   }, [retryAfterSec])
+
+  const rawPort = typeof window !== 'undefined' ? window.location.port : ''
+  const parsedPort = /^\d{1,5}$/.test(rawPort) ? Number(rawPort) : 0
+  const customPort = parsedPort >= 1 && parsedPort <= 65535 && parsedPort !== 19415 ? String(parsedPort) : ''
+  const dockerCmd = customPort
+    ? `docker exec faradaiwire faradaiwire token --port ${customPort}`
+    : 'docker exec faradaiwire faradaiwire token'
+  const localCmd = 'faradaiwire token'
+  const activeCmd = envMode === 'docker' ? dockerCmd : localCmd
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -53,13 +72,42 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
     }
   }
 
-  const handleCopyCmd = useCallback((cmd: string, kind: 'docker' | 'local') => {
-    navigator.clipboard?.writeText(cmd)
-    setCopiedCmd(kind)
-    setTimeout(() => setCopiedCmd(null), 1800)
-  }, [])
-
-  const browserPort = typeof window !== 'undefined' ? window.location.port : ''
+  const handleCopyCmd = useCallback(async () => {
+    let ok = false
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(activeCmd)
+        ok = true
+      } catch {
+        ok = false
+      }
+    }
+    if (!ok && typeof document !== 'undefined') {
+      try {
+        const textarea = document.createElement('textarea')
+        textarea.value = activeCmd
+        textarea.setAttribute('readonly', '')
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        ok = document.execCommand('copy')
+        document.body.removeChild(textarea)
+      } catch {
+        ok = false
+      }
+    }
+    if (!ok) {
+      setCopied(false)
+      return
+    }
+    clearCopyTimer()
+    setCopied(true)
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false)
+      copyTimerRef.current = null
+    }, 1800)
+  }, [activeCmd, clearCopyTimer])
 
   if (!isOpen) return null
 
@@ -70,7 +118,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
       aria-modal="true"
       aria-labelledby="auth-gate-title"
     >
-      <div className="w-full max-w-md p-6 rounded-2xl bg-surface border border-subtle shadow-2xl space-y-5">
+      <div className="w-full max-w-lg p-6 rounded-2xl bg-surface border border-subtle shadow-2xl space-y-5">
         <div className="flex items-start gap-3 pb-3 border-b border-subtle">
           <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0 text-cyan-400">
             <Shield className="w-5 h-5" />
@@ -86,6 +134,93 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
           </div>
         </div>
 
+        {/* Step 1: Prominent Bootstrap Master Key Recovery */}
+        <div className="p-4 rounded-xl bg-cyan-500/5 border border-cyan-500/30 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <span className="w-5 h-5 rounded-full bg-cyan-500/20 border border-cyan-500/40 text-cyan-400 text-[11px] font-bold font-mono flex items-center justify-center shrink-0">
+                1
+              </span>
+              <span className="text-xs font-bold text-primary font-mono flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+                Get your Bootstrap Master Key
+              </span>
+            </div>
+
+            <div
+              className="inline-flex rounded-lg bg-canvas border border-subtle p-0.5 text-[11px] font-mono"
+              role="tablist"
+              aria-label="Deployment environment"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={envMode === 'docker'}
+                onClick={() => {
+                  clearCopyTimer()
+                  setEnvMode('docker')
+                  setCopied(false)
+                }}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  envMode === 'docker'
+                    ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                    : 'text-muted hover:text-primary'
+                }`}
+              >
+                Docker
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={envMode === 'local'}
+                onClick={() => {
+                  clearCopyTimer()
+                  setEnvMode('local')
+                  setCopied(false)
+                }}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  envMode === 'local'
+                    ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                    : 'text-muted hover:text-primary'
+                }`}
+              >
+                Local CLI
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-[#0F172A] border border-[#1E293B] rounded-lg p-2.5 flex items-center gap-2">
+            <code className="flex-1 text-xs font-mono text-cyan-300 overflow-x-auto whitespace-nowrap select-all">
+              {activeCmd}
+            </code>
+            <button
+              type="button"
+              onClick={handleCopyCmd}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 text-[11px] font-mono font-semibold shrink-0 transition-colors"
+              aria-label="Copy token command"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Copied!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {envMode === 'docker' && (
+            <p className="text-[11px] text-muted leading-relaxed">
+              Using a custom container name? Replace <code className="text-primary font-mono">faradaiwire</code> with your container name from <code className="text-primary font-mono">docker ps</code>.
+            </p>
+          )}
+        </div>
+
+        {/* Step 2: Paste Key or Use Magic Link */}
         <form onSubmit={handleSubmit} className="space-y-4">
           {(error || retryAfterSec > 0) && (
             <div
@@ -107,8 +242,11 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
           )}
 
           <div>
-            <label htmlFor="admin-bootstrap-token" className="block text-xs font-semibold text-primary mb-1.5 font-mono">
-              Admin API Key (faw_live_...)
+            <label htmlFor="admin-bootstrap-token" className="flex items-center gap-2 text-xs font-semibold text-primary mb-2 font-mono">
+              <span className="w-5 h-5 rounded-full bg-surface-elevated border border-subtle text-primary text-[11px] font-bold flex items-center justify-center shrink-0">
+                2
+              </span>
+              <span>Paste the key below (or open the Magic Link)</span>
             </label>
             <div className="relative">
               <KeyRound className="w-4 h-4 text-muted absolute left-3 top-2.5" />
@@ -145,50 +283,6 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
             {submitting ? 'Verifying Key...' : 'Unlock Admin Console'}
           </Button>
         </form>
-
-        {/* Zero-Bleed Token Recovery Hint */}
-        <div className="p-3.5 rounded-xl bg-canvas border border-subtle space-y-2.5 text-[11px]">
-          <div className="flex items-center gap-1.5 font-semibold text-primary font-mono">
-            <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Lost your token? Recover API Key &amp; Magic Link:</span>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="text-[10px] text-muted font-mono uppercase tracking-wider">Docker / Container</div>
-            <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-[#0F172A] border border-[#1E293B] font-mono text-cyan-300">
-              <code className="truncate">{DOCKER_TOKEN_RECOVERY_CMD}</code>
-              <button
-                type="button"
-                onClick={() => handleCopyCmd(DOCKER_TOKEN_RECOVERY_CMD, 'docker')}
-                className="p-1 text-slate-400 hover:text-white shrink-0"
-                title="Copy Docker token recovery command"
-              >
-                {copiedCmd === 'docker' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-            {browserPort && browserPort !== '19415' && (
-              <p className="text-[10px] text-muted leading-relaxed">
-                Mapped to host port <code className="text-primary font-mono">{browserPort}</code>? Add{' '}
-                <code className="text-primary font-mono">--port {browserPort}</code> for a matching Magic Link.
-              </p>
-            )}
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="text-[10px] text-muted font-mono uppercase tracking-wider">Local Host / CLI</div>
-            <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-[#0F172A] border border-[#1E293B] font-mono text-cyan-300">
-              <code className="truncate">{LOCAL_TOKEN_RECOVERY_CMD}</code>
-              <button
-                type="button"
-                onClick={() => handleCopyCmd(LOCAL_TOKEN_RECOVERY_CMD, 'local')}
-                className="p-1 text-slate-400 hover:text-white shrink-0"
-                title="Copy CLI token recovery command"
-              >
-                {copiedCmd === 'local' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   )

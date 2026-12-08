@@ -43,6 +43,13 @@ func statusTag(enabled bool) string {
 
 // printStartupBanner renders a developer-friendly status summary and contextual AI Guard hints.
 func printStartupBanner(cfg *config.Config, out io.Writer) {
+	printStartupBannerWithRuntime(cfg, out, nil, nil)
+}
+
+// printStartupBannerWithRuntime renders the startup banner using already-initialized runtime stores
+// when available so it never opens conflicting DuckDB read_only connections or misses freshly
+// provisioned bootstrap keys.
+func printStartupBannerWithRuntime(cfg *config.Config, out io.Writer, ks auth.KeyStore, catalog guard.CatalogStore) {
 	adminScheme := "http"
 	if cfg != nil && cfg.AdminTLS.Enabled {
 		adminScheme = "https"
@@ -54,17 +61,27 @@ func printStartupBanner(cfg *config.Config, out io.Writer) {
 	fmt.Fprintf(out, "\nFaradAiWire v%s\n", strings.TrimPrefix(version, "v"))
 	fmt.Fprintf(out, "├── Ingress Proxy   : http://%s (%s)\n", net.JoinHostPort(cfg.GetListenHost(), strconv.Itoa(cfg.GetListenPort())), transportDesc)
 	fmt.Fprintf(out, "├── Admin Console   : %s://%s\n", adminScheme, net.JoinHostPort(cfg.GetAdminHost(), strconv.Itoa(cfg.GetAdminPort())))
-	if adminKeyPrefix := lookupBannerAdminKeyPrefix(cfg); adminKeyPrefix != "" || (cfg != nil && !cfg.IsStdioAllowed()) {
-		containerized := cfg != nil && !cfg.IsStdioAllowed()
-		recoverCmd := auth.TokenRecoveryCommand(containerized)
-		portNote := ""
-		if containerized {
-			portNote = " (" + auth.TokenRecoveryPortHint(cfg.GetAdminPort()) + ")"
-		}
-		if adminKeyPrefix != "" {
-			fmt.Fprintf(out, "├── Bootstrap Key   : %s (recover full key & Magic Link: %s)%s\n", adminKeyPrefix, recoverCmd, portNote)
+	if cfg == nil || !cfg.AdminDisabled {
+		adminKeyPrefix := ""
+		if ks != nil {
+			if adminMeta := findActiveAdminKey(ks); adminMeta != nil && adminMeta.RawKey != "" {
+				adminKeyPrefix = auth.MaskTokenPrefix(adminMeta.RawKey)
+			}
 		} else {
-			fmt.Fprintf(out, "├── Bootstrap Key   : recover full key & Magic Link via '%s'%s\n", recoverCmd, portNote)
+			adminKeyPrefix = lookupBannerAdminKeyPrefix(cfg)
+		}
+		if adminKeyPrefix != "" || (cfg != nil && !cfg.IsStdioAllowed()) {
+			containerized := cfg != nil && !cfg.IsStdioAllowed()
+			recoverCmd := auth.TokenRecoveryCommand(containerized)
+			portNote := ""
+			if containerized {
+				portNote = " (" + auth.TokenRecoveryPortHint(cfg.GetAdminPort()) + ")"
+			}
+			if adminKeyPrefix != "" {
+				fmt.Fprintf(out, "├── Bootstrap Key   : %s (recover full key & Magic Link: %s)%s\n", adminKeyPrefix, recoverCmd, portNote)
+			} else {
+				fmt.Fprintf(out, "├── Bootstrap Key   : recover full key & Magic Link via '%s'%s\n", recoverCmd, portNote)
+			}
 		}
 	}
 	fmt.Fprintln(out, "└── Security Engine :")
@@ -97,15 +114,28 @@ func printStartupBanner(cfg *config.Config, out io.Writer) {
 	)
 
 	// Check local DuckDB Model Catalog (GUARD-001 / DEC-01)
-	dbPath := cfg.GetTelemetryDBPath()
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer dbCancel()
-	models, _ := fetchModelsFromDuckDBReadOnly(dbCtx, dbPath)
 	var activeGuardModel *guard.Model
-	for _, m := range models {
-		if m.IsActive {
-			activeGuardModel = m
-			break
+	if catalog != nil {
+		if active, err := catalog.GetActive(dbCtx); err == nil {
+			activeGuardModel = active
+		} else if models, listErr := catalog.List(dbCtx); listErr == nil {
+			for _, m := range models {
+				if m != nil && m.IsActive {
+					activeGuardModel = m
+					break
+				}
+			}
+		}
+	} else {
+		dbPath := cfg.GetTelemetryDBPath()
+		models, _ := fetchModelsFromDuckDBReadOnly(dbCtx, dbPath)
+		for _, m := range models {
+			if m.IsActive {
+				activeGuardModel = m
+				break
+			}
 		}
 	}
 

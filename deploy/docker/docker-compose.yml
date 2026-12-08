@@ -1,3 +1,8 @@
+# FaradAiWire Containerized Security Gateway
+# Start:           docker compose -f deploy/docker/docker-compose.yml up -d --build
+# Get Admin Key:   docker exec faradaiwire faradaiwire token
+# Custom port:     docker exec faradaiwire faradaiwire token --port <host_port>
+
 services:
   faradaiwire:
     build:
@@ -8,8 +13,8 @@ services:
     restart: unless-stopped
     ports:
       # Bind to 127.0.0.1 by default; change to "19410:19410" / "19415:19415" behind TLS for remote access.
-      - "127.0.0.1:19410:19410"
-      - "127.0.0.1:19415:19415"
+      - "127.0.0.1:19420:19410"
+      - "127.0.0.1:19425:19415"
     environment:
       FARADAI_WIRE_HOME: /data
       FARADAI_WIRE_HOST: 0.0.0.0
@@ -24,13 +29,7 @@ services:
     volumes:
       - faradaiwire_data:/data
     healthcheck:
-      test:
-        [
-          "CMD",
-          "bash",
-          "-c",
-          "exec 3<>/dev/tcp/127.0.0.1/19410 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
-        ]
+      test: [ "CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/19410 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3" ]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -40,7 +39,7 @@ services:
   faradai-guard:
     image: ghcr.io/faradailab/farad-ai-guard:qwen3guard
     container_name: faradai-guard
-    profiles: ["guard"]
+    profiles: [ "guard" ]
     restart: unless-stopped
 
 volumes:

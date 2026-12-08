@@ -779,7 +779,7 @@ func MaskTokenPrefix(rawToken string) string {
 // without exposing raw secrets in startup logs or banners.
 func TokenRecoveryCommand(containerized bool) string {
 	if containerized {
-		return "docker exec -it <container_name> faradaiwire token"
+		return "docker exec <container_name> faradaiwire token"
 	}
 	return "faradaiwire token"
 }

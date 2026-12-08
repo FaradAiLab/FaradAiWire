@@ -910,7 +910,7 @@ paths:
   /admin/auth/session:
     post:
       summary: Create Admin Session Cookie
-      description: Exchanges a valid Admin Bearer key (`faw_admin_...`) for an `HttpOnly`, `SameSite=Strict` `faw_admin_session` cookie. Subject to brute-force IP lockout (`429 TOO_MANY_ATTEMPTS` with `Retry-After`).
+      description: Exchanges a valid Admin Bearer key (`faw_live_...`) for an `HttpOnly`, `SameSite=Lax` `faw_admin_session` cookie. Subject to brute-force IP lockout (`429 TOO_MANY_ATTEMPTS` with `Retry-After`).
       requestBody:
         required: true
         content:
@@ -1624,7 +1624,7 @@ components:
       type: apiKey
       in: cookie
       name: faw_admin_session
-      description: HttpOnly SameSite=Strict session cookie minted by `POST /admin/auth/session` for Admin Web Console access.
+      description: HttpOnly SameSite=Lax session cookie minted by `POST /admin/auth/session` for Admin Web Console access.
 
   schemas:
     DashboardStatusResponse:

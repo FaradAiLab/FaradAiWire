@@ -129,7 +129,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 1. **Get the admin key and Magic Link.** On first start a `faw_live_...` Admin Bootstrap Key is generated (only its masked prefix appears in logs):
 
    ```bash
-   docker exec -it faradaiwire faradaiwire token
+   docker exec faradaiwire faradaiwire token
    ```
 
    Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...`) or paste the key into the Web Console unlock dialog. If you mapped a different host port (e.g. `-p 19425:19415`), add `--port 19425`. Rotate with `faradaiwire token --rotate`.

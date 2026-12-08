@@ -78,6 +78,15 @@ irm https://raw.githubusercontent.com/FaradAiLab/FaradAiWire/main/install.ps1 | 
 faradaiwire run
 ```
 
+### 🐳 Docker (Containerized Security Gateway)
+```bash
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+
+# Retrieve your Bootstrap Master Key & Magic Link:
+docker exec faradaiwire faradaiwire token
+```
+*If you map a custom host port for the Admin Console (e.g. `19425:19415`), pass `--port 19425` so the Magic Link matches your host port. See [deploy/docker/README.md](deploy/docker/README.md) for the full containerized setup guide.*
+
 ### 🛠️ Build from Source (Go 1.25+)
 ```bash
 git clone https://github.com/FaradAiLab/FaradAiWire.git

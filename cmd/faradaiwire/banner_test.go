@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/auth"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/gateway"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 )
 
 func TestPrintStartupBanner_Standby(t *testing.T) {
@@ -113,7 +117,7 @@ func TestPrintStartupBanner_ZeroBleedTokenMasking(t *testing.T) {
 	if !strings.Contains(out, auth.MaskTokenPrefix(rawKey)) {
 		t.Errorf("expected masked token prefix %q in banner:\n%s", auth.MaskTokenPrefix(rawKey), out)
 	}
-	if !strings.Contains(out, "docker exec -it <container_name> faradaiwire token") {
+	if !strings.Contains(out, "docker exec <container_name> faradaiwire token") {
 		t.Errorf("expected containerized recovery CLI hint in banner:\n%s", out)
 	}
 	if !strings.Contains(out, "--port <host_port>") {
@@ -330,5 +334,207 @@ func TestBannerAndToken_NilSafetyAndHostValidation(t *testing.T) {
 	errOut.Reset()
 	if code := runCLI([]string{"token", "--host", "https://example.com"}, strings.NewReader(""), &out, &errOut); code != 1 {
 		t.Fatalf("expected exit 1 for malformed --host, got %d", code)
+	}
+}
+
+type stubBannerCatalogStore struct {
+	models    []*guard.Model
+	active    *guard.Model
+	listCalls int
+}
+
+func (s *stubBannerCatalogStore) Migrate(context.Context) error { return nil }
+func (s *stubBannerCatalogStore) Seed(context.Context) error    { return nil }
+func (s *stubBannerCatalogStore) List(context.Context) ([]*guard.Model, error) {
+	s.listCalls++
+	return s.models, nil
+}
+func (s *stubBannerCatalogStore) Get(context.Context, string) (*guard.Model, error)   { return nil, nil }
+func (s *stubBannerCatalogStore) UpdateStatus(context.Context, string, guard.InstallStatus) error {
+	return nil
+}
+func (s *stubBannerCatalogStore) UpdatePolicy(context.Context, string, guard.ThreatAction, string) error {
+	return nil
+}
+func (s *stubBannerCatalogStore) UpdateConnection(context.Context, string, string, string) error {
+	return nil
+}
+func (s *stubBannerCatalogStore) UpdateContextWindow(context.Context, string, int) error {
+	return nil
+}
+func (s *stubBannerCatalogStore) SetActive(context.Context, string, bool) error { return nil }
+func (s *stubBannerCatalogStore) GetActive(context.Context) (*guard.Model, error) {
+	return s.active, nil
+}
+func (s *stubBannerCatalogStore) Close() error { return nil }
+
+func TestPrintStartupBannerWithRuntime_RuntimeStoresAndAdminDisabled(t *testing.T) {
+	t.Run("uses injected memory keystore without leaking raw key", func(t *testing.T) {
+		ks := auth.NewMemoryKeyStore()
+		rawKey, _, err := ks.GenerateKey("bootstrap-admin", auth.DefaultAdminRole, "*")
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+
+		cfg := &config.Config{
+			ListenHost: "127.0.0.1",
+			ListenPort: 19410,
+			AdminHost:  "127.0.0.1",
+			AdminPort:  19415,
+		}
+		var buf bytes.Buffer
+		printStartupBannerWithRuntime(cfg, &buf, ks, nil)
+		out := buf.String()
+
+		if strings.Contains(out, rawKey) {
+			t.Fatalf("CRITICAL: banner leaked raw secret key:\n%s", out)
+		}
+		if !strings.Contains(out, auth.MaskTokenPrefix(rawKey)) {
+			t.Fatalf("expected masked token prefix %q in banner:\n%s", auth.MaskTokenPrefix(rawKey), out)
+		}
+	})
+
+	t.Run("omits Bootstrap Key when AdminDisabled is true", func(t *testing.T) {
+		ks := auth.NewMemoryKeyStore()
+		if _, _, err := ks.GenerateKey("bootstrap-admin", auth.DefaultAdminRole, "*"); err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+		allowStdio := false
+		cfg := &config.Config{
+			AllowStdio:    &allowStdio,
+			AdminDisabled: true,
+			ListenHost:    "0.0.0.0",
+			ListenPort:    19410,
+			AdminHost:     "0.0.0.0",
+			AdminPort:     19415,
+		}
+		var buf bytes.Buffer
+		printStartupBannerWithRuntime(cfg, &buf, ks, nil)
+		if strings.Contains(buf.String(), "Bootstrap Key") {
+			t.Fatalf("expected Bootstrap Key line to be omitted when AdminDisabled=true, got:\n%s", buf.String())
+		}
+	})
+
+	t.Run("reads active guard model from injected CatalogStore without disk DuckDB", func(t *testing.T) {
+		activeModel := &guard.Model{
+			ID:                "qwen3guard-0.6b",
+			Name:              "Qwen3Guard-0.6B",
+			BenchmarkAccuracy: 0.942,
+			IsActive:          true,
+		}
+		catalog := &stubBannerCatalogStore{
+			models: []*guard.Model{activeModel},
+			active: activeModel,
+		}
+		cfg := &config.Config{
+			ListenHost: "127.0.0.1",
+			ListenPort: 19410,
+			AdminHost:  "127.0.0.1",
+			AdminPort:  19415,
+			Telemetry: config.TelemetryConfig{
+				DBPath: filepath.Join(t.TempDir(), "does-not-exist-dir"),
+			},
+		}
+		cfg.Filters.Guard.Enabled = true
+
+		var buf bytes.Buffer
+		printStartupBannerWithRuntime(cfg, &buf, nil, catalog)
+		out := buf.String()
+
+		if !strings.Contains(out, "[ACTIVE - NEURAL] (Qwen3Guard-0.6B, 94.2%)") {
+			t.Fatalf("expected active neural guard from CatalogStore in banner, got:\n%s", out)
+		}
+	})
+
+	t.Run("does not scan CatalogStore.List when GetActive returns nil without error", func(t *testing.T) {
+		catalog := &stubBannerCatalogStore{
+			models: []*guard.Model{{ID: "qwen3guard-0.6b", Name: "Qwen3Guard-0.6B", IsActive: false}},
+			active: nil,
+		}
+		cfg := &config.Config{
+			ListenHost: "127.0.0.1",
+			ListenPort: 19410,
+			AdminHost:  "127.0.0.1",
+			AdminPort:  19415,
+		}
+		cfg.Filters.Guard.Enabled = true
+
+		var buf bytes.Buffer
+		printStartupBannerWithRuntime(cfg, &buf, nil, catalog)
+
+		if catalog.listCalls != 0 {
+			t.Fatalf("expected CatalogStore.List not to be called when GetActive succeeds with nil, got %d calls", catalog.listCalls)
+		}
+		if !strings.Contains(buf.String(), "[STANDBY - REGEX]") {
+			t.Fatalf("expected standby status when no model is active, got:\n%s", buf.String())
+		}
+	})
+}
+
+func TestPrintStartupBannerWithRuntime_RealServerOpenDuckDBAndFreshBootstrapKey(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("FARADAI_WIRE_HOME", tempHome)
+
+	allowStdio := false
+	dbPath := filepath.Join(tempHome, "wire.duckdb")
+	cfg := &config.Config{
+		AllowStdio: &allowStdio,
+		Mode:       "sse",
+		ListenHost: "127.0.0.1",
+		ListenPort: 19488,
+		AdminHost:  "127.0.0.1",
+		AdminPort:  19489,
+		Telemetry: config.TelemetryConfig{
+			DBPath: dbPath,
+		},
+	}
+	cfg.Filters.Guard.Enabled = true
+
+	server, err := gateway.NewServer(cfg, nil)
+	if err != nil {
+		t.Fatalf("gateway.NewServer failed: %v", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	models, err := server.GuardCatalog().List(ctx)
+	if err != nil {
+		t.Fatalf("GuardCatalog.List failed: %v", err)
+	}
+	if len(models) == 0 {
+		t.Fatal("expected seeded guard models in real GuardCatalog")
+	}
+	if err := server.GuardCatalog().SetActive(ctx, models[0].ID, true); err != nil {
+		t.Fatalf("GuardCatalog.SetActive(%q) failed: %v", models[0].ID, err)
+	}
+
+	var buf bytes.Buffer
+	printStartupBannerWithRuntime(cfg, &buf, server.KeyStore(), server.GuardCatalog())
+	out := buf.String()
+
+	adminMeta := findActiveAdminKey(server.KeyStore())
+	if adminMeta == nil || adminMeta.RawKey == "" {
+		t.Fatal("expected freshly provisioned active Bootstrap Master Key on first boot")
+	}
+	if strings.Contains(out, adminMeta.RawKey) {
+		t.Fatalf("CRITICAL: banner leaked raw Bootstrap Master Key:\n%s", out)
+	}
+	if !strings.Contains(out, auth.MaskTokenPrefix(adminMeta.RawKey)) {
+		t.Fatalf("expected masked prefix %q in banner:\n%s", auth.MaskTokenPrefix(adminMeta.RawKey), out)
+	}
+	if !strings.Contains(out, "docker exec <container_name> faradaiwire token") {
+		t.Fatalf("expected pipe-safe docker exec hint in banner:\n%s", out)
+	}
+	if strings.Contains(out, "docker exec -it") {
+		t.Fatalf("unexpected -it flag in banner:\n%s", out)
+	}
+	if !strings.Contains(out, "[ACTIVE - NEURAL]") || !strings.Contains(out, models[0].Name) {
+		t.Fatalf("expected active neural guard %q while DuckDB RW pool is open, got:\n%s", models[0].Name, out)
 	}
 }

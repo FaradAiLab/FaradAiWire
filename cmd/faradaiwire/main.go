@@ -674,10 +674,6 @@ func runGatewayDaemon(opts runOptions) int {
 	default:
 	}
 
-	if isInteractiveTerminal() && !strings.EqualFold(strings.TrimSpace(cfg.Mode), "stdio") {
-		printStartupBanner(cfg, os.Stdout)
-	}
-
 	slog.Info("Starting FaradAiWire",
 		slog.String("host", cfg.GetListenHost()),
 		slog.Int("port", cfg.GetListenPort()),
@@ -703,6 +699,9 @@ func runGatewayDaemon(opts runOptions) int {
 	select {
 	case sig = <-sigCh:
 	default:
+		if isInteractiveTerminal() && !strings.EqualFold(strings.TrimSpace(cfg.Mode), "stdio") {
+			printStartupBannerWithRuntime(cfg, os.Stdout, server.KeyStore(), server.GuardCatalog())
+		}
 		serverCtx, serverCancel = context.WithCancel(context.Background())
 		defer serverCancel()
 

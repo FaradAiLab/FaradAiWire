@@ -39,5 +39,5 @@ faradaiwire token
 faradaiwire token --rotate --json
 
 # Generate a Magic Link for a mapped Docker port
-docker exec -it faradaiwire faradaiwire token --host localhost --port 29415
+docker exec faradaiwire faradaiwire token --host localhost --port 29415
 ```
