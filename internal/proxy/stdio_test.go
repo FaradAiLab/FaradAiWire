@@ -652,8 +652,16 @@ func TestStdioProxy_PerInstanceSessionID_AutoRestartAndNotifications(t *testing.
 	if len(capFilter.sessions) != 2 || capFilter.sessions[0] != sids[0] || capFilter.sessions[1] != sids[0] {
 		t.Fatalf("expected notification & request to share %q, got %v", sids[0], capFilter.sessions)
 	}
-	if capFilter.traces[1] != "stdio-meta-tr-9" {
-		t.Fatalf("expected params._meta trace 'stdio-meta-tr-9', got %q", capFilter.traces[1])
+	// Inbound lines are handled concurrently, so filter invocation order is not
+	// guaranteed; assert that one of the two calls carried the _meta trace.
+	foundTrace := false
+	for _, tr := range capFilter.traces {
+		if tr == "stdio-meta-tr-9" {
+			foundTrace = true
+		}
+	}
+	if !foundTrace {
+		t.Fatalf("expected params._meta trace 'stdio-meta-tr-9' in filter calls, got %q", capFilter.traces)
 	}
 }
 
