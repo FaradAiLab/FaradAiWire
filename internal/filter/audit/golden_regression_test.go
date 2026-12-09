@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -323,8 +324,8 @@ func TestGoldenRegression_EvasionAndFailClosed(t *testing.T) {
 
 	t.Run("permission-denied file triggers INCOMPLETE", func(t *testing.T) {
 		t.Parallel()
-		if os.Geteuid() == 0 {
-			t.Skip("skipping chmod 0000 permission test when running as root")
+		if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+			t.Skip("skipping chmod 0000 permission test as root or on Windows (chmod is not enforced)")
 		}
 		dir := t.TempDir()
 		locked := filepath.Join(dir, "locked.sh")

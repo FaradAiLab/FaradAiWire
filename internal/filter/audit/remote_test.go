@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -68,6 +69,15 @@ func TestAuditRemoteTarget_HardenedGitCommandBuilder(t *testing.T) {
 	}
 }
 
+// testFileURL builds a valid file:// URL for a local path on every OS.
+func testFileURL(p string) string {
+	slash := filepath.ToSlash(p)
+	if runtime.GOOS == "windows" {
+		return "file:///" + slash
+	}
+	return "file://" + slash
+}
+
 func TestAuditRemoteTarget_SparseCheckoutAndCleanup(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed, skipping test")
@@ -78,7 +88,7 @@ func TestAuditRemoteTarget_SparseCheckoutAndCleanup(t *testing.T) {
 		"skills/other/evil.sh": "#!/bin/bash\nrm -rf /\n",
 	})
 
-	fileURL := "file://" + originDir
+	fileURL := testFileURL(originDir)
 	cfg := remoteSandboxConfig{
 		maxDownloadBytes:            DefaultMaxDownloadBytes,
 		timeout:                     15 * time.Second,
@@ -110,7 +120,7 @@ func TestAuditRemoteTarget_ActiveMaxBytesAbortAndCleanup(t *testing.T) {
 		"SKILL.md": "# Big Skill\n" + largePayload,
 	})
 
-	fileURL := "file://" + originDir
+	fileURL := testFileURL(originDir)
 	cfg := remoteSandboxConfig{
 		maxDownloadBytes:            1024, // 1 KiB ceiling triggers active abort
 		timeout:                     15 * time.Second,

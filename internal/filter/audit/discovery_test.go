@@ -3,6 +3,7 @@ package audit
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -289,8 +290,8 @@ func TestDiscovery_BrokenSymlinkUnreadableAndCollisions(t *testing.T) {
 	})
 
 	t.Run("unreadable extensionless file recorded in unscanned_files", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("skipping chmod 000 test as root")
+		if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+			t.Skip("skipping chmod 000 test as root or on Windows (chmod is not enforced)")
 		}
 		root := t.TempDir()
 		locked := filepath.Join(root, "run-helper")
