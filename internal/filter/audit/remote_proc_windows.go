@@ -24,7 +24,7 @@ func prepareIsolatedCommand(cmd *exec.Cmd) *isolatedProcessControls {
 	if err == nil && job != 0 {
 		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-		if setErr := windows.SetInformationJobObject(
+		if _, setErr := windows.SetInformationJobObject(
 			job,
 			windows.JobObjectExtendedLimitInformation,
 			uintptr(unsafe.Pointer(&info)),
