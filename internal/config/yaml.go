@@ -23,15 +23,16 @@ type YAMLConfigProvider struct {
 }
 
 // NewYAMLConfigProvider creates a new YAMLConfigProvider for the given file path.
-// If filePath is empty, it attempts to discover ./config.yaml, then ~/.faradaiwire/config.yaml,
+// If filePath is empty, discovery follows ADR-0062 precedence:
+// ~/.faradaiwire/config.yaml (or $FARADAI_WIRE_HOME/config.yaml), then ./config.yaml,
 // or auto-initializes the default standalone configuration.
 func NewYAMLConfigProvider(filePath string) *YAMLConfigProvider {
 	defaultPath := filepath.Join(DefaultFaradAiWireDir(), "config.yaml")
 	if filePath == "" {
-		if _, err := os.Stat("config.yaml"); err == nil {
-			filePath = "config.yaml"
-		} else if _, err := os.Stat(defaultPath); err == nil {
+		if info, err := os.Stat(defaultPath); err == nil && !info.IsDir() {
 			filePath = defaultPath
+		} else if info, err := os.Stat("config.yaml"); err == nil && !info.IsDir() {
+			filePath = "config.yaml"
 		} else if createdPath, err := EnsureDefaultRuntimeConfig(); err == nil {
 			filePath = createdPath
 		} else {

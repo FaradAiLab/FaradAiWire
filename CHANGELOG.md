@@ -2,6 +2,19 @@
 
 All notable changes to FaradAiWire are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Behavior change — config discovery order for `faradaiwire run`:** when no `--config` is given, the daemon now prefers `~/.faradaiwire/config.yaml` (or `$FARADAI_WIRE_HOME/config.yaml`) over `./config.yaml`, matching every other CLI command and ADR-0062 (prevents an untrusted working-directory `config.yaml` from hijacking the daemon). If you rely on a project-local `./config.yaml` while also having a home config, pass `--config ./config.yaml` explicitly. A directory named `config.yaml` is ignored.
+- **`make run` / `make dev`** no longer create or force a repo-local `config.yaml`; set `CONFIG_FILE=./config.yaml` to opt in. `make lint` additionally runs `golangci-lint` when installed.
+
+### Fixed
+- **Hot-reload survives atomic saves and Kubernetes ConfigMap updates:** `ConfigWatcher` now watches the config file's parent directory instead of the file inode, so editor safe-writes (write temp + rename) and ConfigMap `..data` symlink swaps keep triggering reloads instead of silently stopping after the first change.
+- **MCP client identity store hardening:** a panicking backing-store lookup can no longer wedge a session forever (the in-flight marker is always released), waiters now honor their own request deadline, and cold-miss database reads are capped at 2 concurrent lookups across all sessions — excess lookups fail closed immediately and are not negative-cached.
+
+### Added
+- `SECURITY.md` (private vulnerability reporting via GitHub Security Advisories), `.editorconfig`, and `.golangci.yml`.
+
 ## [v0.1.8] - 2026-12-01
 
 ### Added

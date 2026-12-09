@@ -93,7 +93,7 @@ git clone https://github.com/FaradAiLab/FaradAiWire.git
 cd FaradAiWire
 make run
 ```
-*Initializes `config.yaml` if missing, compiles the binary with embedded DuckDB telemetry, and binds Ingress to `http://127.0.0.1:19410` and the Admin UI to `http://127.0.0.1:19415/admin/dashboard`.*
+*Auto-initializes `~/.faradaiwire/config.yaml` if missing (pass `CONFIG_FILE=./config.yaml` to override), compiles the binary with embedded DuckDB telemetry, and binds Ingress to `http://127.0.0.1:19410` and the Admin UI to `http://127.0.0.1:19415/admin/dashboard`.*
 
 For fast developer iterations without building the binary:
 ```bash
@@ -180,6 +180,8 @@ Scan downloaded AI agent skills, multi-skill packs, or remote Git repositories (
 ## 🤝 Community & Contributing
 
 Contributions are warmly welcomed! Please read our [Contributing Guide](.github/CONTRIBUTING.md) to get started.
+
+- **Security Disclosures:** Please report vulnerabilities privately via our [Security Policy](SECURITY.md) instead of opening a public issue.
 
 All contributions adhere to the **Developer Certificate of Origin (DCO)** via Git sign-off:
 ```bash

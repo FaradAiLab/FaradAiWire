@@ -67,14 +67,14 @@ By making a contribution to this project, I certify that:
 Key design invariants that every pull request must respect:
 1. **Open Core Purity:** Core must remain 100% offline-first, zero-egress, and free of proprietary licensing or cloud phone-home hooks. Enterprise-specific capabilities (such as centralized multi-tenant sync or corporate fleet policies) belong in separate enterprise extensions, never in Core.
 2. **Uniform Plugin Pipeline:** Use `pipeline.RegisterFilter(f SecurityFilter)` for all new filters.
-3. **Strict Port Segregation:** Port `8090` is exclusively for client agent ingress (`/sse`, `/message`, `/mcp`), while port `8095` is strictly for administrative endpoints and the web console.
+3. **Strict Port Segregation:** Port `19410` is exclusively for client agent ingress (`/sse`, `/message`, `/mcp`), while port `19415` is strictly for administrative endpoints and the web console.
 4. **Zero-I/O Hot Path:** Never execute blocking disk I/O (`os.Stat`, `os.ReadFile`) inside the request or DLP evaluation hot path.
 
 ---
 
 ## 🛠️ Local Development & Testing
 
-Prerequisites: **Go 1.23+** and **Node.js 20+** (for web dashboard changes).
+Prerequisites: **Go 1.25+** and **Node.js 20+** (for web dashboard changes).
 
 ```bash
 # Clone the repository

@@ -11,7 +11,7 @@ In an agentic workflow, dropping long-running Server-Sent Events (SSE) connectio
 
 ## How It Works
 
-1. **Filesystem Watchers:** When `hot_reload: true` is configured, FaradAiWire registers an `fsnotify` watcher (`ConfigWatcher`) on `config.yaml` (listening for `Write` and `Create` events).
+1. **Filesystem Watchers:** When `hot_reload: true` is configured, FaradAiWire registers an `fsnotify` watcher (`ConfigWatcher`) on the directory containing `config.yaml` (listening for `Write` and `Create` events on the config file). Watching the directory rather than the file keeps hot-reload working across editor atomic saves (write temp + rename) and Kubernetes ConfigMap updates (atomic `..data` symlink swap).
 2. **Debouncing:** Rapid editor save bursts are debounced (`500ms` cooldown between reloads) to avoid reading partially written files.
 3. **Atomic Pipeline Swap:**
    - The updated `config.yaml` is parsed, merged with the persisted DuckDB `system_settings` overlay, and compiled into a fresh pipeline.

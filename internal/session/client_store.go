@@ -3,6 +3,7 @@ package session
 import (
 	"container/list"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,20 @@ const (
 	defaultClientStoreNegativeTTL  = 5 * time.Minute
 	defaultClientLastSeenThreshold = time.Minute
 	defaultBackingLookupTimeout    = 2 * time.Second
+
+	// defaultBackingLookupConcurrency caps simultaneous cold-miss backing-store reads across ALL sessions.
+	// Singleflight only dedupes per session ID; without this cap N distinct unknown session IDs would fan out
+	// into N concurrent database reads on the request path and starve the small shared DuckDB pool.
+	defaultBackingLookupConcurrency = 2
+)
+
+var (
+	// errBackingLookupSaturated is returned (fail-closed, never negative-cached) when every cold-miss
+	// lookup slot is busy: saturation says nothing about whether the session exists.
+	errBackingLookupSaturated = errors.New("session client backing lookup saturated")
+
+	// errBackingLookupAborted is delivered to singleflight waiters when the leading lookup panicked.
+	errBackingLookupAborted = errors.New("session client backing lookup aborted")
 )
 
 // SessionClientRecord stores the self-asserted MCP Client Identity bound to one canonical MCP Session.
@@ -80,6 +95,16 @@ func WithClientStoreIdleTTL(ttl time.Duration) ClientStoreOption {
 	}
 }
 
+// WithClientStoreLookupConcurrency overrides the maximum number of simultaneous cold-miss backing-store
+// lookups (default 2). Lookups beyond the limit fail closed immediately instead of queueing.
+func WithClientStoreLookupConcurrency(n int) ClientStoreOption {
+	return func(s *SessionClientStore) {
+		if n > 0 {
+			s.lookupSem = make(chan struct{}, n)
+		}
+	}
+}
+
 // WithClientStoreClock overrides the time source (intended for deterministic tests).
 func WithClientStoreClock(now func() time.Time) ClientStoreOption {
 	return func(s *SessionClientStore) {
@@ -98,6 +123,7 @@ type SessionClientStore struct {
 	negCache     map[string]*negCacheEntry
 	negList      *list.List
 	inFlight     map[string]*clientLookupCall
+	lookupSem    chan struct{}
 	backingStore ClientInfoBackingStore
 	maxEntries   int
 	idleTTL      time.Duration
@@ -113,6 +139,7 @@ func NewSessionClientStore(opts ...ClientStoreOption) *SessionClientStore {
 		negCache:    make(map[string]*negCacheEntry),
 		negList:     list.New(),
 		inFlight:    make(map[string]*clientLookupCall),
+		lookupSem:   make(chan struct{}, defaultBackingLookupConcurrency),
 		maxEntries:  defaultClientStoreMaxEntries,
 		idleTTL:     defaultClientStoreIdleTTL,
 		negativeTTL: defaultClientStoreNegativeTTL,
@@ -244,32 +271,70 @@ func (s *SessionClientStore) touchEntry(sessionID string, now time.Time) {
 	}
 }
 
-// lookupColdMiss executes at most one concurrent backing-store query per sessionID using singleflight
-// deduplication and a bounded detached context so one caller cancellation does not abort waiters.
-func (s *SessionClientStore) lookupColdMiss(ctx context.Context, bs ClientInfoBackingStore, sessionID string) (SessionClientRecord, bool, error) {
-	s.mu.Lock()
-	if call, inflight := s.inFlight[sessionID]; inflight {
+// commitColdMissLocked stores the backing-store lookup result in s.entries or s.negCache.
+// Caller must hold s.mu.
+func (s *SessionClientStore) commitColdMissLocked(sessionID, agentName, ownerAPIKeyID string, enforceOwnership bool, rec SessionClientRecord, found bool) {
+	now := s.now()
+	if entry, ok := s.entries[sessionID]; ok && !s.isExpiredLocked(entry.lastSeen(), now) {
+		return
+	}
+	if !found || rec.ClientName == "" || s.isExpiredLocked(rec.LastSeen, now) {
+		s.recordNegativeLocked(sessionID, now)
+		return
+	}
+
+	recCopy := rec
+	if recCopy.SessionID == "" {
+		recCopy.SessionID = sessionID
+	}
+	if enforceOwnership && !clientOwnershipMatches(&recCopy, agentName, ownerAPIKeyID) {
+		// Cache without refreshing LastSeen and never evict legitimate entries for unauthorized probes.
+		if len(s.entries) < s.maxEntries {
+			s.putEntryLocked(recCopy, recCopy.LastSeen)
+		}
+		return
+	}
+	s.putEntryLocked(recCopy, now)
+}
+
+// runColdMissLookup performs the leader's backing-store read and unconditionally publishes the outcome:
+// on success, the cache entry is committed under the same lock that clears inFlight so concurrent callers
+// never see an empty-cache + empty-inFlight gap; the deferred cleanup also releases waiters on panics.
+//
+// Guarantees:
+//   - Waiters honor their own ctx: a waiter whose deadline expires returns ctx.Err() without waiting for the leader.
+//   - The in-flight marker is always released, even if the backing store panics (the panic still propagates to
+//     the leader's caller; waiters receive errBackingLookupAborted and treat it as a non-cached miss).
+//   - At most defaultBackingLookupConcurrency lookups run at once across all sessions; extra ones fail closed
+//     immediately (errBackingLookupSaturated) so the request path never queues behind the database.
+func (s *SessionClientStore) runColdMissLookup(ctx context.Context, bs ClientInfoBackingStore, sessionID, agentName, ownerAPIKeyID string, enforceOwnership bool, call *clientLookupCall) {
+	completed := false
+	defer func() {
+		if !completed {
+			call.err = errBackingLookupAborted
+		}
+		s.mu.Lock()
+		if completed && call.err == nil {
+			s.commitColdMissLocked(sessionID, agentName, ownerAPIKeyID, enforceOwnership, call.rec, call.found)
+		}
+		delete(s.inFlight, sessionID)
 		s.mu.Unlock()
-		<-call.done
-		return call.rec, call.found, call.err
-	}
-	call := &clientLookupCall{done: make(chan struct{})}
-	s.inFlight[sessionID] = call
-	s.mu.Unlock()
+		close(call.done)
+	}()
 
-	if ctx == nil {
-		ctx = context.Background()
+	select {
+	case s.lookupSem <- struct{}{}:
+		defer func() { <-s.lookupSem }()
+	default:
+		call.err = errBackingLookupSaturated
+		completed = true
+		return
 	}
+
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultBackingLookupTimeout)
+	defer cancel()
 	call.rec, call.found, call.err = bs.LookupSessionClientInfo(lookupCtx, sessionID)
-	cancel()
-
-	s.mu.Lock()
-	delete(s.inFlight, sessionID)
-	s.mu.Unlock()
-	close(call.done)
-
-	return call.rec, call.found, call.err
+	completed = true
 }
 
 // RecordOnce binds (clientName, clientVersion) to sessionID if no non-expired entry exists.
@@ -389,23 +454,46 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 		}
 		s.deleteNegLocked(sessionID)
 	}
-	bs := s.backingStore
-	s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
+	bs := s.backingStore
 	if bs == nil {
+		s.mu.Unlock()
 		return "", "", false
 	}
 
-	rec, found, err := s.lookupColdMiss(ctx, bs, sessionID)
-	if err != nil {
-		return "", "", false
+	call, inflight := s.inFlight[sessionID]
+	if inflight {
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return "", "", false
+		}
+		if call.err != nil {
+			return "", "", false
+		}
+	} else {
+		call = &clientLookupCall{done: make(chan struct{})}
+		s.inFlight[sessionID] = call
+		s.mu.Unlock()
+
+		s.runColdMissLookup(ctx, bs, sessionID, agentName, ownerAPIKeyID, enforceOwnership, call)
+		if call.err != nil {
+			return "", "", false
+		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now = s.now()
 
-	// Re-check in case another goroutine populated or recorded the entry while unlocked.
+	if entry, ok := s.entries[sessionID]; !ok || s.isExpiredLocked(entry.lastSeen(), now) {
+		// Re-attempt commit if an authorized waiter arrives after an uncached unauthorized leader probe.
+		s.commitColdMissLocked(sessionID, agentName, ownerAPIKeyID, enforceOwnership, call.rec, call.found)
+	}
 	if entry, ok := s.entries[sessionID]; ok && !s.isExpiredLocked(entry.lastSeen(), now) {
 		if enforceOwnership && !clientOwnershipMatches(&entry.record, agentName, ownerAPIKeyID) {
 			return "", "", false
@@ -417,26 +505,7 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 		}
 		return entry.record.ClientName, entry.record.ClientVersion, true
 	}
-
-	if !found || rec.ClientName == "" || s.isExpiredLocked(rec.LastSeen, now) {
-		s.recordNegativeLocked(sessionID, now)
-		return "", "", false
-	}
-
-	recCopy := rec
-	if recCopy.SessionID == "" {
-		recCopy.SessionID = sessionID
-	}
-	if enforceOwnership && !clientOwnershipMatches(&recCopy, agentName, ownerAPIKeyID) {
-		// Cache without refreshing LastSeen and never evict legitimate entries for unauthorized probes.
-		if len(s.entries) < s.maxEntries {
-			s.putEntryLocked(recCopy, recCopy.LastSeen)
-		}
-		return "", "", false
-	}
-
-	s.putEntryLocked(recCopy, now)
-	return recCopy.ClientName, recCopy.ClientVersion, true
+	return "", "", false
 }
 
 // Cleanup evicts expired session client entries and expired negative-cache markers.

@@ -5,7 +5,7 @@ description: "Configuration precedence, CLI overrides, and system environment va
 
 # Environment Variables 🌐
 
-FaradAiWire supports comprehensive configuration through environment variables. Environment variables override values defined in `config.yaml`, enabling seamless deployment in CI/CD, Docker containers, and automated workstation scripts.
+FaradAiWire supports comprehensive configuration through environment variables for CI/CD, Docker containers, and automated workstation scripts. Depending on the setting, environment variables either serve as fallbacks below explicit `config.yaml` host/port bindings or override `config.yaml` directly (see precedence below).
 
 ---
 
@@ -29,12 +29,12 @@ Settings are resolved in the following order (highest precedence first):
 | :--- | :--- | :--- |
 | **`AGENT_API_KEY`** | *(None)* | Optional client-side MCP Ingress Bearer token override for `faradaiwire connect` (scrubbed from child MCP subprocesses). |
 | **`ADMIN_API_KEY`** | *(None)* | Optional client-side Admin Bearer token for remote HTTPS CLI commands (`faradaiwire adopt`, `faradaiwire guard`). Server Admin auth uses `keys/api_keys.json` exclusively (`faradaiwire token [--rotate]`). |
-| **`GATEWAY_ID`** | `faradaiwire-gw-local-01` | Unique node identifier recorded in audit telemetry and DuckDB events. |
+| **`GATEWAY_ID`** | *(Empty)* | Optional unique node identifier recorded in status/telemetry when set. |
 | **`FARADAI_WIRE_HOST`** | `127.0.0.1` | Network interface address to bind Ingress listeners (`0.0.0.0` for containers). |
 | **`FARADAI_WIRE_ADMIN_HOST`** | `127.0.0.1` | Network interface address for the Admin Console listener (`admin_host` / `--admin-host` takes higher precedence). |
 | **`FARADAI_WIRE_HOME`** | `~/.faradaiwire` | Data directory for runtime state, DuckDB analytics database, and pinned schemas. |
 | **`FARADAI_WIRE_ALLOW_LOCAL_TARGETS`**| `false` | When set to `true`, permits upstream MCP targets on loopback/private IPs (disables SSRF block). |
-| **`FARADAI_WIRE_ENV`** | `production` | Set to `development` for verbose debug logs and relaxed local SSRF checks. |
+| **`FARADAI_WIRE_ENV`** | `production` | Set to `development` to relax local SSRF checks (use `FARADAI_WIRE_LOG_LEVEL=debug` for verbose logs). |
 | **`FARADAI_WIRE_DISABLE_PROCESS_LOCK`**| `false` | Set to `true` in CI/test environments to bypass the single-instance flock guard. |
 | **`FARADAI_WIRE_LOG_LEVEL`** | `info` | Runtime log level (`debug`, `info`, `warn`, `error`). Overrides `logging.level` in `config.yaml`. |
 | **`FARADAI_WIRE_AUDIT_HMAC_KEY`** | *(None)* | Optional key that signs the audit hash chain with HMAC-SHA256 (`v2-hmac`). Must match when running `faradaiwire audit verify` / `GET /admin/audit/verify`. |
@@ -46,9 +46,9 @@ Settings are resolved in the following order (highest precedence first):
 | **`FARADAI_ALERT_COOLDOWN_SEC`** | `60` | Minimum cooldown seconds between repeat desktop alerts of the same type. |
 | **`FARADAI_WIRE_DEFAULT_AGENT`** | *(None)* | Optional fallback Security Profile name when connecting without an explicit URL segment. |
 | **`FARADAI_WIRE_NO_BANNER`** | `false` | Set `true` to suppress the terminal startup banner (also suppressed when `CI=true` / `GITHUB_ACTIONS=true`, and colors disabled when `NO_COLOR` is set). |
-| **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic (`FARADAI_WIRE_PORT` and `PORT` are also honored when `LISTEN_PORT` is unset). |
+| **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic (`FARADAI_WIRE_PORT` is also honored and takes precedence over `LISTEN_PORT`). |
 | **`ADMIN_PORT`** | `19415` | Admin Console and REST API port (`FARADAI_WIRE_ADMIN_PORT` also honored). |
-| **`FARADAI_WIRE_WEB_DEV_PORT`** | *(None)* | Adds a local Vite dev origin (`http://localhost:<port>`) to CORS origins during frontend development. |
+| **`FARADAI_WIRE_WEB_DEV_PORT`** | `19418` | Configures the Vite dev server port in `web/vite.config.ts` and `Makefile` during frontend development. |
 | **`CLINE_MCP_SETTINGS_PATH`** / **`CLINE_DATA_DIR`** | *(OS default)* | Optional path overrides used by `faradaiwire adopt` / `faradaiwire export` when locating Cline MCP settings outside default IDE paths. |
 
 ---

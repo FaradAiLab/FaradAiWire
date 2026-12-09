@@ -1,8 +1,10 @@
 package config_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -687,4 +689,200 @@ func TestConfig_GetAdminHost_Precedence(t *testing.T) {
 			t.Errorf("GetAdminHost() = %q, want 127.0.0.1", got)
 		}
 	})
+}
+
+func TestYAMLConfigProvider_DiscoveryPrecedence_ADR0062(t *testing.T) {
+	t.Run("prefers FARADAI_WIRE_HOME config.yaml over CWD config.yaml", func(t *testing.T) {
+		homeDir := t.TempDir()
+		cwdDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", homeDir)
+		t.Chdir(cwdDir)
+
+		homeCfg := filepath.Join(homeDir, "config.yaml")
+		cwdCfg := filepath.Join(cwdDir, "config.yaml")
+		if err := os.WriteFile(homeCfg, []byte("listen_port: 29410\n"), 0o600); err != nil {
+			t.Fatalf("write home config: %v", err)
+		}
+		if err := os.WriteFile(cwdCfg, []byte("listen_port: 29411\n"), 0o600); err != nil {
+			t.Fatalf("write cwd config: %v", err)
+		}
+
+		prov := config.NewYAMLConfigProvider("")
+		if got := prov.GetFilePath(); filepath.Clean(got) != filepath.Clean(homeCfg) {
+			t.Fatalf("GetFilePath() = %q, want %q", got, homeCfg)
+		}
+		cfg, err := prov.Load()
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.GetListenPort() != 29410 {
+			t.Errorf("GetListenPort() = %d, want 29410 from home config", cfg.GetListenPort())
+		}
+	})
+
+	t.Run("falls back to CWD config.yaml when home config is absent", func(t *testing.T) {
+		homeDir := t.TempDir()
+		cwdDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", homeDir)
+		t.Chdir(cwdDir)
+
+		cwdCfg := filepath.Join(cwdDir, "config.yaml")
+		if err := os.WriteFile(cwdCfg, []byte("listen_port: 29412\n"), 0o600); err != nil {
+			t.Fatalf("write cwd config: %v", err)
+		}
+
+		prov := config.NewYAMLConfigProvider("")
+		if got := prov.GetFilePath(); got != "config.yaml" {
+			t.Fatalf("GetFilePath() = %q, want %q", got, "config.yaml")
+		}
+		homeCfg := filepath.Join(homeDir, "config.yaml")
+		if _, err := os.Stat(homeCfg); !os.IsNotExist(err) {
+			t.Errorf("expected %q not to be created when CWD config.yaml exists", homeCfg)
+		}
+		cfg, err := prov.Load()
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.GetListenPort() != 29412 {
+			t.Errorf("GetListenPort() = %d, want 29412 from CWD config", cfg.GetListenPort())
+		}
+	})
+
+	t.Run("auto-initializes home config.yaml when neither exists", func(t *testing.T) {
+		homeDir := t.TempDir()
+		cwdDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", homeDir)
+		t.Chdir(cwdDir)
+
+		prov := config.NewYAMLConfigProvider("")
+		expected := filepath.Join(homeDir, "config.yaml")
+		if got := prov.GetFilePath(); filepath.Clean(got) != filepath.Clean(expected) {
+			t.Fatalf("GetFilePath() = %q, want %q", got, expected)
+		}
+		if _, err := os.Stat(expected); err != nil {
+			t.Fatalf("expected auto-initialized %q to exist: %v", expected, err)
+		}
+	})
+
+	t.Run("ignores directory named config.yaml in CWD and falls back to home auto-init", func(t *testing.T) {
+		homeDir := t.TempDir()
+		cwdDir := t.TempDir()
+		t.Setenv("FARADAI_WIRE_HOME", homeDir)
+		t.Chdir(cwdDir)
+
+		if err := os.Mkdir(filepath.Join(cwdDir, "config.yaml"), 0o750); err != nil {
+			t.Fatalf("mkdir config.yaml: %v", err)
+		}
+
+		prov := config.NewYAMLConfigProvider("")
+		expected := filepath.Join(homeDir, "config.yaml")
+		if got := prov.GetFilePath(); filepath.Clean(got) != filepath.Clean(expected) {
+			t.Fatalf("GetFilePath() = %q, want %q", got, expected)
+		}
+		if _, err := os.Stat(expected); err != nil {
+			t.Fatalf("expected auto-initialized %q to exist: %v", expected, err)
+		}
+	})
+}
+
+func awaitReloadedPort(t *testing.T, reloaded <-chan *config.Config, want int, what string) {
+	t.Helper()
+	select {
+	case cfg := <-reloaded:
+		if cfg.ListenPort != want {
+			t.Fatalf("%s: expected reloaded listen_port %d, got %d", what, want, cfg.ListenPort)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s: hot-reload never fired (watcher lost the config file)", what)
+	}
+}
+
+// Editors (vim, VS Code safe-write) and deploy tooling save by writing a temp file and renaming it over the
+// target. A watcher bound to the file inode silently dies after the first such save.
+func TestConfigWatcher_SurvivesAtomicRenameSaves(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("listen_port: 8080\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	watcher, err := config.NewConfigWatcher(config.NewYAMLConfigProvider(configPath))
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	defer watcher.Close()
+
+	reloaded := make(chan *config.Config, 4)
+	if err := watcher.Watch(func(cfg *config.Config) { reloaded <- cfg }); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+
+	atomicSave := func(port int) {
+		t.Helper()
+		tmp := filepath.Join(tempDir, ".config.yaml.tmp")
+		if err := os.WriteFile(tmp, []byte(fmt.Sprintf("listen_port: %d\n", port)), 0o600); err != nil {
+			t.Fatalf("write temp: %v", err)
+		}
+		if err := os.Rename(tmp, configPath); err != nil {
+			t.Fatalf("rename over config: %v", err)
+		}
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	atomicSave(9001)
+	awaitReloadedPort(t, reloaded, 9001, "first atomic save")
+
+	// The watch must still be alive for the next save (debounce window is 500ms).
+	time.Sleep(700 * time.Millisecond)
+	atomicSave(9002)
+	awaitReloadedPort(t, reloaded, 9002, "second atomic save")
+}
+
+// Kubernetes ConfigMap mounts expose config.yaml as a symlink through ..data, which is swapped atomically.
+// The config.yaml name itself never receives an event; only the resolved target changes.
+func TestConfigWatcher_FollowsKubernetesConfigMapSymlinkSwap(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Kubernetes ConfigMap symlink swaps rely on Linux inotify; kqueue/FSEvents may emit no event for same-name symlink replacement")
+	}
+	mount := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(mount, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("..v1/config.yaml", "listen_port: 8080\n")
+	mustWrite("..v2/config.yaml", "listen_port: 9100\n")
+	if err := os.Symlink("..v1", filepath.Join(mount, "..data")); err != nil {
+		t.Fatalf("symlink ..data: %v", err)
+	}
+	configPath := filepath.Join(mount, "config.yaml")
+	if err := os.Symlink(filepath.Join("..data", "config.yaml"), configPath); err != nil {
+		t.Fatalf("symlink config.yaml: %v", err)
+	}
+
+	watcher, err := config.NewConfigWatcher(config.NewYAMLConfigProvider(configPath))
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	defer watcher.Close()
+
+	reloaded := make(chan *config.Config, 4)
+	if err := watcher.Watch(func(cfg *config.Config) { reloaded <- cfg }); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	next := filepath.Join(mount, "..data_tmp")
+	if err := os.Symlink("..v2", next); err != nil {
+		t.Fatalf("symlink ..data_tmp: %v", err)
+	}
+	if err := os.Rename(next, filepath.Join(mount, "..data")); err != nil {
+		t.Fatalf("swap ..data: %v", err)
+	}
+	awaitReloadedPort(t, reloaded, 9100, "ConfigMap symlink swap")
 }
