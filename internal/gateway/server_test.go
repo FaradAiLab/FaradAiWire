@@ -916,8 +916,11 @@ func TestServer_MaintenanceCoordinator_RuntimeSessionEviction(t *testing.T) {
 		t.Fatalf("failed to create gateway server: %v", err)
 	}
 
-	// Configure fast maintenance intervals: 15ms cleanup interval, 50ms session idle timeout, 50ms correlation max age
-	srv.SetMaintenanceIntervals(15*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	// The sweep interval is short, but the age thresholds sit between the "fresh" and
+	// "expired" fixtures below (fresh = now, expired = 1h/10min/3h old). This keeps the
+	// fresh resources alive and avoids the sweeper evicting expired fixtures before the
+	// initial count assertions run.
+	srv.SetMaintenanceIntervals(200*time.Millisecond, 30*time.Minute, 5*time.Minute, time.Hour)
 
 	serverCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
