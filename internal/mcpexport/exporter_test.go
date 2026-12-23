@@ -21,6 +21,7 @@ func TestExport_AllNineTargetsAndTwoStoreEnrichment(t *testing.T) {
 				Type:         "stdio",
 				URLOrCommand: `npx -y @modelcontextprotocol/server-filesystem /tmp --token=supersecret123`,
 				Env:          []string{"API_KEY=secret_env_val", "LOG_LEVEL=info"},
+				AllowedTools: []string{"read_file"},
 			},
 			{
 				ID:           "gh_1",
@@ -31,8 +32,10 @@ func TestExport_AllNineTargetsAndTwoStoreEnrichment(t *testing.T) {
 				AllowedTools: []string{"get_issue"},
 			},
 		},
+		EnabledTools: []string{"fs_1__read_file", "gh_1__get_issue"},
 	}
 	manifest := []agent.ToolMetadata{
+		{Name: "fs_1__read_file", RawName: "read_file", ProtocolID: "fs_1", ProtocolName: "filesystem (cursor)"},
 		{Name: "gh_1__get_issue", RawName: "get_issue", ProtocolID: "gh_1", ProtocolName: "github"},
 		{Name: "gh_1__delete_repo", RawName: "delete_repo", ProtocolID: "gh_1", ProtocolName: "github"},
 	}

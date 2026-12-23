@@ -141,8 +141,9 @@ func TestSessionToolDispatcher_RemoteToolRouting(t *testing.T) {
 			"agent-remote": {
 				AgentName: "agent-remote",
 				Protocols: []agent.ProtocolConfig{
-					{ID: "proto-corp", Name: "corp-mcp", URLOrCommand: "http://corp-gw/sse"},
+					{ID: "proto-corp", Name: "corp-mcp", URLOrCommand: "http://corp-gw/sse", AllowedTools: []string{"query_db"}},
 				},
+				EnabledTools: []string{"query_db"},
 			},
 		},
 		tools: map[string]*agent.ToolTargetInfo{
@@ -153,6 +154,7 @@ func TestSessionToolDispatcher_RemoteToolRouting(t *testing.T) {
 				ToolName:     "query_db",
 				Type:         "sse",
 				AuthToken:    "secret-corp-token",
+				AllowedTools: []string{"query_db"},
 			},
 		},
 	}
@@ -227,6 +229,7 @@ func TestSessionToolDispatcher_AllowedTools_ZeroTrustRejection(t *testing.T) {
 						AllowedTools: []string{"safe_read"},
 					},
 				},
+				EnabledTools: []string{"sec__safe_read"},
 			},
 		},
 		tools: map[string]*agent.ToolTargetInfo{
@@ -584,8 +587,10 @@ func TestDispatchTool_StreamableHTTP(t *testing.T) {
 						Type:         "http",
 						URLOrCommand: upstream.URL + "/mcp",
 						AuthToken:    "test-token",
+						AllowedTools: []string{"resolve"},
 					},
 				},
+				EnabledTools: []string{"resolve"},
 			},
 		},
 		tools: map[string]*agent.ToolTargetInfo{
@@ -596,6 +601,7 @@ func TestDispatchTool_StreamableHTTP(t *testing.T) {
 				ToolName:     "resolve",
 				Type:         "http",
 				AuthToken:    "test-token",
+				AllowedTools: []string{"resolve"},
 			},
 		},
 	}
@@ -730,9 +736,10 @@ func TestDispatcher_SSRF_JITReconnect_And_StreamableHTTP(t *testing.T) {
 							Name:         "meta-sse",
 							Type:         "sse",
 							URLOrCommand: "http://169.254.169.254/sse?secret=leaked-token",
-							AllowedTools: []string{"*"},
+							AllowedTools: []string{"fetch_meta"},
 						},
 					},
+					EnabledTools: []string{"fetch_meta"},
 				},
 			},
 			tools: map[string]*agent.ToolTargetInfo{
@@ -784,9 +791,10 @@ func TestDispatcher_SSRF_JITReconnect_And_StreamableHTTP(t *testing.T) {
 							Name:         "meta-http",
 							Type:         "http",
 							URLOrCommand: "http://169.254.169.254/mcp?api_key=hidden-key",
-							AllowedTools: []string{"*"},
+							AllowedTools: []string{"fetch_http_meta"},
 						},
 					},
+					EnabledTools: []string{"fetch_http_meta"},
 				},
 			},
 			tools: map[string]*agent.ToolTargetInfo{

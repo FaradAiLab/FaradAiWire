@@ -64,18 +64,33 @@ func TestEvaluateSelectedTools(t *testing.T) {
 		}
 	})
 
-	t.Run("unrestricted unprobed server exports cleanly with zero warnings", func(t *testing.T) {
+	t.Run("default-deny omits or disables server when Layer 1 or Layer 2 is empty", func(t *testing.T) {
 		unrestrictedProto := agent.ProtocolConfig{ID: "remote", Name: "remote"}
 		unrestrictedRoute := &agent.RouteConfig{Protocols: []agent.ProtocolConfig{unrestrictedProto}}
-		out := EvaluateSelectedTools(unrestrictedRoute, unrestrictedProto, "remote", nil, ClientCursor)
-		if out.OmitServer || out.DisableServer || len(out.Warnings) != 0 {
-			t.Fatalf("unexpected outcome for unrestricted server: %#v", out)
+		cursorOut := EvaluateSelectedTools(unrestrictedRoute, unrestrictedProto, "remote", nil, ClientCursor)
+		if !cursorOut.OmitServer || len(cursorOut.Warnings) != 1 || cursorOut.Warnings[0].Code != WarnZeroEffectiveTools {
+			t.Fatalf("expected OmitServer with WarnZeroEffectiveTools for empty Layer 1/2, got: %#v", cursorOut)
+		}
+
+		windsurfOut := EvaluateSelectedTools(unrestrictedRoute, unrestrictedProto, "remote", nil, ClientWindsurf)
+		if !windsurfOut.DisableServer || len(windsurfOut.Warnings) != 1 || windsurfOut.Warnings[0].Code != WarnZeroEffectiveTools {
+			t.Fatalf("expected DisableServer with WarnZeroEffectiveTools for empty Layer 1/2 on Windsurf, got: %#v", windsurfOut)
+		}
+
+		wsProto := agent.ProtocolConfig{ID: "remote", Name: "remote", AllowedTools: []string{"   "}}
+		wsRoute := &agent.RouteConfig{Protocols: []agent.ProtocolConfig{wsProto}, EnabledTools: []string{"\t"}}
+		wsOut := EvaluateSelectedTools(wsRoute, wsProto, "remote", nil, ClientCursor)
+		if !wsOut.OmitServer || len(wsOut.Warnings) != 1 || wsOut.Warnings[0].Code != WarnZeroEffectiveTools {
+			t.Fatalf("expected whitespace-only allowlists to fail closed with WarnZeroEffectiveTools, got: %#v", wsOut)
 		}
 	})
 
 	t.Run("zero effective allowed tools disables on roo-code and omits on cursor", func(t *testing.T) {
 		typoProto := agent.ProtocolConfig{ID: "github", Name: "github", AllowedTools: []string{"nonexistent"}}
-		typoRoute := &agent.RouteConfig{Protocols: []agent.ProtocolConfig{typoProto}}
+		typoRoute := &agent.RouteConfig{
+			Protocols:    []agent.ProtocolConfig{typoProto},
+			EnabledTools: []string{"nonexistent"},
+		}
 
 		rooOut := EvaluateSelectedTools(typoRoute, typoProto, "github", manifest, ClientRooCode)
 		if !rooOut.DisableServer || len(rooOut.Warnings) != 1 || rooOut.Warnings[0].Code != WarnZeroEffectiveTools {

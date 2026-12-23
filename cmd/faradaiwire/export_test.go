@@ -37,8 +37,10 @@ func TestExecuteExport_OfflineParityAndNoFallback(t *testing.T) {
 				Type:         "sse",
 				URLOrCommand: "https://api.githubcopilot.com/mcp",
 				AuthToken:    "ghp_secret_123",
+				AllowedTools: []string{"get_issue"},
 			},
 		},
+		EnabledTools: []string{"gh_1__get_issue"},
 	}); err != nil {
 		t.Fatalf("SaveAgentConfig: %v", err)
 	}

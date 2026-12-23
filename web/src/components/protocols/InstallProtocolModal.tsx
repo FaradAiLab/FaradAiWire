@@ -284,6 +284,7 @@ export const InstallProtocolModal: React.FC<InstallProtocolModalProps> = ({
         command: protoType === 'stdio' ? protoCommand.trim() : undefined,
         args: protoType === 'stdio' ? argsList : undefined,
         env: protoType === 'stdio' ? envList : undefined,
+        allowed_tools: protocolToEdit ? (protocolToEdit.allowed_tools ?? []) : [],
       }
 
       if (protocolToEdit) {

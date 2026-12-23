@@ -61,7 +61,6 @@ export const ToolWhitelistDrawer: React.FC<ToolWhitelistDrawerProps> = ({
 
   // O(1) set lookup for performance
   const allowedSet = useMemo(() => new Set(allowedTools), [allowedTools])
-  const isAllowAll = allowedTools.length === 0
 
   const handleSaveWhitelist = async () => {
     if (!protocol) return
@@ -114,18 +113,47 @@ export const ToolWhitelistDrawer: React.FC<ToolWhitelistDrawerProps> = ({
           </div>
 
           <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-xs text-primary leading-relaxed">
-            Tools deselected here are intercepted at the perimeter layer with code{' '}
-            <code className="text-accent-primary font-mono">-32004</code> and will never reach backend
-            subprocesses or agents.
+            <strong>Default-deny (anti-tool-poisoning):</strong> All tools are disabled by default.
+            Only explicitly approved tools can be used by profiles; all others are intercepted with
+            code <code className="text-accent-primary font-mono">-32004</code> and never reach
+            backend subprocesses or agents.
           </div>
 
           {/* Tools List */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-primary">Available Tools</span>
-              <span className="text-[11px] font-mono text-muted">
-                {!isAllowAll ? `${allowedTools.length} enabled` : 'All permitted'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`text-[11px] font-mono ${
+                    allowedTools.length === 0 ? 'text-amber-500 dark:text-amber-400' : 'text-muted'
+                  }`}
+                >
+                  {tools.length > 0
+                    ? `${allowedTools.length} / ${tools.length} allowed`
+                    : `${allowedTools.length} allowed`}
+                </span>
+                {tools.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAllowedTools(Array.from(new Set(tools.map((t) => t.name))))
+                      }
+                      className="px-1.5 py-0.5 rounded border border-subtle text-[10px] font-mono text-primary hover:bg-subtle transition-colors"
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAllowedTools([])}
+                      className="px-1.5 py-0.5 rounded border border-subtle text-[10px] font-mono text-muted hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
+                    >
+                      Disable All
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {loading ? (
@@ -139,7 +167,7 @@ export const ToolWhitelistDrawer: React.FC<ToolWhitelistDrawerProps> = ({
             ) : (
               <div className="space-y-1.5 max-h-[60vh] overflow-y-auto pr-1">
                 {tools.map((tool) => {
-                  const isChecked = isAllowAll || allowedSet.has(tool.name)
+                  const isChecked = allowedSet.has(tool.name)
 
                   return (
                     <label
@@ -151,18 +179,11 @@ export const ToolWhitelistDrawer: React.FC<ToolWhitelistDrawerProps> = ({
                         checked={isChecked}
                         onChange={(e) => {
                           if (e.target.checked) {
-                            if (!isAllowAll) {
-                              setAllowedTools([...allowedTools, tool.name])
-                            }
+                            setAllowedTools((prev) =>
+                              prev.includes(tool.name) ? prev : [...prev, tool.name]
+                            )
                           } else {
-                            if (isAllowAll) {
-                              // Initialize whitelist with all EXCEPT this one
-                              setAllowedTools(
-                                tools.map((t) => t.name).filter((n) => n !== tool.name)
-                              )
-                            } else {
-                              setAllowedTools(allowedTools.filter((n) => n !== tool.name))
-                            }
+                            setAllowedTools((prev) => prev.filter((n) => n !== tool.name))
                           }
                         }}
                         className="mt-0.5 text-accent-primary rounded bg-surface border-subtle focus:ring-accent-primary focus:ring-offset-surface"
@@ -190,9 +211,9 @@ export const ToolWhitelistDrawer: React.FC<ToolWhitelistDrawerProps> = ({
             type="button"
             variant="ghost"
             className="w-1/2"
-            onClick={() => setAllowedTools([])}
+            onClick={onClose}
           >
-            Reset (Allow All)
+            Cancel
           </Button>
           <Button
             type="button"

@@ -48,7 +48,7 @@ export const AgentCard: React.FC<AgentCardProps> = React.memo(
   }) => {
     const [copied, setCopied] = useState(false)
 
-    const effectiveCount = agent.effective_tools?.length ?? agent.tools?.length ?? 0
+    const effectiveCount = agent.effective_tools?.length ?? 0
     const totalCount = agent.tools?.length ?? 0
     const isAggregated = agent.routing_mode === 'aggregated'
     const primaryIngressUrl = isAggregated
@@ -142,14 +142,14 @@ export const AgentCard: React.FC<AgentCardProps> = React.memo(
                 {effectiveCount} / {totalCount}
               </span>
             </div>
-            {agent.config?.enabled_tools && agent.config.enabled_tools.length > 0 ? (
+            {effectiveCount > 0 ? (
               <div className="text-[10px] text-emerald-600 dark:text-emerald-400 pt-1 border-t border-subtle flex items-center gap-1 font-medium">
                 <Shield className="w-3 h-3" />
                 Least-Privilege Scoping Active
               </div>
             ) : (
-              <div className="text-[10px] text-muted pt-1 border-t border-subtle">
-                All protocol tools permitted
+              <div className="text-[10px] text-amber-600 dark:text-amber-400 pt-1 border-t border-subtle font-medium">
+                Default-Deny: No tools enabled
               </div>
             )}
 

@@ -149,9 +149,9 @@ func applyProtocolDefaults(dst *agent.ProtocolConfig, src *protocol.Protocol, fi
 	if len(dst.Args) == 0 && len(src.Args) > 0 {
 		dst.Args = slices.Clone(src.Args)
 	}
-	if len(dst.AllowedTools) == 0 && len(src.AllowedTools) > 0 {
-		dst.AllowedTools = slices.Clone(src.AllowedTools)
-	}
+	// Authoritative Layer 1 enforcement: when a protocol exists in the global store,
+	// profile payloads cannot override or widen its allowed_tools whitelist.
+	dst.AllowedTools = slices.Clone(src.AllowedTools)
 	dst.Env = protocol.MergeMaskedEnv(dst.Env, src.Env, fillCredentials)
 	if fillCredentials {
 		dst.AuthToken = protocol.PreserveMaskedSecret(dst.AuthToken, src.AuthToken, true)

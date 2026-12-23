@@ -2,9 +2,9 @@ package session
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,6 +16,25 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
+
+type directProtocolContextKey struct{}
+
+// WithDirectProtocol attaches the bound Direct-mode protocol identifier to ctx.
+func WithDirectProtocol(ctx context.Context, protoID string) context.Context {
+	if ctx == nil || strings.TrimSpace(protoID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, directProtocolContextKey{}, strings.TrimSpace(protoID))
+}
+
+// DirectProtocolFromContext returns the bound Direct-mode protocol identifier stored in ctx, if any.
+func DirectProtocolFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(directProtocolContextKey{}).(string)
+	return v
+}
 
 // InboundCoordinator coordinates message decoding, security filter pipeline execution,
 // manifest aggregation, tool dispatching (local stdio vs remote), and upstream forwarding.
@@ -434,23 +453,58 @@ func (c *InboundCoordinator) ExecuteMessage(
 			return resolvedClientName
 		}
 
-		// Aggregated tools/list handling via ManifestAggregator
-		if req.Method == "tools/list" && aggregator != nil {
+		// Profile-scoped tools/list synthesis (aggregated & direct) — default-deny, never leak raw upstream tools/list
+		if req.Method == "tools/list" {
 			targetAgent := agentName
 			if targetAgent == "" && bridge != nil {
 				targetAgent = bridge.AgentName
 			}
-			toolsList, aggErr := aggregator.CompileToolsList(r.Context(), targetAgent)
-			shouldSynthesize := aggErr == nil && len(toolsList) > 0
-			if !shouldSynthesize && targetAgent != "" && agentRepo != nil {
+			var toolsList []map[string]interface{}
+			shouldSynthesize := false
+
+			if targetAgent != "" && agentRepo != nil {
 				agentCfg, cfgErr := agentRepo.GetAgentConfig(targetAgent)
-				if cfgErr == nil && agentCfg != nil && agentCfg.IsAggregated() &&
-					(aggErr == nil || (errors.Is(aggErr, agent.ErrManifestNotFound) && len(agentCfg.Protocols) == 0)) {
+				if cfgErr != nil || agentCfg == nil {
+					// Fail closed on profile lookup errors: never fall through to raw upstream tools/list.
 					toolsList = []map[string]interface{}{}
+					shouldSynthesize = true
+				} else if agentCfg.IsAggregated() {
+					if aggregator != nil {
+						compiled, aggErr := aggregator.CompileToolsList(r.Context(), targetAgent)
+						if aggErr == nil && len(compiled) > 0 {
+							toolsList = compiled
+						} else {
+							toolsList = []map[string]interface{}{}
+						}
+					} else {
+						toolsList = []map[string]interface{}{}
+					}
+					shouldSynthesize = true
+				} else if agentCfg.IsDirect() {
+					targetProto := resolveDirectTargetProtocol(agentCfg, r.URL.Path, userCtx, clientSessionID, sessionTargetResolver)
+					if targetProto == nil {
+						// Fail closed when direct protocol cannot be uniquely determined.
+						toolsList = []map[string]interface{}{}
+					} else {
+						manifest, _ := agentRepo.GetAgentManifest(targetAgent)
+						effective := agentCfg.ComputeEffectiveTools(manifest)
+						toolsList = formatDirectEffectiveTools(effective, agentCfg, targetProto)
+					}
+					shouldSynthesize = true
+				}
+			} else if aggregator != nil {
+				// Preserve standalone/custom aggregator behavior when no agentRepo is attached (e.g. unit tests).
+				compiled, aggErr := aggregator.CompileToolsList(r.Context(), targetAgent)
+				if aggErr == nil && len(compiled) > 0 {
+					toolsList = compiled
 					shouldSynthesize = true
 				}
 			}
+
 			if shouldSynthesize {
+				if toolsList == nil {
+					toolsList = []map[string]interface{}{}
+				}
 				resultBytes, _ := json.Marshal(map[string]interface{}{
 					"tools": toolsList,
 				})
@@ -504,61 +558,86 @@ func (c *InboundCoordinator) ExecuteMessage(
 		}
 	}
 
-	if bridge != nil && dispatcher != nil {
-		if isRequest && req.Method == "tools/call" {
-			// Dual-layer zero-trust: intercept unapproved tool invocations with -32004 security error
+	rejectToolPolicyViolation := func(filterName, errMsg string, data map[string]interface{}) {
+		var reqID interface{}
+		if req != nil {
+			reqID = req.ID
+		}
+		if reqID != nil && cStore != nil {
+			cStore.GetAndRemove(NewCorrelationKey(clientSessionID, fmt.Sprintf("%v", reqID)))
+		}
+		errResp := mcp.NewErrorResponse(reqID, -32004, errMsg, data)
+		respBytes, _ := json.Marshal(errResp)
+		if pipeline != nil {
 			effectiveAgent := agentName
 			if effectiveAgent == "" && bridge != nil {
 				effectiveAgent = bridge.AgentName
 			}
-			if toolName != "" && agentRepo != nil && effectiveAgent != "" {
-				toolInfo, _ := agentRepo.ResolveToolProtocol(effectiveAgent, toolName)
-				if toolInfo != nil && !toolInfo.IsToolAllowed(toolName) {
-					var reqID interface{}
-					if req != nil {
-						reqID = req.ID
-					}
-					if reqID != nil && cStore != nil {
-						cStore.GetAndRemove(NewCorrelationKey(clientSessionID, fmt.Sprintf("%v", reqID)))
-					}
-					errMsg := fmt.Sprintf("Security policy violation: Tool '%s' is not allowed by protocol whitelist", toolName)
-					errResp := mcp.NewErrorResponse(reqID, -32004, errMsg, map[string]interface{}{
-						"agent":    effectiveAgent,
-						"protocol": toolInfo.ProtocolName,
-						"tool":     toolName,
-					})
-					respBytes, _ := json.Marshal(errResp)
-					if pipeline != nil {
-						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "protocol_whitelist", filter.DecisionBlocked, errMsg, respBytes)
-					}
-					writeMCPJSON(http.StatusOK, respBytes)
-					return resolvedClientName
-				}
+			pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, filterName, filter.DecisionBlocked, errMsg, respBytes)
+		}
+		writeMCPJSON(http.StatusOK, respBytes)
+	}
 
-				agentCfg, _ := agentRepo.GetAgentConfig(effectiveAgent)
-				if agentCfg != nil && !agentCfg.IsToolAllowed(toolName) {
-					var reqID interface{}
-					if req != nil {
-						reqID = req.ID
-					}
-					if reqID != nil && cStore != nil {
-						cStore.GetAndRemove(NewCorrelationKey(clientSessionID, fmt.Sprintf("%v", reqID)))
-					}
-					errMsg := fmt.Sprintf("Security policy violation: Tool '%s' is not allowed by agent tool scoping policy", toolName)
-					errResp := mcp.NewErrorResponse(reqID, -32004, errMsg, map[string]interface{}{
+	// Dual-layer zero-trust enforcement for BOTH aggregated and direct modes (default-deny, fail-closed).
+	if isRequest && req != nil && req.Method == "tools/call" && agentRepo != nil {
+		effectiveAgent := agentName
+		if effectiveAgent == "" && bridge != nil {
+			effectiveAgent = bridge.AgentName
+		}
+		if effectiveAgent != "" {
+			agentCfg, cfgErr := agentRepo.GetAgentConfig(effectiveAgent)
+			if cfgErr != nil || agentCfg == nil {
+				rejectToolPolicyViolation(
+					"tool_scoping",
+					"Security policy violation: Unable to verify agent profile policy",
+					map[string]interface{}{
 						"agent": effectiveAgent,
 						"tool":  toolName,
-					})
-					respBytes, _ := json.Marshal(errResp)
-					if pipeline != nil {
-						pipeline.EmitResponseFailure(userCtx, invocationID, traceID, effectiveAgent, toolName, "tool_scoping", filter.DecisionBlocked, errMsg, respBytes)
-					}
-					writeMCPJSON(http.StatusOK, respBytes)
-					return resolvedClientName
+					},
+				)
+				return resolvedClientName
+			}
+
+			layer1Allowed := false
+			protoLabel := ""
+			if agentCfg.IsDirect() {
+				if proto := resolveDirectTargetProtocol(agentCfg, r.URL.Path, userCtx, clientSessionID, sessionTargetResolver); proto != nil {
+					layer1Allowed = proto.IsToolAllowed(toolName)
+					protoLabel = cmp.Or(proto.Name, proto.ID)
 				}
+			} else if toolInfo, _ := agentRepo.ResolveToolProtocol(effectiveAgent, toolName); toolInfo != nil {
+				layer1Allowed = toolInfo.IsToolAllowed(toolName)
+				protoLabel = cmp.Or(toolInfo.ProtocolName, toolInfo.ProtocolID)
+			}
+
+			if !layer1Allowed {
+				rejectToolPolicyViolation(
+					"protocol_whitelist",
+					fmt.Sprintf("Security policy violation: Tool '%s' is not allowed by protocol whitelist", toolName),
+					map[string]interface{}{
+						"agent":    effectiveAgent,
+						"protocol": protoLabel,
+						"tool":     toolName,
+					},
+				)
+				return resolvedClientName
+			}
+
+			if !agentCfg.IsToolAllowed(toolName) {
+				rejectToolPolicyViolation(
+					"tool_scoping",
+					fmt.Sprintf("Security policy violation: Tool '%s' is not allowed by agent tool scoping policy", toolName),
+					map[string]interface{}{
+						"agent": effectiveAgent,
+						"tool":  toolName,
+					},
+				)
+				return resolvedClientName
 			}
 		}
+	}
 
+	if bridge != nil && dispatcher != nil {
 		var dispatchErr error
 		dispatchRes, dispatchErr = dispatcher.DispatchTool(userCtx, bridge.AgentName, toolName, req, r.Header, bridge)
 		if dispatchErr != nil {
@@ -691,6 +770,149 @@ func (c *InboundCoordinator) ExecuteMessage(
 		http.Error(w, "upstream forwarder not configured", http.StatusInternalServerError)
 	}
 	return resolvedClientName
+}
+
+// extractDirectProtocolFromPath extracts the {protocol} segment from /mcp/{profile}/{protocol}[/message]
+// or /sse/{profile}/{protocol}[/message] without heap allocations, returning "" for /sse/{profile}/message.
+func extractDirectProtocolFromPath(reqPath string) string {
+	trimmed := strings.TrimRight(reqPath, "/")
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, "/mcp/"):
+		rest = strings.TrimPrefix(trimmed, "/mcp/")
+	case strings.HasPrefix(trimmed, "/sse/"):
+		rest = strings.TrimPrefix(trimmed, "/sse/")
+	default:
+		return ""
+	}
+	_, afterProfile, ok := strings.Cut(rest, "/")
+	if !ok || afterProfile == "" {
+		return ""
+	}
+	protoSeg, _, hasMore := strings.Cut(afterProfile, "/")
+	if !hasMore && protoSeg == "message" {
+		return ""
+	}
+	return protoSeg
+}
+
+func trimEndpointSuffix(raw string) string {
+	u := strings.TrimSpace(raw)
+	if beforeQuery, _, hasQuery := strings.Cut(u, "?"); hasQuery {
+		u = beforeQuery
+	}
+	u = strings.TrimRight(u, "/")
+	for _, suffix := range []string{"/message", "/sse", "/mcp"} {
+		u = strings.TrimSuffix(u, suffix)
+	}
+	return strings.TrimRight(u, "/")
+}
+
+// resolveDirectTargetProtocol strictly resolves the single protocol bound to a Direct-mode request
+// using the URL path, the Direct-session context binding, or a unique target URL match.
+// Prefers exact URL matches before suffix-trimmed matches. Returns nil when ambiguous or unknown.
+func resolveDirectTargetProtocol(
+	agentCfg *agent.RouteConfig,
+	reqPath string,
+	userCtx context.Context,
+	clientSessionID string,
+	sessionTargetResolver func(string) (string, bool),
+) *agent.ProtocolConfig {
+	if agentCfg == nil {
+		return nil
+	}
+	if directProto := cmp.Or(extractDirectProtocolFromPath(reqPath), DirectProtocolFromContext(userCtx)); directProto != "" {
+		return agentCfg.FindProtocol(directProto)
+	}
+	if clientSessionID != "" && sessionTargetResolver != nil {
+		if boundURL, ok := sessionTargetResolver(clientSessionID); ok && strings.TrimSpace(boundURL) != "" {
+			boundTrim := strings.TrimRight(strings.TrimSpace(boundURL), "/")
+			var exactMatch *agent.ProtocolConfig
+			exactMatches := 0
+			for i := range agentCfg.Protocols {
+				p := &agentCfg.Protocols[i]
+				pURL := strings.TrimRight(strings.TrimSpace(p.URLOrCommand), "/")
+				if pURL != "" && pURL == boundTrim {
+					exactMatch = p
+					exactMatches++
+				}
+			}
+			if exactMatches == 1 {
+				return exactMatch
+			}
+			if exactMatches > 1 {
+				return nil
+			}
+
+			boundBase := trimEndpointSuffix(boundURL)
+			if boundBase == "" {
+				return nil
+			}
+			var baseMatch *agent.ProtocolConfig
+			baseMatches := 0
+			for i := range agentCfg.Protocols {
+				p := &agentCfg.Protocols[i]
+				pURL := strings.TrimSpace(p.URLOrCommand)
+				if pURL != "" && trimEndpointSuffix(pURL) == boundBase {
+					baseMatch = p
+					baseMatches++
+				}
+			}
+			if baseMatches == 1 {
+				return baseMatch
+			}
+		}
+	}
+	return nil
+}
+
+// formatDirectEffectiveTools formats effective manifest tools for Direct-mode tools/list responses,
+// filtering strictly to targetProto and exposing raw upstream tool names.
+func formatDirectEffectiveTools(effective []agent.ToolMetadata, agentCfg *agent.RouteConfig, targetProto *agent.ProtocolConfig) []map[string]interface{} {
+	toolsList := make([]map[string]interface{}, 0, len(effective))
+	for _, t := range effective {
+		matchedProto := agentCfg.FindProtocol(t.ProtocolID)
+		if matchedProto == nil {
+			matchedProto = agentCfg.FindProtocol(t.ProtocolName)
+		}
+		if targetProto != nil {
+			if matchedProto == nil || (!strings.EqualFold(matchedProto.ID, targetProto.ID) && !strings.EqualFold(matchedProto.Name, targetProto.Name)) {
+				continue
+			}
+		}
+		rawName := t.RawName
+		if rawName == "" {
+			if prefix, rest, ok := strings.Cut(t.Name, "__"); ok && matchedProto != nil {
+				slug := agent.GetProtocolSlug(matchedProto)
+				if strings.EqualFold(prefix, matchedProto.ID) ||
+					strings.EqualFold(prefix, matchedProto.Name) ||
+					(slug != "" && strings.EqualFold(prefix, slug)) ||
+					(slug != "" && strings.EqualFold(prefix, agent.CompactLegacyProtocolSlug(slug))) {
+					rawName = rest
+				} else {
+					rawName = t.Name
+				}
+			} else {
+				rawName = t.Name
+			}
+		}
+		toolMap := map[string]interface{}{
+			"name": rawName,
+		}
+		if t.Description != "" {
+			toolMap["description"] = t.Description
+		}
+		if t.InputSchema != nil {
+			toolMap["inputSchema"] = t.InputSchema
+		} else {
+			toolMap["inputSchema"] = map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			}
+		}
+		toolsList = append(toolsList, toolMap)
+	}
+	return toolsList
 }
 
 // rewriteToolCallBody rewrites the "params.name" field in the JSON-RPC body to rawToolName.

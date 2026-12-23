@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type sessionBinding struct {
 	targetURL     string
 	backendPath   string
 	agentName     string
+	protocolID    string
 	ownerAPIKeyID string
 	timestamp     time.Time
 }
@@ -253,7 +255,7 @@ func (s *SSEProxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, directProfile, _, _ := parseIngressPath(r.URL.Path)
+	_, directProfile, directProtocol, _ := parseIngressPath(r.URL.Path)
 	ownerAPIKeyID := ""
 	if uCtx != nil {
 		ownerAPIKeyID = uCtx.APIKeyID
@@ -268,7 +270,7 @@ func (s *SSEProxy) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	fwd := s.getCoordinator().Forwarder()
 	if fwd != nil {
-		onEp := s.onDirectEndpoint(targetURLStr, directProfile, ownerAPIKeyID)
+		onEp := s.onDirectEndpoint(targetURLStr, directProfile, directProtocol, ownerAPIKeyID)
 		meta := middleware.GetRequestLogMeta(r.Context())
 		var directSID string
 		defer func() {
@@ -542,6 +544,10 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		if agentName == "" && directBinding.agentName != "" {
 			agentName = directBinding.agentName
 		}
+	}
+
+	if directProto := cmp.Or(pathToolSource, directBinding.protocolID); directProto != "" {
+		userCtx = session.WithDirectProtocol(userCtx, directProto)
 	}
 
 	if agentName != "" {

@@ -115,13 +115,14 @@ func TestHierarchicalGatewayMultiplexer(t *testing.T) {
 		RoutingMode: "aggregated",
 		Protocols: []agent.ProtocolConfig{
 			{
-				ID:          "proto-local-stdio",
-				Name:        "local-stdio",
-				Type:        "stdio",
-				Command:     os.Args[0],
-				Args:        []string{"-test.run=TestHelperProcess", "--"},
-				Env:         []string{"GO_WANT_HELPER_PROCESS=1"},
-				TargetScope: "local",
+				ID:           "proto-local-stdio",
+				Name:         "local-stdio",
+				Type:         "stdio",
+				Command:      os.Args[0],
+				Args:         []string{"-test.run=TestHelperProcess", "--"},
+				Env:          []string{"GO_WANT_HELPER_PROCESS=1"},
+				TargetScope:  "local",
+				AllowedTools: []string{"local_read_file"},
 			},
 			{
 				ID:           "proto-corporate",
@@ -130,8 +131,10 @@ func TestHierarchicalGatewayMultiplexer(t *testing.T) {
 				URLOrCommand: corpServer.URL + "/sse",
 				AuthToken:    "corp-secret-bearer-token-12345",
 				TargetScope:  "corporate",
+				AllowedTools: []string{"corporate_database_query"},
 			},
 		},
+		EnabledTools: []string{"local_read_file", "corporate_database_query"},
 	}
 	cfgBytes, _ := json.Marshal(agentCfg)
 	if err := os.WriteFile(filepath.Join(agentCurrentDir, "config.json"), cfgBytes, 0644); err != nil {

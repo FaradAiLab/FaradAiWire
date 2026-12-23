@@ -190,6 +190,9 @@ func (c *RouteConfig) ApplyUpdate(spec UpdateSpec, manifest []ToolMetadata) {
 
 	if spec.EnabledTools != nil {
 		c.EnabledTools = slices.Clone(spec.EnabledTools)
+		if spec.ToolOverrides == nil && c.ToolOverrides != nil {
+			c.ToolOverrides.EnabledTools = slices.Clone(spec.EnabledTools)
+		}
 	}
 	if spec.ToolOverrides != nil {
 		c.ToolOverrides = &ToolOverrides{

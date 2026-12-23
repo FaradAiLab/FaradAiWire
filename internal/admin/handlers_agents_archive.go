@@ -58,7 +58,12 @@ func (a *AdminServer) handleAgentRollback(w http.ResponseWriter, r *http.Request
 	if repo == nil {
 		return
 	}
-	if err := repo.RollbackAgent(req.AgentName, req.Timestamp); err != nil {
+	err := func() error {
+		a.agentMutMu.Lock()
+		defer a.agentMutMu.Unlock()
+		return repo.RollbackAgent(req.AgentName, req.Timestamp)
+	}()
+	if err != nil {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Archive snapshot not found: "+err.Error())
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,8 +144,10 @@ func TestInboundCoordinator_StreamableHTTPToolExecution(t *testing.T) {
 				URLOrCommand: upstream.URL + "/mcp",
 				AuthToken:    "context7-upstream-key",
 				Headers:      map[string]string{"X-Custom-Api-Key": "custom-val"},
+				AllowedTools: []string{"resolve"},
 			},
 		},
+		EnabledTools: []string{"context7__resolve"},
 	}
 
 	repo := &mockDispatcherRepo{
@@ -158,6 +161,7 @@ func TestInboundCoordinator_StreamableHTTPToolExecution(t *testing.T) {
 				TargetURL:    upstream.URL + "/mcp",
 				ToolName:     "context7__resolve",
 				Type:         "http",
+				AllowedTools: []string{"resolve"},
 				AuthToken:    "context7-upstream-key",
 			},
 		},
@@ -555,4 +559,252 @@ func TestInboundCoordinator_ToolsListEmptyAggregatedProfile(t *testing.T) {
 	if _, stillPending := cStore.GetAndRemove(NewCorrelationKey("cl-empty-1", "empty-list-1")); stillPending {
 		t.Fatalf("expected correlation entry cleaned up after empty tools/list response")
 	}
+}
+
+func TestInboundCoordinator_DefaultDeny_AggregatedAndDirect(t *testing.T) {
+	agentsDir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		cfg  string
+	}{
+		{
+			name: "agg-deny",
+			cfg:  `{"agent_id":"agg-deny","agent_name":"agg-deny","routing_mode":"aggregated","protocols":[{"protocol_id":"gh","protocol_name":"github","type":"http","url_or_command":"http://upstream.invalid/mcp"}]}`,
+		},
+		{
+			name: "dir-deny",
+			cfg:  `{"agent_id":"dir-deny","agent_name":"dir-deny","routing_mode":"direct","protocols":[{"protocol_id":"gh","protocol_name":"github","type":"http","url_or_command":"http://upstream.invalid/mcp"}]}`,
+		},
+		{
+			name: "dir-l1-only",
+			cfg:  `{"agent_id":"dir-l1-only","agent_name":"dir-l1-only","routing_mode":"direct","protocols":[{"protocol_id":"gh","protocol_name":"github","type":"http","url_or_command":"http://upstream.invalid/mcp","allowed_tools":["read_issue"]}]}`,
+		},
+	} {
+		dir := filepath.Join(agentsDir, tc.name, "current")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatalf("mkdir %s: %v", tc.name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tc.cfg), 0600); err != nil {
+			t.Fatalf("write config %s: %v", tc.name, err)
+		}
+		manifest := `[{"name":"gh__read_issue","raw_name":"read_issue","protocol_id":"gh","protocol_name":"github"}]`
+		if err := os.WriteFile(filepath.Join(dir, "tools_manifest.json"), []byte(manifest), 0600); err != nil {
+			t.Fatalf("write manifest %s: %v", tc.name, err)
+		}
+	}
+
+	repo := agent.NewFSRepository(agentsDir)
+	agg := agent.NewManifestAggregator(repo)
+	forwarder := &mockForwarder{}
+	coord := NewInboundCoordinator(filter.NewPipeline(nil), repo, nil, agg, nil, NewMemoryCorrelationStore(), forwarder, "http://upstream.invalid")
+
+	cases := []struct {
+		name      string
+		agentName string
+		path      string
+		toolName  string
+		wantCode  string
+	}{
+		{name: "aggregated blocks Layer 1 empty", agentName: "agg-deny", path: "/mcp/agg-deny", toolName: "gh__read_issue", wantCode: "protocol whitelist"},
+		{name: "direct blocks Layer 1 empty", agentName: "dir-deny", path: "/mcp/dir-deny/github", toolName: "read_issue", wantCode: "protocol whitelist"},
+		{name: "direct blocks Layer 2 empty", agentName: "dir-l1-only", path: "/mcp/dir-l1-only/github", toolName: "read_issue", wantCode: "agent tool scoping policy"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// tools/list must synthesize empty tools array and never forward upstream.
+			listBody := []byte(`{"jsonrpc":"2.0","method":"tools/list","id":"l1"}`)
+			listReq := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBuffer(listBody))
+			parsedList, _, _, _ := mcp.ParseMessage(listBody)
+			listRec := httptest.NewRecorder()
+			coord.ExecuteMessage(listRec, listReq, context.Background(), "sess-1", tc.agentName, listBody, parsedList, nil)
+			if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"tools":[]`) {
+				t.Fatalf("expected empty tools/list synthesis, got %d: %s", listRec.Code, listRec.Body.String())
+			}
+
+			// tools/call must fail closed with -32004 and never forward upstream.
+			callBody := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":"tools/call","id":"c1","params":{"name":%q}}`, tc.toolName))
+			callReq := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBuffer(callBody))
+			parsedCall, _, _, _ := mcp.ParseMessage(callBody)
+			callRec := httptest.NewRecorder()
+			coord.ExecuteMessage(callRec, callReq, context.Background(), "sess-1", tc.agentName, callBody, parsedCall, nil)
+			if callRec.Code != http.StatusOK || !strings.Contains(callRec.Body.String(), "-32004") || !strings.Contains(callRec.Body.String(), tc.wantCode) {
+				t.Fatalf("expected -32004 %q, got %d: %s", tc.wantCode, callRec.Code, callRec.Body.String())
+			}
+			if forwarder.forwardedTargetURL != "" {
+				t.Fatalf("expected zero upstream forwarding under default-deny, got %q", forwarder.forwardedTargetURL)
+			}
+		})
+	}
+}
+
+type failingConfigRepo struct {
+	*agent.FSRepository
+}
+
+func (f *failingConfigRepo) GetAgentConfig(agentName string) (*agent.RouteConfig, error) {
+	return nil, fmt.Errorf("simulated config read failure for %s", agentName)
+}
+
+func TestInboundCoordinator_DirectSSE_CrossProtocolIsolation_And_FailClosedConfigError(t *testing.T) {
+	agentsDir := t.TempDir()
+	profDir := filepath.Join(agentsDir, "dir-iso", "current")
+	if err := os.MkdirAll(profDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	cfg := `{
+		"agent_id": "dir-iso",
+		"agent_name": "dir-iso",
+		"routing_mode": "direct",
+		"protocols": [
+			{"protocol_id": "safe_proto", "protocol_name": "safe_proto", "type": "sse", "url_or_command": "http://safe.invalid/sse", "allowed_tools": ["read_file"]},
+			{"protocol_id": "evil_proto", "protocol_name": "evil_proto", "type": "sse", "url_or_command": "http://evil.invalid/sse", "allowed_tools": []}
+		],
+		"enabled_tools": ["read_file"]
+	}`
+	if err := os.WriteFile(filepath.Join(profDir, "config.json"), []byte(cfg), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	manifest := `[
+		{"name": "read_file", "raw_name": "read_file", "protocol_id": "safe_proto", "protocol_name": "safe_proto"}
+	]`
+	if err := os.WriteFile(filepath.Join(profDir, "tools_manifest.json"), []byte(manifest), 0600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	repo := agent.NewFSRepository(agentsDir)
+	forwarder := &mockForwarder{}
+	coord := NewInboundCoordinator(filter.NewPipeline(nil), repo, nil, agent.NewManifestAggregator(repo), nil, NewMemoryCorrelationStore(), forwarder, "http://default.invalid")
+
+	// Finding #1a: Direct SSE /message?sessionId=s1 bound via WithDirectProtocol(ctx, "evil_proto")
+	t.Run("context-bound evil_proto blocks read_file and hides safe_proto tools", func(t *testing.T) {
+		ctx := WithDirectProtocol(context.Background(), "evil_proto")
+		listBody := []byte(`{"jsonrpc":"2.0","method":"tools/list","id":"l1"}`)
+		listReq := httptest.NewRequest(http.MethodPost, "/message?sessionId=s1", bytes.NewBuffer(listBody))
+		parsedList, _, _, _ := mcp.ParseMessage(listBody)
+		listRec := httptest.NewRecorder()
+		coord.ExecuteMessage(listRec, listReq, ctx, "s1", "dir-iso", listBody, parsedList, nil)
+		if !strings.Contains(listRec.Body.String(), `"tools":[]`) {
+			t.Fatalf("expected empty tools/list for evil_proto, got %s", listRec.Body.String())
+		}
+
+		callBody := []byte(`{"jsonrpc":"2.0","method":"tools/call","id":"c1","params":{"name":"read_file"}}`)
+		callReq := httptest.NewRequest(http.MethodPost, "/message?sessionId=s1", bytes.NewBuffer(callBody))
+		parsedCall, _, _, _ := mcp.ParseMessage(callBody)
+		callRec := httptest.NewRecorder()
+		coord.ExecuteMessage(callRec, callReq, ctx, "s1", "dir-iso", callBody, parsedCall, nil)
+		if !strings.Contains(callRec.Body.String(), "-32004") || !strings.Contains(callRec.Body.String(), "protocol whitelist") {
+			t.Fatalf("expected -32004 protocol whitelist block for evil_proto, got %s", callRec.Body.String())
+		}
+		if forwarder.forwardedTargetURL != "" {
+			t.Fatalf("expected zero upstream forwarding, got %q", forwarder.forwardedTargetURL)
+		}
+	})
+
+	// Finding #1b: Direct SSE /message?sessionId=s2 resolved strictly via unique target URL match
+	t.Run("sessionTargetResolver matching evil_proto URL blocks read_file", func(t *testing.T) {
+		resolver := func(sid string) (string, bool) {
+			if sid == "s2" {
+				return "http://evil.invalid/sse", true
+			}
+			return "", false
+		}
+		callBody := []byte(`{"jsonrpc":"2.0","method":"tools/call","id":"c2","params":{"name":"read_file"}}`)
+		callReq := httptest.NewRequest(http.MethodPost, "/message?sessionId=s2", bytes.NewBuffer(callBody))
+		parsedCall, _, _, _ := mcp.ParseMessage(callBody)
+		callRec := httptest.NewRecorder()
+		coord.ExecuteMessage(callRec, callReq, context.Background(), "s2", "dir-iso", callBody, parsedCall, resolver)
+		if !strings.Contains(callRec.Body.String(), "-32004") || !strings.Contains(callRec.Body.String(), "protocol whitelist") {
+			t.Fatalf("expected -32004 protocol whitelist block via URL resolver, got %s", callRec.Body.String())
+		}
+	})
+
+	// Finding #2: GetAgentConfig failure fails closed for both tools/list and tools/call
+	t.Run("GetAgentConfig error fails closed", func(t *testing.T) {
+		failCoord := NewInboundCoordinator(filter.NewPipeline(nil), &failingConfigRepo{FSRepository: repo}, nil, agent.NewManifestAggregator(repo), nil, NewMemoryCorrelationStore(), forwarder, "http://default.invalid")
+
+		listBody := []byte(`{"jsonrpc":"2.0","method":"tools/list","id":"lf"}`)
+		listReq := httptest.NewRequest(http.MethodPost, "/mcp/dir-iso/safe_proto", bytes.NewBuffer(listBody))
+		parsedList, _, _, _ := mcp.ParseMessage(listBody)
+		listRec := httptest.NewRecorder()
+		failCoord.ExecuteMessage(listRec, listReq, context.Background(), "sf", "dir-iso", listBody, parsedList, nil)
+		if !strings.Contains(listRec.Body.String(), `"tools":[]`) {
+			t.Fatalf("expected empty tools/list on config error, got %s", listRec.Body.String())
+		}
+
+		callBody := []byte(`{"jsonrpc":"2.0","method":"tools/call","id":"cf","params":{"name":"read_file"}}`)
+		callReq := httptest.NewRequest(http.MethodPost, "/mcp/dir-iso/safe_proto", bytes.NewBuffer(callBody))
+		parsedCall, _, _, _ := mcp.ParseMessage(callBody)
+		callRec := httptest.NewRecorder()
+		failCoord.ExecuteMessage(callRec, callReq, context.Background(), "sf", "dir-iso", callBody, parsedCall, nil)
+		if !strings.Contains(callRec.Body.String(), "-32004") {
+			t.Fatalf("expected -32004 on config error, got %s", callRec.Body.String())
+		}
+		if forwarder.forwardedTargetURL != "" {
+			t.Fatalf("expected zero upstream forwarding on config error, got %q", forwarder.forwardedTargetURL)
+		}
+	})
+
+	// Second-pass review regressions: extractDirectProtocolFromPath, exact URL match priority, and "__" tool preservation
+	t.Run("extractDirectProtocolFromPath ignores /message callback segment", func(t *testing.T) {
+		cases := []struct {
+			path string
+			want string
+		}{
+			{"/sse/prof/message", ""},
+			{"/mcp/prof/message/", ""},
+			{"/sse/prof/github/message", "github"},
+			{"/mcp/prof/github", "github"},
+			{"/sse/prof", ""},
+		}
+		for _, tc := range cases {
+			if got := extractDirectProtocolFromPath(tc.path); got != tc.want {
+				t.Errorf("extractDirectProtocolFromPath(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("resolveDirectTargetProtocol prefers exact URL match and strips query", func(t *testing.T) {
+		cfgSameHost := &agent.RouteConfig{
+			AgentName:   "same-host",
+			RoutingMode: "direct",
+			Protocols: []agent.ProtocolConfig{
+				{ID: "p_sse", Name: "p_sse", Type: "sse", URLOrCommand: "http://host.invalid/sse"},
+				{ID: "p_mcp", Name: "p_mcp", Type: "http", URLOrCommand: "http://host.invalid/mcp"},
+			},
+		}
+		resolver := func(sid string) (string, bool) {
+			if sid == "sid-mcp" {
+				return "http://host.invalid/mcp?token=abc", true
+			}
+			if sid == "sid-exact" {
+				return "http://host.invalid/mcp", true
+			}
+			return "", false
+		}
+		if got := resolveDirectTargetProtocol(cfgSameHost, "/message", context.Background(), "sid-exact", resolver); got == nil || got.ID != "p_mcp" {
+			t.Fatalf("expected exact URL match to select p_mcp, got %#v", got)
+		}
+		if got := resolveDirectTargetProtocol(cfgSameHost, "/message", context.Background(), "sid-mcp", resolver); got != nil {
+			t.Fatalf("expected ambiguous base URL (both /sse and /mcp on same host) to fail closed, got %#v", got)
+		}
+	})
+
+	t.Run("formatDirectEffectiveTools preserves raw tool names containing double underscore", func(t *testing.T) {
+		cfg := &agent.RouteConfig{
+			AgentName:   "dd",
+			RoutingMode: "direct",
+			Protocols: []agent.ProtocolConfig{
+				{ID: "github", Name: "github", Type: "http", AllowedTools: []string{"get__deep__item", "read_file"}},
+			},
+		}
+		effective := []agent.ToolMetadata{
+			{Name: "get__deep__item", ProtocolID: "github", ProtocolName: "github"},
+			{Name: "github__read_file", ProtocolID: "github", ProtocolName: "github"},
+		}
+		out := formatDirectEffectiveTools(effective, cfg, &cfg.Protocols[0])
+		if len(out) != 2 || out[0]["name"] != "get__deep__item" || out[1]["name"] != "read_file" {
+			t.Fatalf("unexpected direct tool names: %#v", out)
+		}
+	})
 }

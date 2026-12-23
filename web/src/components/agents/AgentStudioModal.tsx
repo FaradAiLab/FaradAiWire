@@ -119,13 +119,7 @@ export const AgentStudioModal: React.FC<AgentStudioModalProps> = ({
     const allTools = agent.tools || []
     setAvailableTools(allTools)
 
-    if (agent.config?.enabled_tools && agent.config.enabled_tools.length > 0) {
-      setScopedTools(agent.config.enabled_tools)
-    } else {
-      setScopedTools(
-        allTools.map((t) => (rMode === 'direct' ? t.raw_name || t.name : t.canonical_name || t.name))
-      )
-    }
+    setScopedTools(agent.config?.tool_overrides?.enabled_tools ?? agent.config?.enabled_tools ?? [])
 
     setToolGovernance(agent.config?.tool_governance || {})
     setRateLimit(
@@ -267,13 +261,6 @@ export const AgentStudioModal: React.FC<AgentStudioModalProps> = ({
       }
 
       setAvailableTools(toolsAccum)
-      if (scopedTools.length === 0) {
-        setScopedTools(
-          toolsAccum.map((t) =>
-            routingMode === 'direct' ? (t.raw_name || t.name) : (t.canonical_name || t.name)
-          )
-        )
-      }
     } finally {
       setDiscoveringTools(false)
     }
@@ -354,15 +341,12 @@ export const AgentStudioModal: React.FC<AgentStudioModalProps> = ({
     if (e) e.preventDefault()
     if (!agentName.trim()) return
 
-    const isAllToolsScoped =
-      availableTools.length > 0 && scopedTools.length === availableTools.length
-
     const payload: Record<string, unknown> = {
       agent_name: agentName.trim(),
       description: description.trim(),
       routing_mode: routingMode,
       protocol_ids: selectedProtocols,
-      enabled_tools: isAllToolsScoped ? undefined : scopedTools,
+      enabled_tools: scopedTools,
       tool_governance: Object.keys(toolGovernance).length > 0 ? toolGovernance : undefined,
       restore_retained_protocols: restoredProtocols.length > 0 ? restoredProtocols : undefined,
       rate_limit: rateLimit,
@@ -384,6 +368,7 @@ export const AgentStudioModal: React.FC<AgentStudioModalProps> = ({
         )
       } else {
         await api.updateAgent(agentName.trim(), payload)
+        await reloadFromRemote(agentName.trim())
         if (sourceTab === 'pipeline') {
           showBanner('success', 'Traffic rate limits & loop protection rules saved. Checkpoint archived.')
         } else if (sourceTab === 'guardrails') {
@@ -653,6 +638,7 @@ export const AgentStudioModal: React.FC<AgentStudioModalProps> = ({
               availableTools={availableTools}
               scopedTools={scopedTools}
               onToggleToolScoping={handleToggleToolScoping}
+              onSetScopedTools={setScopedTools}
               onDiscoverTools={handleDiscoverTools}
               isDiscoveringTools={discoveringTools}
               allowStdio={allowStdio}

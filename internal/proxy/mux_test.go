@@ -284,9 +284,10 @@ func TestAgentSessionBridge_ToolRoutingWithBridge(t *testing.T) {
 		AgentName:   agentName,
 		RoutingMode: "aggregated",
 		Protocols: []agent.ProtocolConfig{
-			{ID: "proto-db", Name: "dummy-mcp-db", Type: "sse", URLOrCommand: s1.URL + "/sse"},
-			{ID: "proto-api", Name: "dummy-mcp-api", Type: "sse", URLOrCommand: s2.URL + "/sse"},
+			{ID: "proto-db", Name: "dummy-mcp-db", Type: "sse", URLOrCommand: s1.URL + "/sse", AllowedTools: []string{"query_users"}},
+			{ID: "proto-api", Name: "dummy-mcp-api", Type: "sse", URLOrCommand: s2.URL + "/sse", AllowedTools: []string{"deploy_service"}},
 		},
+		EnabledTools: []string{"query_users", "deploy_service"},
 	}
 	cfgBytes, _ := json.Marshal(agentCfg)
 	_ = os.WriteFile(filepath.Join(agentCurrent, "config.json"), cfgBytes, 0644)
@@ -397,9 +398,10 @@ func TestAgentSessionBridge_JITLazyReconnectOnDegraded(t *testing.T) {
 		AgentName:   agentName,
 		RoutingMode: "aggregated",
 		Protocols: []agent.ProtocolConfig{
-			{ID: "proto-db", Name: "dummy-mcp-db", Type: "sse", URLOrCommand: s1.URL + "/sse"},
-			{ID: "proto-api", Name: "dummy-mcp-api", Type: "sse", URLOrCommand: server2URL + "/sse"},
+			{ID: "proto-db", Name: "dummy-mcp-db", Type: "sse", URLOrCommand: s1.URL + "/sse", AllowedTools: []string{"query_users"}},
+			{ID: "proto-api", Name: "dummy-mcp-api", Type: "sse", URLOrCommand: server2URL + "/sse", AllowedTools: []string{"deploy_service"}},
 		},
+		EnabledTools: []string{"query_users", "deploy_service"},
 	}
 	cfgBytes, _ := json.Marshal(agentCfg)
 	_ = os.WriteFile(filepath.Join(agentCurrent, "config.json"), cfgBytes, 0644)
@@ -542,8 +544,9 @@ func TestDualTransport_StatefulSSE_vs_StatelessHTTP(t *testing.T) {
 		AgentName:   agentName,
 		RoutingMode: "aggregated",
 		Protocols: []agent.ProtocolConfig{
-			{ID: "proto-db", Name: "dummy-db", Type: "sse", URLOrCommand: mcpServer.URL + "/sse"},
+			{ID: "proto-db", Name: "dummy-db", Type: "sse", URLOrCommand: mcpServer.URL + "/sse", AllowedTools: []string{"query_users"}},
 		},
+		EnabledTools: []string{"query_users"},
 	}
 	cfgBytes, _ := json.Marshal(agentCfg)
 	_ = os.WriteFile(filepath.Join(agentCurrent, "config.json"), cfgBytes, 0644)
@@ -797,8 +800,10 @@ func TestStreamableHTTP_IngressRouting(t *testing.T) {
 				URLOrCommand: upstreamServer.URL + "/mcp",
 				AuthToken:    "upstream-bearer-secret",
 				Headers:      map[string]string{"X-Custom-Api-Key": "custom-val-123"},
+				AllowedTools: []string{"fetch_doc"},
 			},
 		},
+		EnabledTools: []string{"fetch_doc"},
 	}
 	cfgBytes, _ := json.Marshal(agentCfg)
 	_ = os.WriteFile(filepath.Join(agentCurrent, "config.json"), cfgBytes, 0644)

@@ -64,13 +64,22 @@ func (m *mockAggregatorRepo) ArchiveAgentCurrent(agentName string) error        
 func TestManifestAggregator_CompileToolsList_ExplicitAgent(t *testing.T) {
 	repo := &mockAggregatorRepo{
 		configs: map[string]*RouteConfig{
-			"sec-agent": {AgentName: "sec-agent"},
+			"sec-agent": {
+				AgentName:   "sec-agent",
+				RoutingMode: "direct",
+				Protocols: []ProtocolConfig{
+					{ID: "default", Name: "default", AllowedTools: []string{"port_scan", "simple_ping"}},
+				},
+				EnabledTools: []string{"port_scan", "simple_ping"},
+			},
 		},
 		manifests: map[string][]ToolMetadata{
 			"sec-agent": {
 				{
-					Name:        "port_scan",
-					Description: "Scans network ports",
+					Name:         "port_scan",
+					ProtocolID:   "default",
+					ProtocolName: "default",
+					Description:  "Scans network ports",
 					InputSchema: map[string]interface{}{
 						"type": "object",
 						"properties": map[string]interface{}{
@@ -79,7 +88,9 @@ func TestManifestAggregator_CompileToolsList_ExplicitAgent(t *testing.T) {
 					},
 				},
 				{
-					Name: "simple_ping",
+					Name:         "simple_ping",
+					ProtocolID:   "default",
+					ProtocolName: "default",
 					// Nil InputSchema and empty description to test defaults
 				},
 			},
@@ -122,11 +133,18 @@ func TestManifestAggregator_CompileToolsList_ExplicitAgent(t *testing.T) {
 func TestManifestAggregator_CompileToolsList_DefaultFallback(t *testing.T) {
 	repo := &mockAggregatorRepo{
 		configs: map[string]*RouteConfig{
-			"default": {AgentName: "default"},
+			"default": {
+				AgentName:   "default",
+				RoutingMode: "direct",
+				Protocols: []ProtocolConfig{
+					{ID: "def", Name: "def", AllowedTools: []string{"def_tool"}},
+				},
+				EnabledTools: []string{"def_tool"},
+			},
 		},
 		manifests: map[string][]ToolMetadata{
 			"default": {
-				{Name: "def_tool"},
+				{Name: "def_tool", ProtocolID: "def", ProtocolName: "def"},
 			},
 		},
 	}
@@ -187,9 +205,10 @@ func TestManifestAggregator_AllowedToolsWhitelist(t *testing.T) {
 						Name:         "slack",
 						Type:         "sse",
 						URLOrCommand: "https://mcp.slack.internal",
-						// No AllowedTools: all tools permitted
+						// Empty AllowedTools: default-deny (0 tools permitted)
 					},
 				},
+				EnabledTools: []string{"github__create_issue", "github__read_file", "github__delete_repository", "slack__post_message"},
 			},
 		},
 		manifests: map[string][]ToolMetadata{
@@ -226,16 +245,16 @@ func TestManifestAggregator_AllowedToolsWhitelist(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// github__delete_repository must be omitted by the whitelist!
-	// Expected: github__create_issue, github__read_file, slack__post_message
-	if len(tools) != 3 {
-		t.Fatalf("expected 3 permitted tools, got %d: %+v", len(tools), tools)
+	// github__delete_repository and slack__post_message (empty Layer 1) must be omitted (default-deny)!
+	// Expected: github__create_issue, github__read_file
+	if len(tools) != 2 {
+		t.Fatalf("expected 2 permitted tools under default-deny, got %d: %+v", len(tools), tools)
 	}
 
 	for _, tool := range tools {
 		name := tool["name"].(string)
-		if name == "github__delete_repository" {
-			t.Errorf("unapproved tool 'github__delete_repository' was NOT filtered out by whitelist!")
+		if name == "github__delete_repository" || name == "slack__post_message" {
+			t.Errorf("unapproved tool '%s' was NOT filtered out by default-deny whitelist!", name)
 		}
 	}
 }
@@ -248,16 +267,19 @@ func TestManifestAggregator_CompileToolsList_AggregatedNamespacing(t *testing.T)
 				RoutingMode: "aggregated",
 				Protocols: []ProtocolConfig{
 					{
-						ID:   "context7",
-						Name: "Context7 Live Docs & Code Context",
-						Type: "http",
+						ID:           "context7",
+						Name:         "Context7 Live Docs & Code Context",
+						Type:         "http",
+						AllowedTools: []string{"resolve-library-id", "query-docs"},
 					},
 					{
-						ID:   "tavily",
-						Name: "Tavily AI Search",
-						Type: "sse",
+						ID:           "tavily",
+						Name:         "Tavily AI Search",
+						Type:         "sse",
+						AllowedTools: []string{"tavily_search"},
 					},
 				},
+				EnabledTools: []string{"resolve-library-id", "query-docs", "tavily_search"},
 			},
 		},
 		manifests: map[string][]ToolMetadata{
@@ -326,11 +348,13 @@ func TestManifestAggregator_CompileToolsList_DirectRoutingMode(t *testing.T) {
 				RoutingMode: "direct",
 				Protocols: []ProtocolConfig{
 					{
-						ID:   "context7",
-						Name: "Context7 Live Docs & Code Context",
-						Type: "http",
+						ID:           "context7",
+						Name:         "Context7 Live Docs & Code Context",
+						Type:         "http",
+						AllowedTools: []string{"resolve-library-id"},
 					},
 				},
+				EnabledTools: []string{"resolve-library-id"},
 			},
 		},
 		manifests: map[string][]ToolMetadata{

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1388,5 +1389,170 @@ func TestAdminServer_AllowStdioFalse_FailClosedAcrossAllPaths(t *testing.T) {
 	}, transport.DefaultSafeOptions(), time.Second)
 	if out.err == nil || !strings.Contains(strings.ToLower(out.err.Error()), "stdio") {
 		t.Fatalf("expected probeSingleProtocol to fail closed on stdio when allow_stdio=false, got %+v", out)
+	}
+}
+
+func TestHandleUpdateProtocol_PreservesAndPropagatesAllowedTools(t *testing.T) {
+	agentsDir := t.TempDir()
+	protocolsDir := t.TempDir()
+
+	agentRepo := agent.NewFSRepository(agentsDir)
+	protoStore, err := protocol.NewFSStore(protocolsDir)
+	if err != nil {
+		t.Fatalf("NewFSStore: %v", err)
+	}
+	if err := protoStore.Save(&protocol.Protocol{
+		ID:           "gh",
+		Name:         "github",
+		Type:         "http",
+		URLOrCommand: "https://mcp.example.com/mcp",
+		AllowedTools: []string{"get_issue"},
+	}); err != nil {
+		t.Fatalf("Save protocol: %v", err)
+	}
+	if err := agentRepo.SaveAgentConfig("dev", &agent.RouteConfig{
+		AgentID:     "dev",
+		AgentName:   "dev",
+		RoutingMode: "aggregated",
+		Protocols: []agent.ProtocolConfig{
+			{ID: "gh", Name: "github", Type: "http", URLOrCommand: "https://mcp.example.com/mcp", AllowedTools: []string{"get_issue"}},
+		},
+		EnabledTools: []string{"gh__get_issue", "gh__list_repos"},
+	}); err != nil {
+		t.Fatalf("SaveAgentConfig: %v", err)
+	}
+
+	server := newTestAdminServer(func(d *AdminDependencies) {
+		d.AgentRepo = agentRepo
+		d.ProtocolStore = protoStore
+	})
+	handler := server.Handler()
+
+	// 1. Metadata-only PUT (allowed_tools omitted) preserves existing Layer 1 allowlist.
+	metaReq := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","description":"updated","type":"http","url_or_command":"https://mcp.example.com/mcp"}`))
+	metaReq.Header.Set("Content-Type", "application/json")
+	metaRec := httptest.NewRecorder()
+	handler.ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("meta PUT = %d: %s", metaRec.Code, metaRec.Body.String())
+	}
+	stored, err := protoStore.Get("gh")
+	if err != nil || len(stored.AllowedTools) != 1 || stored.AllowedTools[0] != "get_issue" {
+		t.Fatalf("expected omitted allowed_tools to be preserved, got %#v (err=%v)", stored, err)
+	}
+
+	// 2. Explicit allowed_tools update propagates to attached agent profiles.
+	updReq := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":["get_issue","list_repos"]}`))
+	updReq.Header.Set("Content-Type", "application/json")
+	updRec := httptest.NewRecorder()
+	handler.ServeHTTP(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("allowlist PUT = %d: %s", updRec.Code, updRec.Body.String())
+	}
+	agentCfg, err := agentRepo.GetAgentConfig("dev")
+	if err != nil {
+		t.Fatalf("GetAgentConfig: %v", err)
+	}
+	if len(agentCfg.Protocols[0].AllowedTools) != 2 || agentCfg.Protocols[0].AllowedTools[1] != "list_repos" {
+		t.Fatalf("expected propagated allowed_tools [get_issue list_repos], got %#v", agentCfg.Protocols[0].AllowedTools)
+	}
+
+	// 3. Explicit empty allowed_tools: [] clears Layer 1 allowlist on both store and attached profiles.
+	clearReq := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":[]}`))
+	clearReq.Header.Set("Content-Type", "application/json")
+	clearRec := httptest.NewRecorder()
+	handler.ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clear PUT = %d: %s", clearRec.Code, clearRec.Body.String())
+	}
+	stored, _ = protoStore.Get("gh")
+	agentCfg, _ = agentRepo.GetAgentConfig("dev")
+	if len(stored.AllowedTools) != 0 || len(agentCfg.Protocols[0].AllowedTools) != 0 {
+		t.Fatalf("expected explicit empty allowed_tools to clear store and profile, got store=%#v agent=%#v", stored.AllowedTools, agentCfg.Protocols[0].AllowedTools)
+	}
+
+	// 4. Finding #3: Protocol ID matching must NOT collide with another protocol's Name.
+	if err := agentRepo.SaveAgentConfig("collision-check", &agent.RouteConfig{
+		AgentID:     "collision-check",
+		AgentName:   "collision-check",
+		RoutingMode: "aggregated",
+		Protocols: []agent.ProtocolConfig{
+			{ID: "custom_1", Name: "gh", Type: "http", URLOrCommand: "https://other.example.com/mcp", AllowedTools: []string{"keep_me"}},
+			{ID: "gh", Name: "github", Type: "http", URLOrCommand: "https://mcp.example.com/mcp", AllowedTools: []string{"old"}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveAgentConfig collision-check: %v", err)
+	}
+	colReq := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":["get_issue"]}`))
+	colReq.Header.Set("Content-Type", "application/json")
+	colRec := httptest.NewRecorder()
+	handler.ServeHTTP(colRec, colReq)
+	if colRec.Code != http.StatusOK {
+		t.Fatalf("collision PUT = %d: %s", colRec.Code, colRec.Body.String())
+	}
+	colCfg, _ := agentRepo.GetAgentConfig("collision-check")
+	if len(colCfg.Protocols[0].AllowedTools) != 1 || colCfg.Protocols[0].AllowedTools[0] != "keep_me" {
+		t.Fatalf("expected unrelated protocol custom_1 (name=gh) untouched, got %#v", colCfg.Protocols[0].AllowedTools)
+	}
+	if len(colCfg.Protocols[1].AllowedTools) != 1 || colCfg.Protocols[1].AllowedTools[0] != "get_issue" {
+		t.Fatalf("expected protocol gh updated to [get_issue], got %#v", colCfg.Protocols[1].AllowedTools)
+	}
+
+	// 5. Finding #5: Concurrent PUT /admin/protocols/{id} and PUT /admin/agents/{name} must not lose updates.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":["get_issue","list_repos"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPut, "/admin/agents/collision-check", strings.NewReader(`{"enabled_tools":["gh__get_issue","gh__list_repos"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	wg.Wait()
+
+	finalCfg, err := agentRepo.GetAgentConfig("collision-check")
+	if err != nil {
+		t.Fatalf("GetAgentConfig final: %v", err)
+	}
+	if len(finalCfg.EnabledTools) != 2 {
+		t.Fatalf("lost agent EnabledTools update under concurrency: %#v", finalCfg.EnabledTools)
+	}
+	if len(finalCfg.Protocols[1].AllowedTools) != 2 {
+		t.Fatalf("lost protocol AllowedTools update under concurrency: %#v", finalCfg.Protocols[1].AllowedTools)
+	}
+
+	// 6. Second-pass Finding #1: Concurrent PUT /admin/protocols/{id} must keep protocolStore and agentRepo consistent.
+	var syncWG sync.WaitGroup
+	syncWG.Add(2)
+	go func() {
+		defer syncWG.Done()
+		req := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":["tool_a"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	go func() {
+		defer syncWG.Done()
+		req := httptest.NewRequest(http.MethodPut, "/admin/protocols/gh", strings.NewReader(`{"name":"github","type":"http","url_or_command":"https://mcp.example.com/mcp","allowed_tools":["tool_b"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	syncWG.Wait()
+
+	finalStoreProto, err := protoStore.Get("gh")
+	if err != nil {
+		t.Fatalf("protoStore.Get final: %v", err)
+	}
+	finalAgentCfg, err := agentRepo.GetAgentConfig("collision-check")
+	if err != nil {
+		t.Fatalf("GetAgentConfig final consistency: %v", err)
+	}
+	if len(finalStoreProto.AllowedTools) != 1 || len(finalAgentCfg.Protocols[1].AllowedTools) != 1 ||
+		finalStoreProto.AllowedTools[0] != finalAgentCfg.Protocols[1].AllowedTools[0] {
+		t.Fatalf("split-brain between protocolStore (%#v) and agentRepo (%#v)", finalStoreProto.AllowedTools, finalAgentCfg.Protocols[1].AllowedTools)
 	}
 }

@@ -47,6 +47,7 @@ func TestHandleExportAgentNativeMCP(t *testing.T) {
 				AllowedTools: []string{"get_issue"},
 			},
 		},
+		EnabledTools: []string{"github__get_issue"},
 	}
 	if err := repo.SaveAgentConfig("dev-agent", route); err != nil {
 		t.Fatalf("SaveAgentConfig: %v", err)

@@ -395,7 +395,7 @@ func (s *SSEProxy) writeRoutingError(w http.ResponseWriter, r *http.Request, err
 	})
 }
 
-func (s *SSEProxy) onDirectEndpoint(targetURLStr, agentName, ownerAPIKeyID string) func(string, string) {
+func (s *SSEProxy) onDirectEndpoint(targetURLStr, agentName, protocolID, ownerAPIKeyID string) func(string, string) {
 	return func(gatewaySessionID, cleanData string) {
 		var evictedSID string
 		s.mu.Lock()
@@ -410,6 +410,7 @@ func (s *SSEProxy) onDirectEndpoint(targetURLStr, agentName, ownerAPIKeyID strin
 				targetURL:     targetURLStr,
 				backendPath:   cleanData,
 				agentName:     agentName,
+				protocolID:    protocolID,
 				ownerAPIKeyID: ownerAPIKeyID,
 				timestamp:     time.Now(),
 			}

@@ -24,23 +24,50 @@ type ProtocolConfig struct {
 	AllowedTools []string          `json:"allowed_tools,omitempty"`
 }
 
-// IsToolAllowed returns true if toolName is permitted under the protocol's allowed_tools whitelist.
-// If AllowedTools is empty or nil, all tools are permitted by default.
-func (p *ProtocolConfig) IsToolAllowed(toolName string) bool {
-	if p == nil || len(p.AllowedTools) == 0 {
-		return true
+// isToolAllowedForProtocol evaluates a Layer 1 protocol allowlist with zero heap allocations.
+// Default-deny: returns false when proto is nil, toolName is blank, or allowedTools is empty.
+// Strips a "prefix__" segment only when the prefix matches proto, preserving raw tool names containing "__".
+func isToolAllowedForProtocol(proto *ProtocolConfig, allowedTools []string, toolName string) bool {
+	if proto == nil || strings.TrimSpace(toolName) == "" || len(allowedTools) == 0 {
+		return false
 	}
-	cleanName := toolName
-	if strings.Contains(toolName, "__") {
-		parts := strings.SplitN(toolName, "__", 2)
-		cleanName = parts[1]
+	protoSlug := GetProtocolSlug(proto)
+	_, protoHash4, protoHasHash := extractTrailingHash4(protoSlug)
+	if !protoHasHash {
+		_, protoHash4, protoHasHash = extractTrailingHash4(proto.ID)
 	}
-	for _, allowed := range p.AllowedTools {
-		if strings.EqualFold(allowed, toolName) || strings.EqualFold(allowed, cleanName) {
+
+	cleanIncoming := toolName
+	if prefix, rest, ok := strings.Cut(toolName, "__"); ok && singleProtocolMatchesPrefix(proto, protoSlug, protoHash4, protoHasHash, prefix) {
+		cleanIncoming = rest
+	}
+
+	for _, allowed := range allowedTools {
+		trimmed := strings.TrimSpace(allowed)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(trimmed, toolName) {
+			return true
+		}
+		cleanEntry := trimmed
+		if entryPrefix, rest, ok := strings.Cut(trimmed, "__"); ok && singleProtocolMatchesPrefix(proto, protoSlug, protoHash4, protoHasHash, entryPrefix) {
+			cleanEntry = rest
+		}
+		if strings.EqualFold(cleanEntry, cleanIncoming) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsToolAllowed returns true if toolName is permitted under the protocol's allowed_tools whitelist.
+// Default-deny: if AllowedTools is empty or nil, zero tools are permitted.
+func (p *ProtocolConfig) IsToolAllowed(toolName string) bool {
+	if p == nil {
+		return false
+	}
+	return isToolAllowedForProtocol(p, p.AllowedTools, toolName)
 }
 
 // IsStdio returns true if the protocol executes a local subprocess via stdin/stdout.
@@ -418,21 +445,13 @@ type ToolTargetInfo struct {
 }
 
 // IsToolAllowed returns true if toolName is permitted under the resolved target's allowed_tools whitelist.
+// Default-deny: if AllowedTools is empty or nil, zero tools are permitted.
 func (t *ToolTargetInfo) IsToolAllowed(toolName string) bool {
-	if t == nil || len(t.AllowedTools) == 0 {
-		return true
+	if t == nil {
+		return false
 	}
-	cleanName := toolName
-	if strings.Contains(toolName, "__") {
-		parts := strings.SplitN(toolName, "__", 2)
-		cleanName = parts[1]
-	}
-	for _, allowed := range t.AllowedTools {
-		if strings.EqualFold(allowed, toolName) || strings.EqualFold(allowed, cleanName) {
-			return true
-		}
-	}
-	return false
+	proto := ProtocolConfig{ID: t.ProtocolID, Name: t.ProtocolName}
+	return isToolAllowedForProtocol(&proto, t.AllowedTools, toolName)
 }
 
 // IsStdio returns true if the tool target executes via local stdio subprocess.
@@ -867,28 +886,32 @@ func ruleEntryMatchesTool(configuredEntry, incomingToolName, cleanName string, i
 }
 
 // IsToolAllowed returns true if toolName is allowed under the agent's Layer 2 scoping rules.
-// If neither EnabledTools nor ToolOverrides.EnabledTools is configured, all tools are permitted by default at Layer 2.
+// Default-deny: if neither ToolOverrides.EnabledTools nor EnabledTools contains a matching tool, access is denied.
 func (r *RouteConfig) IsToolAllowed(toolName string) bool {
-	if r == nil {
-		return true
+	if r == nil || strings.TrimSpace(toolName) == "" {
+		return false
 	}
 
 	// Resolve enabled list (from ToolOverrides.EnabledTools or EnabledTools)
 	var enabledList []string
-	if r.ToolOverrides != nil && len(r.ToolOverrides.EnabledTools) > 0 {
+	if r.ToolOverrides != nil && r.ToolOverrides.EnabledTools != nil {
 		enabledList = r.ToolOverrides.EnabledTools
-	} else if len(r.EnabledTools) > 0 {
+	} else {
 		enabledList = r.EnabledTools
 	}
 
 	if len(enabledList) == 0 {
-		return true // No Layer 2 restriction
+		return false // Default-deny: no tools explicitly enabled
 	}
 
 	cleanName, incomingProto, incomingSlug, incomingHash4, hasHash, _ := r.splitIncomingTool(toolName)
 	var formattedIncoming string
 	for _, allowed := range enabledList {
-		if ruleEntryMatchesTool(allowed, toolName, cleanName, incomingProto, incomingSlug, incomingHash4, hasHash, &formattedIncoming) {
+		trimmed := strings.TrimSpace(allowed)
+		if trimmed == "" {
+			continue
+		}
+		if ruleEntryMatchesTool(trimmed, toolName, cleanName, incomingProto, incomingSlug, incomingHash4, hasHash, &formattedIncoming) {
 			return true
 		}
 	}
@@ -922,25 +945,52 @@ func (r *RouteConfig) GetToolGovernanceMode(toolName string) (ToolGovernanceMode
 	return "", false
 }
 
-// ComputeEffectiveTools computes the intersection of protocol whitelists and agent-level tool overrides.
+// ComputeEffectiveTools computes the strict default-deny intersection of Layer 1 protocol whitelists
+// and Layer 2 agent-level enabled tools, discarding orphaned tools from detached protocols.
 func (r *RouteConfig) ComputeEffectiveTools(manifestTools []ToolMetadata) []ToolMetadata {
-	if r == nil {
-		return manifestTools
+	effective := make([]ToolMetadata, 0)
+	if r == nil || len(manifestTools) == 0 {
+		return effective
 	}
-	var effective []ToolMetadata
+	// Resolve Layer 2 list upfront: O(1) early return under default-deny when empty.
+	var enabledList []string
+	if r.ToolOverrides != nil && r.ToolOverrides.EnabledTools != nil {
+		enabledList = r.ToolOverrides.EnabledTools
+	} else {
+		enabledList = r.EnabledTools
+	}
+	if len(enabledList) == 0 {
+		return effective
+	}
+
 	for _, t := range manifestTools {
-		// Layer 1: Protocol whitelist
+		// Layer 1: Protocol whitelist (mandatory default-deny)
 		proto := r.FindProtocol(t.ProtocolID)
 		if proto == nil {
 			proto = r.FindProtocol(t.ProtocolName)
 		}
-		if proto != nil && len(proto.AllowedTools) > 0 {
-			if !proto.IsToolAllowed(t.Name) && !proto.IsToolAllowed(t.RawName) && !proto.IsToolAllowed(t.CanonicalName) {
-				continue
-			}
+		if proto == nil {
+			continue // Discard orphaned tools from detached protocols.
 		}
-		// Layer 2: Agent tool scoping
-		if !r.IsToolAllowed(t.Name) && !r.IsToolAllowed(t.RawName) && !r.IsToolAllowed(t.CanonicalName) {
+		l1Allowed := proto.IsToolAllowed(t.Name)
+		if !l1Allowed && t.RawName != "" && t.RawName != t.Name {
+			l1Allowed = proto.IsToolAllowed(t.RawName)
+		}
+		if !l1Allowed && t.CanonicalName != "" && t.CanonicalName != t.Name && t.CanonicalName != t.RawName {
+			l1Allowed = proto.IsToolAllowed(t.CanonicalName)
+		}
+		if !l1Allowed {
+			continue
+		}
+		// Layer 2: Agent tool scoping (mandatory default-deny)
+		l2Allowed := r.IsToolAllowed(t.Name)
+		if !l2Allowed && t.RawName != "" && t.RawName != t.Name {
+			l2Allowed = r.IsToolAllowed(t.RawName)
+		}
+		if !l2Allowed && t.CanonicalName != "" && t.CanonicalName != t.Name && t.CanonicalName != t.RawName {
+			l2Allowed = r.IsToolAllowed(t.CanonicalName)
+		}
+		if !l2Allowed {
 			continue
 		}
 		effective = append(effective, t)

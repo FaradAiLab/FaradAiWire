@@ -436,8 +436,9 @@ func TestSSE_DirectAndAggregatedMessageRouting(t *testing.T) {
 		AgentName:   "routing-agent",
 		RoutingMode: "direct",
 		Protocols: []agent.ProtocolConfig{
-			{ID: "p1", Name: "backend-mcp", URLOrCommand: mockBackend.URL},
+			{ID: "p1", Name: "backend-mcp", URLOrCommand: mockBackend.URL, AllowedTools: []string{"test_tool"}},
 		},
+		EnabledTools: []string{"test_tool"},
 	}
 	cfgBytes, _ := json.Marshal(cfg)
 	_ = os.WriteFile(filepath.Join(agentDir, "routing-agent", "current", "config.json"), cfgBytes, 0644)
@@ -1069,7 +1070,7 @@ func TestSSEProxy_CanonicalRouting_WildcardGuards_And_DirectMCP(t *testing.T) {
 		if name == "mcp" || name == "message" {
 			mode = "aggregated"
 		}
-		cfg := fmt.Sprintf(`{"agent_name":%q,"routing_mode":%q,"protocols":[{"id":"github","name":"github","type":"http","url_or_command":%q}]}`, name, mode, mockBackend.URL+"/mcp")
+		cfg := fmt.Sprintf(`{"agent_name":%q,"routing_mode":%q,"protocols":[{"id":"github","name":"github","type":"http","url_or_command":%q,"allowed_tools":["echo"]}],"enabled_tools":["echo"]}`, name, mode, mockBackend.URL+"/mcp")
 		_ = os.WriteFile(filepath.Join(tempAgents, name, "current", "config.json"), []byte(cfg), 0600)
 	}
 
@@ -1170,7 +1171,7 @@ func TestDirectMode_ScopedKey_MessageCallbackPreserved(t *testing.T) {
 
 	tempAgents := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(tempAgents, "alpha", "current"), 0755)
-	cfg := fmt.Sprintf(`{"agent_name":"alpha","routing_mode":"direct","protocols":[{"id":"github","name":"github","type":"http","url_or_command":%q}]}`, mockBackend.URL+"/mcp")
+	cfg := fmt.Sprintf(`{"agent_name":"alpha","routing_mode":"direct","protocols":[{"id":"github","name":"github","type":"http","url_or_command":%q,"allowed_tools":["echo"]}],"enabled_tools":["echo"]}`, mockBackend.URL+"/mcp")
 	_ = os.WriteFile(filepath.Join(tempAgents, "alpha", "current", "config.json"), []byte(cfg), 0600)
 
 	repo := agent.NewFSRepository(tempAgents, "")

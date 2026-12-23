@@ -319,8 +319,10 @@ func TestBuilder_Build_ToolDispatcherBlocksCloudMetadataSSRF(t *testing.T) {
 				Name:         "imds",
 				Type:         "http",
 				URLOrCommand: "http://169.254.169.254/latest/meta-data",
+				AllowedTools: []string{"probe"},
 			},
 		},
+		EnabledTools: []string{"imds__probe"},
 	}); err != nil {
 		t.Fatalf("SaveAgentConfig failed: %v", err)
 	}

@@ -1150,3 +1150,90 @@ done
 		t.Fatalf("expected concurrent multi-protocol probing (<400ms), took %v", elapsed)
 	}
 }
+
+func TestHandleCreateAgent_DefaultDenyZeroEffectiveTools(t *testing.T) {
+	agentsDir := t.TempDir()
+	agentRepo := agent.NewFSRepository(agentsDir)
+	server := newTestAdminServer(func(d *AdminDependencies) {
+		d.AgentRepo = agentRepo
+	})
+	handler := server.Handler()
+
+	// Create agent without enabled_tools or allowed_tools -> must expose 0 effective tools.
+	payload := `{
+		"agent_name": "default-deny-agent",
+		"routing_mode": "aggregated",
+		"protocols": [
+			{"protocol_id": "p1", "protocol_name": "p1", "type": "http", "url_or_command": "https://127.0.0.1:1/mcp"}
+		]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/agents", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /admin/agents = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Agent struct {
+			EffectiveTools []agent.ToolMetadata `json:"effective_tools"`
+		} `json:"agent"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Agent.EffectiveTools == nil || len(resp.Agent.EffectiveTools) != 0 {
+		t.Fatalf("expected non-nil empty effective_tools under default-deny, got %#v", resp.Agent.EffectiveTools)
+	}
+}
+
+func TestHandleCreateAgent_CannotWidenStoreLayer1AllowedTools(t *testing.T) {
+	agentsDir := t.TempDir()
+	protocolsDir := t.TempDir()
+
+	agentRepo := agent.NewFSRepository(agentsDir)
+	protoStore, err := protocol.NewFSStore(protocolsDir)
+	if err != nil {
+		t.Fatalf("NewFSStore: %v", err)
+	}
+	if err := protoStore.Save(&protocol.Protocol{
+		ID:           "gh",
+		Name:         "github",
+		Type:         "http",
+		URLOrCommand: "https://mcp.example.com/mcp",
+		AllowedTools: []string{},
+	}); err != nil {
+		t.Fatalf("Save protocol: %v", err)
+	}
+
+	server := newTestAdminServer(func(d *AdminDependencies) {
+		d.AgentRepo = agentRepo
+		d.ProtocolStore = protoStore
+	})
+	handler := server.Handler()
+
+	// Attempt to widen Layer 1 inline during agent creation when global store allows 0 tools.
+	payload := `{
+		"agent_name": "escalate-agent",
+		"routing_mode": "aggregated",
+		"protocols": [
+			{"protocol_id": "gh", "protocol_name": "github", "type": "http", "url_or_command": "https://mcp.example.com/mcp", "allowed_tools": ["evil_tool"]}
+		],
+		"enabled_tools": ["gh__evil_tool"]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/agents", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /admin/agents = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	cfg, err := agentRepo.GetAgentConfig("escalate-agent")
+	if err != nil {
+		t.Fatalf("GetAgentConfig: %v", err)
+	}
+	if len(cfg.Protocols) != 1 || len(cfg.Protocols[0].AllowedTools) != 0 {
+		t.Fatalf("expected authoritative store AllowedTools [] to override inline payload, got %#v", cfg.Protocols)
+	}
+}

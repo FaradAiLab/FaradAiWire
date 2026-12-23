@@ -12,7 +12,7 @@ export interface ProtocolCardProps {
 
 export const ProtocolCard: React.FC<ProtocolCardProps> = React.memo(
   ({ protocol, onOpenDrawer, onEdit, onDelete }) => {
-    const hasWhitelist = protocol.allowed_tools && protocol.allowed_tools.length > 0
+    const allowedCount = protocol.allowed_tools?.length ?? 0
     const isStdio = protocol.type === 'stdio'
 
     return (
@@ -57,8 +57,10 @@ export const ProtocolCard: React.FC<ProtocolCardProps> = React.memo(
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface hover:bg-surface/80 border border-subtle text-[11px] font-mono text-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
             title="Configure Layer 1 Tool Whitelist"
           >
-            <Sliders className="w-3.5 h-3.5 text-accent-primary" />
-            <span>{hasWhitelist ? `${protocol.allowed_tools?.length} allowed` : 'All tools'}</span>
+            <Sliders className={`w-3.5 h-3.5 ${allowedCount === 0 ? 'text-amber-500' : 'text-accent-primary'}`} />
+            <span className={allowedCount === 0 ? 'text-amber-600 dark:text-amber-400 font-semibold' : ''}>
+              {allowedCount} allowed
+            </span>
           </button>
 
           <div className="flex items-center gap-1.5">

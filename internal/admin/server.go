@@ -121,6 +121,7 @@ type AdminServer struct {
 	safeHTTPClientCustom bool
 	safeHTTPClientOpts   transport.SafeTransportOptions
 	configMutMu          sync.Mutex
+	agentMutMu           sync.Mutex
 	keyStore             auth.KeyStore
 	protocolStore        protocol.Store
 	guardCatalog         guard.CatalogStore

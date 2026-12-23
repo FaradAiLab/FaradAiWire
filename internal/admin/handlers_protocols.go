@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -470,13 +471,44 @@ func (a *AdminServer) handleUpdateProtocol(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if existing, err := store.Get(protocolID); err == nil && existing != nil {
-		p.CreatedAt = existing.CreatedAt
-		p.HydrateMaskedSecrets(existing)
-	}
+	var (
+		saveErr      error
+		syncErr      error
+		updatedCount int
+	)
+	func() {
+		a.agentMutMu.Lock()
+		defer a.agentMutMu.Unlock()
 
-	if err := store.Save(&p); err != nil {
-		writeError(w, http.StatusInternalServerError, "SAVE_FAILED", err.Error())
+		if existing, err := store.Get(protocolID); err == nil && existing != nil {
+			p.CreatedAt = existing.CreatedAt
+			p.HydrateMaskedSecrets(existing)
+			// Preserve existing Layer 1 allowlist when the field is omitted (nil);
+			// an explicit JSON "allowed_tools": [] unmarshals as non-nil empty slice and clears it.
+			if p.AllowedTools == nil {
+				p.AllowedTools = slices.Clone(existing.AllowedTools)
+			}
+		}
+
+		if saveErr = store.Save(&p); saveErr != nil {
+			return
+		}
+
+		updatedCount, syncErr = a.syncProtocolAllowedToolsToAgentsLocked(r, protocolID, p.AllowedTools)
+	}()
+
+	if saveErr != nil {
+		writeError(w, http.StatusInternalServerError, "SAVE_FAILED", saveErr.Error())
+		return
+	}
+	if updatedCount > 0 {
+		a.triggerBestEffortReload(r, protocolID)
+	}
+	if syncErr != nil {
+		slog.ErrorContext(r.Context(), "Failed to propagate Layer 1 allowed_tools to attached agents",
+			slog.String("protocol_id", protocolID),
+			slog.String("error", syncErr.Error()))
+		writeError(w, http.StatusInternalServerError, "SYNC_FAILED", "Protocol saved, but failed to propagate allowed_tools to attached profiles: "+syncErr.Error())
 		return
 	}
 
@@ -486,6 +518,67 @@ func (a *AdminServer) handleUpdateProtocol(w http.ResponseWriter, r *http.Reques
 		"status":   "updated",
 		"protocol": p.MaskSecrets(),
 	})
+}
+
+func protocolConfigMatchesID(protoID, protoName, targetID string) bool {
+	if protoID != "" {
+		return strings.EqualFold(protoID, targetID)
+	}
+	return protoName != "" && strings.EqualFold(protoName, targetID)
+}
+
+// syncProtocolAllowedToolsToAgentsLocked propagates Layer 1 allowed_tools to attached profiles.
+// Caller must hold a.agentMutMu.
+func (a *AdminServer) syncProtocolAllowedToolsToAgentsLocked(r *http.Request, protocolID string, allowedTools []string) (int, error) {
+	if a.agentRepo == nil {
+		return 0, nil
+	}
+
+	snapshots, err := a.agentRepo.ListAgentSnapshots()
+	if err != nil {
+		return 0, fmt.Errorf("list agent snapshots: %w", err)
+	}
+
+	updatedCount := 0
+	var failedAgents []string
+	for _, snap := range snapshots {
+		if snap.Config == nil {
+			continue
+		}
+		needsUpdate := false
+		for i := range snap.Config.Protocols {
+			proto := &snap.Config.Protocols[i]
+			if protocolConfigMatchesID(proto.ID, proto.Name, protocolID) && !slices.Equal(proto.AllowedTools, allowedTools) {
+				needsUpdate = true
+				break
+			}
+		}
+		if !needsUpdate {
+			continue
+		}
+
+		updatedCfg := snap.Config.Clone()
+		for i := range updatedCfg.Protocols {
+			proto := &updatedCfg.Protocols[i]
+			if protocolConfigMatchesID(proto.ID, proto.Name, protocolID) {
+				proto.AllowedTools = slices.Clone(allowedTools)
+			}
+		}
+		if saveErr := a.agentRepo.SaveAgentConfig(snap.Name, updatedCfg); saveErr != nil {
+			slog.ErrorContext(r.Context(), "Failed to save updated Layer 1 allowed_tools for agent",
+				slog.String("agent", snap.Name),
+				slog.String("protocol_id", protocolID),
+				slog.String("error", saveErr.Error()))
+			failedAgents = append(failedAgents, snap.Name)
+			continue
+		}
+		updatedCount++
+	}
+
+	if len(failedAgents) > 0 {
+		return updatedCount, fmt.Errorf("failed updating profiles: %s", strings.Join(failedAgents, ", "))
+	}
+	return updatedCount, nil
 }
 
 // handleDeleteProtocol deletes an unused protocol definition (DELETE /admin/protocols/{id}).

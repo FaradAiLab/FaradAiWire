@@ -29,9 +29,20 @@ func evaluateSelectedToolsWithCatalog(route *agent.RouteConfig, proto agent.Prot
 	var outcome SelectionOutcome
 
 	layer2List := resolveLayer2List(route)
-	hasRestrictions := len(proto.AllowedTools) > 0 || len(layer2List) > 0
 
-	if !hasRestrictions {
+	// Strict default-deny: empty or whitespace-only Layer 1 or Layer 2 permits zero tools.
+	if !hasNonEmptyEntry(proto.AllowedTools) || !hasNonEmptyEntry(layer2List) {
+		outcome.Warnings = append(outcome.Warnings, Warning{
+			Code:     WarnZeroEffectiveTools,
+			Severity: SeverityWarning,
+			Server:   serverKey,
+			Message:  "Default-deny policy: both Layer 1 protocol allowed_tools and Layer 2 profile enabled_tools must explicitly permit at least one tool.",
+		})
+		if client == ClientWindsurf || client == ClientRooCode {
+			outcome.DisableServer = true
+		} else {
+			outcome.OmitServer = true
+		}
 		return outcome
 	}
 
@@ -115,13 +126,10 @@ func resolveLayer2List(route *agent.RouteConfig) []string {
 	if route == nil {
 		return nil
 	}
-	if route.ToolOverrides != nil && len(route.ToolOverrides.EnabledTools) > 0 {
+	if route.ToolOverrides != nil && route.ToolOverrides.EnabledTools != nil {
 		return route.ToolOverrides.EnabledTools
 	}
-	if len(route.EnabledTools) > 0 {
-		return route.EnabledTools
-	}
-	return nil
+	return route.EnabledTools
 }
 
 func indexManifestByProtocol(route *agent.RouteConfig, manifest []agent.ToolMetadata) [][]agent.ToolMetadata {
@@ -201,11 +209,20 @@ func effectiveRawToolName(t agent.ToolMetadata, proto agent.ProtocolConfig) stri
 	return t.Name
 }
 
+func hasNonEmptyEntry(entries []string) bool {
+	for _, entry := range entries {
+		if strings.TrimSpace(entry) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func isToolPermittedForProtocol(t agent.ToolMetadata, raw string, proto agent.ProtocolConfig, layer2List []string) bool {
-	if len(proto.AllowedTools) > 0 && !matchesAllowlist(proto.AllowedTools, t, raw, proto) {
+	if !hasNonEmptyEntry(proto.AllowedTools) || !matchesAllowlist(proto.AllowedTools, t, raw, proto) {
 		return false
 	}
-	if len(layer2List) > 0 && !matchesAllowlist(layer2List, t, raw, proto) {
+	if !hasNonEmptyEntry(layer2List) || !matchesAllowlist(layer2List, t, raw, proto) {
 		return false
 	}
 	return true

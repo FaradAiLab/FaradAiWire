@@ -118,37 +118,55 @@ func (a *AdminServer) handleCreateAgent(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID_IDENTIFIER", "Invalid agent name: "+err.Error())
 		return
 	}
-	if existing, _ := repo.GetAgentConfig(agentName); existing != nil {
-		writeError(w, http.StatusConflict, "AGENT_ALREADY_EXISTS", fmt.Sprintf("Agent '%s' already exists. Use PUT to update.", agentName))
-		return
-	}
-	if !validateAgentPayload(w, payload) {
-		return
-	}
+	var (
+		routingMode string
+		cfg         *agent.RouteConfig
+		aborted     bool
+		saveErr     error
+	)
+	func() {
+		a.agentMutMu.Lock()
+		defer a.agentMutMu.Unlock()
 
-	routingMode := cmp.Or(strings.ToLower(strings.TrimSpace(payload.RoutingMode)), "aggregated")
-	enrichedProtocols := a.enrichAgentProtocols(payload.Protocols, payload.ProtocolIDs)
-	if !a.isStdioAllowed() && rejectStdioAgentProtocols(w, enrichedProtocols) {
+		if existing, _ := repo.GetAgentConfig(agentName); existing != nil {
+			writeError(w, http.StatusConflict, "AGENT_ALREADY_EXISTS", fmt.Sprintf("Agent '%s' already exists. Use PUT to update.", agentName))
+			aborted = true
+			return
+		}
+		if !validateAgentPayload(w, payload) {
+			aborted = true
+			return
+		}
+
+		routingMode = cmp.Or(strings.ToLower(strings.TrimSpace(payload.RoutingMode)), "aggregated")
+		enrichedProtocols := a.enrichAgentProtocols(payload.Protocols, payload.ProtocolIDs)
+		if !a.isStdioAllowed() && rejectStdioAgentProtocols(w, enrichedProtocols) {
+			aborted = true
+			return
+		}
+		cfg = &agent.RouteConfig{
+			AgentID:            agentName,
+			AgentName:          agentName,
+			Description:        payload.Description,
+			RoutingMode:        routingMode,
+			Protocols:          enrichedProtocols,
+			EnabledTools:       payload.EnabledTools,
+			ToolOverrides:      payload.ToolOverrides,
+			ToolGovernance:     payload.ToolGovernance,
+			RetainedGovernance: payload.RetainedGovernance,
+			RateLimit:          payload.RateLimit,
+			LoopProtection:     payload.LoopProtection,
+			SchemaValidation:   payload.SchemaValidation,
+			Guard:              payload.Guard,
+		}
+
+		saveErr = repo.SaveAgentConfig(agentName, cfg)
+	}()
+	if aborted {
 		return
 	}
-	cfg := &agent.RouteConfig{
-		AgentID:            agentName,
-		AgentName:          agentName,
-		Description:        payload.Description,
-		RoutingMode:        routingMode,
-		Protocols:          enrichedProtocols,
-		EnabledTools:       payload.EnabledTools,
-		ToolOverrides:      payload.ToolOverrides,
-		ToolGovernance:     payload.ToolGovernance,
-		RetainedGovernance: payload.RetainedGovernance,
-		RateLimit:          payload.RateLimit,
-		LoopProtection:     payload.LoopProtection,
-		SchemaValidation:   payload.SchemaValidation,
-		Guard:              payload.Guard,
-	}
-
-	if err := repo.SaveAgentConfig(agentName, cfg); err != nil {
-		slog.ErrorContext(r.Context(), "Failed to persist new agent configuration", slog.String("agent", agentName), slog.String("error", err.Error()))
+	if saveErr != nil {
+		slog.ErrorContext(r.Context(), "Failed to persist new agent configuration", slog.String("agent", agentName), slog.String("error", saveErr.Error()))
 		writeError(w, http.StatusInternalServerError, "SAVE_FAILED", "Failed to save agent configuration")
 		return
 	}
@@ -180,12 +198,6 @@ func (a *AdminServer) handleUpdateAgent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	existingCfg, err := repo.GetAgentConfig(agentName)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Agent '%s' not found", agentName))
-		return
-	}
-
 	var payload AgentPayload
 	if err := decodeJSON(w, r, maxAdminBodyBytes, &payload); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid request body: "+err.Error())
@@ -195,21 +207,45 @@ func (a *AdminServer) handleUpdateAgent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	nextProtocols, protocolsUpdated := a.resolveNextAgentProtocols(payload, existingCfg.Protocols)
-	if protocolsUpdated && !a.isStdioAllowed() && rejectStdioAgentProtocols(w, nextProtocols) {
+	var (
+		updatedCfg       *agent.RouteConfig
+		protocolsUpdated bool
+		aborted          bool
+		saveErr          error
+	)
+	func() {
+		a.agentMutMu.Lock()
+		defer a.agentMutMu.Unlock()
+
+		existingCfg, err := repo.GetAgentConfig(agentName)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Agent '%s' not found", agentName))
+			aborted = true
+			return
+		}
+
+		var nextProtocols []agent.ProtocolConfig
+		nextProtocols, protocolsUpdated = a.resolveNextAgentProtocols(payload, existingCfg.Protocols)
+		if protocolsUpdated && !a.isStdioAllowed() && rejectStdioAgentProtocols(w, nextProtocols) {
+			aborted = true
+			return
+		}
+
+		var manifest []agent.ToolMetadata
+		if protocolsUpdated {
+			manifest, _ = repo.GetAgentManifest(agentName)
+		}
+
+		updatedCfg = existingCfg.Clone()
+		updatedCfg.ApplyUpdate(payload.ToUpdateSpec(nextProtocols, protocolsUpdated), manifest)
+
+		saveErr = repo.SaveAgentConfig(agentName, updatedCfg)
+	}()
+	if aborted {
 		return
 	}
-
-	var manifest []agent.ToolMetadata
-	if protocolsUpdated {
-		manifest, _ = repo.GetAgentManifest(agentName)
-	}
-
-	updatedCfg := existingCfg.Clone()
-	updatedCfg.ApplyUpdate(payload.ToUpdateSpec(nextProtocols, protocolsUpdated), manifest)
-
-	if err := repo.SaveAgentConfig(agentName, updatedCfg); err != nil {
-		slog.ErrorContext(r.Context(), "Failed to update agent configuration", slog.String("agent", agentName), slog.String("error", err.Error()))
+	if saveErr != nil {
+		slog.ErrorContext(r.Context(), "Failed to update agent configuration", slog.String("agent", agentName), slog.String("error", saveErr.Error()))
 		writeError(w, http.StatusInternalServerError, "UPDATE_FAILED", "Failed to update agent configuration")
 		return
 	}
@@ -263,18 +299,33 @@ func (a *AdminServer) handleDeleteAgent(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID_IDENTIFIER", "Invalid agent name: "+err.Error())
 		return
 	}
-	if _, err := repo.GetAgentConfig(agentName); err != nil {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Agent '%s' not found", agentName))
+	var (
+		aborted   bool
+		deleteErr error
+	)
+	func() {
+		a.agentMutMu.Lock()
+		defer a.agentMutMu.Unlock()
+
+		if _, err := repo.GetAgentConfig(agentName); err != nil {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Agent '%s' not found", agentName))
+			aborted = true
+			return
+		}
+
+		if a.activeSessionChecker != nil && a.activeSessionChecker(agentName) {
+			writeError(w, http.StatusConflict, "AGENT_IN_USE", fmt.Sprintf("Agent '%s' has active client sessions and cannot be deleted", agentName))
+			aborted = true
+			return
+		}
+
+		deleteErr = repo.DeleteAgent(agentName)
+	}()
+	if aborted {
 		return
 	}
-
-	if a.activeSessionChecker != nil && a.activeSessionChecker(agentName) {
-		writeError(w, http.StatusConflict, "AGENT_IN_USE", fmt.Sprintf("Agent '%s' has active client sessions and cannot be deleted", agentName))
-		return
-	}
-
-	if err := repo.DeleteAgent(agentName); err != nil {
-		slog.ErrorContext(r.Context(), "Failed to delete agent configuration", slog.String("agent", agentName), slog.String("error", err.Error()))
+	if deleteErr != nil {
+		slog.ErrorContext(r.Context(), "Failed to delete agent configuration", slog.String("agent", agentName), slog.String("error", deleteErr.Error()))
 		writeError(w, http.StatusInternalServerError, "DELETE_FAILED", "Failed to delete agent configuration")
 		return
 	}

@@ -545,12 +545,23 @@ func TestFSRepository_DeleteAgent(t *testing.T) {
 }
 
 func TestRouteConfig_Layer2_ToolScoping(t *testing.T) {
-	// Case 1: No restrictions
-	cfgOpen := &RouteConfig{
-		AgentName: "open-agent",
+	// Case 1: Default-deny when no EnabledTools configured
+	cfgEmpty := &RouteConfig{
+		AgentName: "empty-agent",
 	}
-	if !cfgOpen.IsToolAllowed("toolA") || !cfgOpen.IsToolAllowed("mcp__toolB") {
-		t.Error("expected open agent to allow all tools")
+	if cfgEmpty.IsToolAllowed("toolA") || cfgEmpty.IsToolAllowed("mcp__toolB") {
+		t.Error("expected agent with empty EnabledTools to deny all tools by default")
+	}
+	if cfgEmpty.IsToolAllowed("") {
+		t.Error("expected empty tool name to be denied")
+	}
+	var nilProto *ProtocolConfig
+	if nilProto.IsToolAllowed("toolA") {
+		t.Error("expected nil ProtocolConfig to deny all tools")
+	}
+	emptyProto := &ProtocolConfig{ID: "p1", Name: "p1"}
+	if emptyProto.IsToolAllowed("toolA") {
+		t.Error("expected ProtocolConfig with empty AllowedTools to deny all tools")
 	}
 
 	// Case 2: EnabledTools whitelist
@@ -609,6 +620,7 @@ func TestRouteConfig_Layer2_ToolScoping(t *testing.T) {
 		{Name: "read_issue", ProtocolName: "github"},
 		{Name: "delete_issue", ProtocolName: "github"},
 		{Name: "unapproved_tool", ProtocolName: "github"},
+		{Name: "orphan_tool", ProtocolName: "detached"},
 	}
 
 	effective := cfgEffective.ComputeEffectiveTools(manifest)
@@ -617,6 +629,55 @@ func TestRouteConfig_Layer2_ToolScoping(t *testing.T) {
 	}
 	if effective[0].Name != "read_issue" {
 		t.Errorf("expected effective tool to be 'read_issue', got '%s'", effective[0].Name)
+	}
+
+	// Case 5: Empty Layer 1 or empty Layer 2 returns empty non-nil slice
+	cfgNoL1 := &RouteConfig{
+		AgentName:    "no-l1",
+		Protocols:    []ProtocolConfig{{Name: "github"}},
+		EnabledTools: []string{"read_issue"},
+	}
+	if eff := cfgNoL1.ComputeEffectiveTools(manifest); eff == nil || len(eff) != 0 {
+		t.Errorf("expected empty non-nil slice when Layer 1 is empty, got %#v", eff)
+	}
+	cfgNoL2 := &RouteConfig{
+		AgentName: "no-l2",
+		Protocols: []ProtocolConfig{{Name: "github", AllowedTools: []string{"read_issue"}}},
+	}
+	if eff := cfgNoL2.ComputeEffectiveTools(manifest); eff == nil || len(eff) != 0 {
+		t.Errorf("expected empty non-nil slice when Layer 2 is empty, got %#v", eff)
+	}
+	cfgEmptyOverride := &RouteConfig{
+		AgentName:     "empty-override",
+		Protocols:     []ProtocolConfig{{Name: "github", AllowedTools: []string{"read_issue"}}},
+		EnabledTools:  []string{"read_issue"},
+		ToolOverrides: &ToolOverrides{EnabledTools: []string{}},
+	}
+	if eff := cfgEmptyOverride.ComputeEffectiveTools(manifest); eff == nil || len(eff) != 0 {
+		t.Errorf("expected empty non-nil slice when ToolOverrides.EnabledTools is explicitly empty, got %#v", eff)
+	}
+
+	// Case 6: Raw tool names containing "__" and protocol-prefixed allowed_tools parity (Finding #6)
+	ghProto := &ProtocolConfig{ID: "github", Name: "github", AllowedTools: []string{"deep__item", "github__read_file"}}
+	if ghProto.IsToolAllowed("get__deep__item") {
+		t.Error("expected raw tool 'get__deep__item' NOT to match 'deep__item' (prefix does not belong to github)")
+	}
+	if !ghProto.IsToolAllowed("github__deep__item") {
+		t.Error("expected namespaced 'github__deep__item' to match 'deep__item'")
+	}
+	if !ghProto.IsToolAllowed("read_file") {
+		t.Error("expected direct-mode raw 'read_file' to match protocol-prefixed 'github__read_file'")
+	}
+	otherProto := &ProtocolConfig{ID: "other", Name: "other", AllowedTools: []string{"github__read_file"}}
+	if otherProto.IsToolAllowed("read_file") {
+		t.Error("expected 'github__read_file' NOT to match raw 'read_file' on unrelated protocol 'other'")
+	}
+	target := &ToolTargetInfo{ProtocolID: "github", ProtocolName: "github", AllowedTools: []string{"deep__item"}}
+	if target.IsToolAllowed("get__deep__item") {
+		t.Error("expected ToolTargetInfo.IsToolAllowed to reject spoofed 'get__deep__item'")
+	}
+	if !target.IsToolAllowed("github__deep__item") {
+		t.Error("expected ToolTargetInfo.IsToolAllowed to permit 'github__deep__item'")
 	}
 }
 
@@ -816,13 +877,21 @@ func TestFSRepository_ResolveToolProtocol_WireBudgetAndCompaction(t *testing.T) 
 		t.Fatalf("mkdir: %v", err)
 	}
 
+	long34 := "create_pull_request_review_comment"
+	extreme45 := "create_or_update_repository_dependabot_secret"
 	cfg := RouteConfig{
 		AgentID:     "wire-agent",
 		AgentName:   "wire-agent",
 		RoutingMode: "aggregated",
 		Protocols: []ProtocolConfig{
-			{ID: "codegraph_696c", Name: "codegraph (antigravity)", Type: "stdio", Command: "codegraph"},
-			{ID: "sequential_516f", Name: "sequentialthinking (cline)", Type: "stdio", Command: "npx"},
+			{ID: "codegraph_696c", Name: "codegraph (antigravity)", Type: "stdio", Command: "codegraph", AllowedTools: []string{"fs.read_file", "git/status"}},
+			{ID: "sequential_516f", Name: "sequentialthinking (cline)", Type: "stdio", Command: "npx", AllowedTools: []string{long34, extreme45}},
+		},
+		EnabledTools: []string{
+			"codegraph_696c__fs.read_file",
+			"codegraph_696c__git/status",
+			"sequential_516f__" + long34,
+			"sequential_516f__" + extreme45,
 		},
 	}
 	cfgBytes, _ := json.MarshalIndent(cfg, "", "  ")
@@ -830,8 +899,6 @@ func TestFSRepository_ResolveToolProtocol_WireBudgetAndCompaction(t *testing.T) 
 		t.Fatalf("write config.json: %v", err)
 	}
 
-	long34 := "create_pull_request_review_comment"
-	extreme45 := "create_or_update_repository_dependabot_secret"
 	manifest := []ToolMetadata{
 		{
 			Name:         FormatAggregatedToolName("sequential_516f", long34),
