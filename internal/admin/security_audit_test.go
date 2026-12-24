@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/schema"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/logger"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
@@ -893,7 +895,6 @@ func TestAdminSecurity_HITLRespond_RESTAndWS_PropagatesActorAndChannel(t *testin
 	secSpy := &spySecurityAuditLogger{}
 	dispatcher := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
 		Timeout:       2 * time.Second,
-		DisableTTY:    true,
 		AllowRESTOnly: true,
 	})
 	srv := NewAdminServer(AdminDependencies{
@@ -928,7 +929,7 @@ func TestAdminSecurity_HITLRespond_RESTAndWS_PropagatesActorAndChannel(t *testin
 	if !<-restDone {
 		t.Fatal("expected REST approval to succeed")
 	}
-	if restReq.ApprovedBy != adminRec.ID || restReq.ApprovalChannel != "web_rest" {
+	if restReq.ApprovedBy != adminRec.ID || restReq.ApprovalChannel != hitltypes.ChannelWebWS {
 		t.Fatalf("unexpected REST HITL provenance: %+v", restReq)
 	}
 
@@ -1138,5 +1139,170 @@ func TestAdminAuditVerify_Endpoint(t *testing.T) {
 	}
 	if payload.Valid || payload.DuckDB.Valid || len(payload.DuckDB.ToolAuditLogs.TamperedIDs) == 0 {
 		t.Fatalf("expected invalid DuckDB report after tampering, got %s", rec2.Body.String())
+	}
+}
+
+func TestAdminHITL_DeferredPendingAndRespond(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "deferred.duckdb")
+	eng, err := duckdb.New(duckdb.Config{DBPath: dbPath, BufferSize: 50, BatchFlushMs: 10})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	store, err := duckdb.NewApprovalStore(eng.DB())
+	if err != nil {
+		t.Fatalf("NewApprovalStore: %v", err)
+	}
+
+	secSpy := &spySecurityAuditLogger{}
+	dispatcher := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
+		Timeout:       2 * time.Second,
+		ApprovalStore: store,
+		OnResolved: func(info hitltypes.HITLResolutionInfo) {
+			secSpy.LogSecurityEvent(&filter.SecurityAuditEvent{
+				EventType:  "HITL_RESOLVED",
+				ResourceID: info.CallID,
+				Outcome:    info.Outcome,
+				Reason:     info.ApprovalChannel,
+			})
+		},
+	})
+
+	_, defErrRaw := dispatcher.RequestApproval(context.Background(), &guard.HITLRequest{
+		SessionID: "sess_def_1",
+		AgentName: "default",
+		ToolName:  "drop_table",
+		Arguments: map[string]interface{}{"table": "users"},
+	})
+	var defErr *hitltypes.DeferredApprovalError
+	if !errors.As(defErrRaw, &defErr) {
+		t.Fatalf("expected DeferredApprovalError, got %v", defErrRaw)
+	}
+
+	srv := NewAdminServer(AdminDependencies{
+		GuardHITL:            dispatcher,
+		TelemetryEngine:      eng,
+		SecurityAuditLoggers: []SecurityAuditEventLogger{secSpy},
+	})
+
+	// 1. GET /admin/guards/hitl/pending returns deferred record with kind="deferred"
+	recList := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/admin/guards/hitl/pending", nil))
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET pending = %d: %s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Pending []map[string]interface{} `json:"pending"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal pending: %v", err)
+	}
+	if len(listResp.Pending) != 1 || listResp.Pending[0]["kind"] != "deferred" || listResp.Pending[0]["approval_id"] != defErr.ApprovalID {
+		t.Fatalf("unexpected pending list: %+v", listResp.Pending)
+	}
+
+	// 2. POST /admin/guards/hitl/respond with approval_id approves and emits HITL_RESOLVED (web_rest_deferred)
+	body, _ := json.Marshal(map[string]any{"approval_id": defErr.ApprovalID, "approved": true})
+	recResp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recResp, httptest.NewRequest(http.MethodPost, "/admin/guards/hitl/respond", bytes.NewReader(body)))
+	if recResp.Code != http.StatusOK {
+		t.Fatalf("POST respond approve = %d: %s", recResp.Code, recResp.Body.String())
+	}
+	foundAudit := false
+	for _, ev := range secSpy.Events() {
+		if ev.EventType == "HITL_RESOLVED" && ev.ResourceID == defErr.ApprovalID && ev.Reason == hitltypes.ChannelWebRestDeferred && ev.Outcome == "allowed" {
+			foundAudit = true
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected HITL_RESOLVED web_rest_deferred audit event, got %+v", secSpy.Events())
+	}
+
+	// 3. Re-responding returns 409 CONFLICT
+	recDup := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "/admin/guards/hitl/respond", bytes.NewReader(body)))
+	if recDup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on already resolved approval_id, got %d: %s", recDup.Code, recDup.Body.String())
+	}
+
+	// 4. Unknown approval_id returns 404 NOT_FOUND
+	bodyMissing, _ := json.Marshal(map[string]any{"approval_id": "apr_missing0000000000000000", "approved": true})
+	recMissing := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMissing, httptest.NewRequest(http.MethodPost, "/admin/guards/hitl/respond", bytes.NewReader(bodyMissing)))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown approval_id, got %d: %s", recMissing.Code, recMissing.Body.String())
+	}
+
+	// 5. PENDING audit query parity in DuckDB
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "pend-duck-1",
+		Timestamp: time.Now().UTC(),
+		AgentName: "alpha",
+		ToolName:  "drop_table",
+		Decision:  filter.DecisionPending,
+		ErrorCode: -32005,
+	})
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "allow-duck-1",
+		Timestamp: time.Now().UTC(),
+		AgentName: "alpha",
+		ToolName:  "read_file",
+		Decision:  filter.DecisionAllowed,
+	})
+	_ = eng.Flush(context.Background())
+
+	recAudit := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recAudit, httptest.NewRequest(http.MethodGet, "/admin/audit-logs?decision=PENDING&summary=true", nil))
+	if recAudit.Code != http.StatusOK {
+		t.Fatalf("GET audit-logs?decision=PENDING = %d: %s", recAudit.Code, recAudit.Body.String())
+	}
+	var auditResp struct {
+		Total   int64                    `json:"total"`
+		Summary duckdb.AuditQuerySummary `json:"summary"`
+		Logs    []map[string]interface{} `json:"logs"`
+	}
+	if err := json.Unmarshal(recAudit.Body.Bytes(), &auditResp); err != nil {
+		t.Fatalf("unmarshal duck audit: %v", err)
+	}
+	if auditResp.Total != 1 || auditResp.Summary.Pending != 1 || auditResp.Summary.Allowed != 1 || len(auditResp.Logs) != 1 || auditResp.Logs[0]["id"] != "pend-duck-1" {
+		t.Fatalf("unexpected DuckDB PENDING query result: %+v", auditResp)
+	}
+}
+
+func TestAdminAuditLogs_FallbackJSONL_PendingFilterAndSummary(t *testing.T) {
+	dir := t.TempDir()
+	activePath := filepath.Join(dir, "faradai_audit.jsonl")
+	content := `{"record_type":"tool_audit","id":"j-1","tool_name":"delete_record","decision":"PENDING","latency_ms":10}` + "\n" +
+		`{"record_type":"tool_audit","id":"j-2","tool_name":"read_file","decision":"ALLOWED","latency_ms":20}` + "\n" +
+		`{"record_type":"tool_audit","id":"j-3","tool_name":"exec_cmd","decision":"BLOCKED","latency_ms":30}` + "\n"
+	if err := os.WriteFile(activePath, []byte(content), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	srv := NewAdminServer(AdminDependencies{
+		Config: &config.Config{
+			AuditLog: config.AuditLogConfig{Enabled: true, Path: activePath},
+		},
+	})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/audit-logs?decision=PENDING&summary=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET JSONL PENDING = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Total   int64                    `json:"total"`
+		Summary duckdb.AuditQuerySummary `json:"summary"`
+		Logs    []map[string]interface{} `json:"logs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if resp.Total != 1 || len(resp.Logs) != 1 || resp.Logs[0]["id"] != "j-1" {
+		t.Fatalf("expected 1 PENDING JSONL row j-1, got %+v", resp)
+	}
+	if resp.Summary.Total != 3 || resp.Summary.Pending != 1 || resp.Summary.Allowed != 1 || resp.Summary.Blocked != 1 {
+		t.Fatalf("unexpected JSONL summary: %+v", resp.Summary)
 	}
 }

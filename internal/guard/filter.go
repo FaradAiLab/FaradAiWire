@@ -6,11 +6,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -42,16 +42,19 @@ type FilterConfig struct {
 
 // GuardFilter coordinates the two-tiered fail-fast security cascade (Order 55).
 type GuardFilter struct {
-	cfg              FilterConfig
-	compiledL1       []L1CompiledRule
-	manager          Manager
-	hitlDispatcher   *HITLDispatcher
-	notificationSink NotificationSink
-	desktopNotifier  notify.DesktopNotifier
-	catalog          CatalogStore
-	agentRepo        agent.Resolver
-	settingsCache    *settings.Cache
-	mu               sync.RWMutex
+	cfg                     FilterConfig
+	compiledL1              []L1CompiledRule
+	manager                 Manager
+	hitlDispatcher          *HITLDispatcher
+	notificationSink        NotificationSink
+	alertBroadcaster        AlertBroadcaster
+	lastOfflineAlertUnix    atomic.Int64
+	offlineAlertCooldownSec atomic.Int64
+	nowFunc                 func() time.Time
+	catalog                 CatalogStore
+	agentRepo               agent.Resolver
+	settingsCache           *settings.Cache
+	mu                      sync.RWMutex
 }
 
 // NewFilter constructs an initialized GuardFilter with precompiled L1 rules.
@@ -225,18 +228,18 @@ func (f *GuardFilter) NotificationSink() NotificationSink {
 	return f.notificationSink
 }
 
-// SetDesktopNotifier thread-safely sets the workstation desktop alert dispatcher.
-func (f *GuardFilter) SetDesktopNotifier(notifier notify.DesktopNotifier) {
+// SetAlertBroadcaster thread-safely sets the metadata-only alert broadcaster for guard offline events.
+func (f *GuardFilter) SetAlertBroadcaster(b AlertBroadcaster) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.desktopNotifier = notifier
+	f.alertBroadcaster = b
 }
 
-// DesktopNotifier returns the currently configured workstation desktop alert dispatcher.
-func (f *GuardFilter) DesktopNotifier() notify.DesktopNotifier {
+// AlertBroadcaster returns the currently configured metadata-only alert broadcaster.
+func (f *GuardFilter) AlertBroadcaster() AlertBroadcaster {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return f.desktopNotifier
+	return f.alertBroadcaster
 }
 
 // ExecuteRequest satisfies filter.SecurityFilter for unified pipeline execution.

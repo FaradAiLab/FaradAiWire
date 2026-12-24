@@ -139,8 +139,8 @@ func TestEnsureDefaultRuntimeConfig(t *testing.T) {
 	if !cfg.Filters.Guard.Enabled {
 		t.Error("expected guard enabled by default")
 	}
-	if !cfg.Filters.HITL.Enabled || cfg.Filters.HITL.ApprovalMode != "cli" || cfg.Filters.HITL.TimeoutSeconds != 60 {
-		t.Errorf("expected hitl enabled with cli/60s defaults, got %+v", cfg.Filters.HITL)
+	if !cfg.Filters.HITL.Enabled || cfg.Filters.HITL.ApprovalMode != "tiered" || cfg.Filters.HITL.TimeoutSeconds != 60 {
+		t.Errorf("expected hitl enabled with tiered/60s defaults, got %+v", cfg.Filters.HITL)
 	}
 	for _, tool := range cfg.Filters.HITL.DestructiveTools {
 		if tool == "para_transferi" {
@@ -885,4 +885,64 @@ func TestConfigWatcher_FollowsKubernetesConfigMapSymlinkSwap(t *testing.T) {
 		t.Fatalf("swap ..data: %v", err)
 	}
 	awaitReloadedPort(t, reloaded, 9100, "ConfigMap symlink swap")
+}
+
+func TestConfig_HITLApprovalModeAndAdminPublicURL(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{"", "tiered", false},
+		{"tiered", "tiered", false},
+		{"TIERED", "tiered", false},
+		{"cli", "tiered", false},
+		{" CLI ", "tiered", false},
+		{"webhook", "webhook", false},
+		{"Webhook", "webhook", false},
+		{"desktop", "", true},
+	}
+	for _, tc := range cases {
+		got, err := config.NormalizeHITLApprovalMode(tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("NormalizeHITLApprovalMode(%q) err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Errorf("NormalizeHITLApprovalMode(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	urlCases := []struct {
+		raw     string
+		wantErr bool
+	}{
+		{"", false},
+		{"https://console.example.com", false},
+		{"http://127.0.0.1:19415", false},
+		{"ftp://console.example.com", true},
+		{"https://user:pass@console.example.com", true},
+		{"https://console.example.com with spaces", true},
+		{"/relative/path", true},
+		{"https://", true},
+	}
+	for _, tc := range urlCases {
+		err := config.ValidateAdminPublicURL(tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ValidateAdminPublicURL(%q) err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+		}
+	}
+
+	cfg := &config.Config{
+		AdminPublicURL: "https://user:pass@bad.example.com",
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected Validate() to reject embedded credentials in admin_public_url")
+	}
+
+	t.Setenv("FARADAI_WIRE_ADMIN_PUBLIC_URL", "https://wire.example.com/")
+	envCfg := &config.Config{}
+	if got := envCfg.GetAdminPublicURL(); got != "https://wire.example.com" {
+		t.Fatalf("GetAdminPublicURL() = %q, want https://wire.example.com", got)
+	}
 }

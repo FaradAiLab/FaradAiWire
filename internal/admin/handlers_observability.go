@@ -142,6 +142,18 @@ func (a *AdminServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	approvalStoreComp := map[string]interface{}{"status": "healthy"}
+	approvalStoreOK := true
+	if cfg != nil && cfg.AdminDisabled {
+		approvalStoreComp["status"] = "disabled"
+	} else if a.approvalStoreErr != "" {
+		approvalStoreComp["status"] = "degraded"
+		approvalStoreComp["error"] = a.approvalStoreErr
+		approvalStoreOK = false
+	} else if a.guardHITL == nil || a.guardHITL.ApprovalStore() == nil {
+		approvalStoreComp["status"] = "disabled"
+	}
+
 	droppedHealth := map[string]interface{}{
 		"status": "healthy",
 		"duckdb": duckDrops,
@@ -158,7 +170,7 @@ func (a *AdminServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if draining {
 		overallStatus = "draining"
 		httpCode = http.StatusServiceUnavailable
-	} else if !duckOK || totalDrops > 0 {
+	} else if !duckOK || !approvalStoreOK || totalDrops > 0 {
 		overallStatus = "degraded"
 		httpCode = http.StatusServiceUnavailable
 	}
@@ -172,6 +184,7 @@ func (a *AdminServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 			"event_broker":   map[string]interface{}{"status": brokerStatus, "dropped": brokerDrops},
 			"dropped_events": droppedHealth,
 			"guard":          guardComp,
+			"approval_store": approvalStoreComp,
 		},
 	})
 }
@@ -338,6 +351,7 @@ func (a *AdminServer) handleAnalyticsSummary(w http.ResponseWriter, r *http.Requ
 			"blocked_count":    0,
 			"masked_count":     0,
 			"audit_count":      0,
+			"pending_count":    0,
 			"error_count":      0,
 			"block_rate":       0,
 			"p50_latency_ms":   0,
@@ -366,6 +380,7 @@ func (a *AdminServer) handleAnalyticsSummary(w http.ResponseWriter, r *http.Requ
 		"blocked_count":    summary.BlockedCount,
 		"masked_count":     summary.MaskedCount,
 		"audit_count":      summary.AuditCount,
+		"pending_count":    summary.PendingCount,
 		"error_count":      summary.ErrorCount,
 		"block_rate":       summary.BlockRate,
 		"p50_latency_ms":   summary.P50LatencyMS,

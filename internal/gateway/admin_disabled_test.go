@@ -42,9 +42,6 @@ func TestServer_AdminDisabled_DisablesAdminServerAndSkipsPortCollision(t *testin
 	if srv.AdminServer() != nil {
 		t.Fatalf("expected AdminServer() to be nil when AdminDisabled=true")
 	}
-	if srv.DesktopNotifier() != nil && srv.DesktopNotifier().AdminBaseURL() != "" {
-		t.Fatalf("expected empty AdminBaseURL when AdminDisabled=true, got %q", srv.DesktopNotifier().AdminBaseURL())
-	}
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
@@ -68,9 +65,6 @@ func TestServer_AdminDisabled_DisablesAdminServerAndSkipsPortCollision(t *testin
 	}
 	if !reloadedCfg.AdminDisabled {
 		t.Fatalf("expected ReloadWithConfig to preserve AdminDisabled=true")
-	}
-	if srv.DesktopNotifier() != nil && srv.DesktopNotifier().AdminBaseURL() != "" {
-		t.Fatalf("expected AdminBaseURL to remain empty after reload, got %q", srv.DesktopNotifier().AdminBaseURL())
 	}
 }
 

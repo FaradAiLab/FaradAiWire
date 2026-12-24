@@ -58,9 +58,15 @@ func (y *YAMLConfigProvider) Load() (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		sanitized := sanitizeWindowsYAMLPaths(data)
 		if retryErr := yaml.Unmarshal(sanitized, &cfg); retryErr == nil {
+			if vErr := cfg.Validate(); vErr != nil {
+				return nil, vErr
+			}
 			cfg.ConfigPath = y.filePath
 			return &cfg, nil
 		}
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	cfg.ConfigPath = y.filePath

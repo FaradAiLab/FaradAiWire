@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,6 +52,7 @@ type Config struct {
 	HotReload             bool            `yaml:"hot_reload"`
 	AdminHost             string          `yaml:"admin_host" json:"admin_host"` // Interface host to bind Admin HTTP server (defaults to 127.0.0.1 per ADR-0028)
 	AdminPort             int             `yaml:"admin_port"`
+	AdminPublicURL        string          `yaml:"admin_public_url,omitempty" json:"admin_public_url,omitempty"`
 	AdminTLS              AdminTLSConfig  `yaml:"admin_tls"`
 	AdminDisabled         bool            `yaml:"-" json:"-"` // Programmatic-only: disables embedded AdminServer entirely (headless/embedded hub)
 	AdminListenerDisabled bool            `yaml:"-" json:"-"` // Programmatic-only: constructs AdminHandler() without binding TCP listener
@@ -91,6 +93,7 @@ func (c *Config) Clone() *Config {
 		HotReload:             c.HotReload,
 		AdminHost:             c.AdminHost,
 		AdminPort:             c.AdminPort,
+		AdminPublicURL:        c.AdminPublicURL,
 		AdminTLS:              c.AdminTLS,
 		AdminDisabled:         c.AdminDisabled,
 		AdminListenerDisabled: c.AdminListenerDisabled,
@@ -228,6 +231,84 @@ func (c *Config) GetAdminPort() int {
 		return p
 	}
 	return DefaultAdminPort
+}
+
+// GetAdminPublicURL resolves the optional public operator-facing Admin Console base URL.
+// Precedence: explicit config.AdminPublicURL > FARADAI_WIRE_ADMIN_PUBLIC_URL.
+func (c *Config) GetAdminPublicURL() string {
+	raw := ""
+	if c != nil {
+		c.mu.RLock()
+		raw = strings.TrimSpace(c.AdminPublicURL)
+		c.mu.RUnlock()
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("FARADAI_WIRE_ADMIN_PUBLIC_URL"))
+	}
+	return strings.TrimRight(raw, "/")
+}
+
+// ValidateAdminPublicURL validates an optional admin_public_url as an absolute http/https URL
+// without embedded userinfo credentials, whitespace, or control characters.
+func ValidateAdminPublicURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	for _, r := range trimmed {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("admin_public_url must not contain whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid admin_public_url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid admin_public_url scheme %q: must be http or https", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid admin_public_url: missing host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid admin_public_url: embedded credentials are not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid admin_public_url: query strings and fragments are not allowed")
+	}
+	return nil
+}
+
+// NormalizeHITLApprovalMode canonicalizes filters.hitl.approval_mode.
+// Defaults to "tiered", accepts "cli" as a backward-compatibility alias for "tiered",
+// and preserves "webhook".
+func NormalizeHITLApprovalMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "tiered", "cli":
+		return "tiered", nil
+	case "webhook":
+		return "webhook", nil
+	default:
+		return "", fmt.Errorf("invalid filters.hitl.approval_mode %q: must be 'tiered', 'cli', or 'webhook'", raw)
+	}
+}
+
+// Validate checks runtime configuration invariants introduced by ADR-0067.
+func (c *Config) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if err := ValidateAdminPublicURL(c.GetAdminPublicURL()); err != nil {
+		return err
+	}
+	c.mu.RLock()
+	mode := c.Filters.HITL.ApprovalMode
+	c.mu.RUnlock()
+	if _, err := NormalizeHITLApprovalMode(mode); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ExpandHomePath expands a leading "~", "~/", or "~\" segment using os.UserHomeDir().
@@ -428,7 +509,7 @@ filters:
       - "write_to_db"
       - "delete_record"
       - "send_email"
-    approval_mode: "cli"
+    approval_mode: "tiered"
     timeout_seconds: 60
   loop_protection:
     enabled: true
@@ -645,7 +726,7 @@ type GuardConfig struct {
 type HITLConfig struct {
 	Enabled          bool     `yaml:"enabled"`
 	DestructiveTools []string `yaml:"destructive_tools"`
-	ApprovalMode     string   `yaml:"approval_mode"` // "cli" or "webhook"
+	ApprovalMode     string   `yaml:"approval_mode"` // "tiered" (default; "cli" alias) or "webhook"
 	WebhookURL       string   `yaml:"webhook_url"`
 	TimeoutSeconds   int      `yaml:"timeout_seconds"`
 }

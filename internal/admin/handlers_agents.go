@@ -159,6 +159,9 @@ func (a *AdminServer) handleCreateAgent(w http.ResponseWriter, r *http.Request) 
 			SchemaValidation:   payload.SchemaValidation,
 			Guard:              payload.Guard,
 		}
+		if payload.RequireOutOfBandApproval != nil {
+			cfg.RequireOutOfBandApproval = *payload.RequireOutOfBandApproval
+		}
 
 		saveErr = repo.SaveAgentConfig(agentName, cfg)
 	}()

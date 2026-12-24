@@ -1,16 +1,23 @@
 package guard
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
+	"time"
 )
 
 // FallbackNotice is the in-band alert injected into tool responses when Semantic Guard is offline.
 const FallbackNotice = "[🛡️ FaradAiWire: Semantic Guard offline, L1 regex fallback active]"
+
+const defaultOfflineAlertCooldownSec int64 = 60
+
+// AlertBroadcaster delivers metadata-only real-time alerts to connected console clients.
+type AlertBroadcaster interface {
+	Broadcast(event interface{})
+}
 
 // NotificationSink defines the contract for sending MCP protocol notifications to the connected client.
 type NotificationSink interface {
@@ -27,7 +34,8 @@ func (f NotificationFunc) SendNotification(ctx context.Context, method string, p
 func (f *GuardFilter) notifyDisconnection(ctx context.Context, toolName string) {
 	f.mu.RLock()
 	sink := f.notificationSink
-	desktop := f.desktopNotifier
+	broadcaster := f.alertBroadcaster
+	nowFn := f.nowFunc
 	f.mu.RUnlock()
 
 	if sink != nil {
@@ -38,17 +46,47 @@ func (f *GuardFilter) notifyDisconnection(ctx context.Context, toolName string) 
 		})
 	}
 
-	if desktop != nil {
-		desktop.Notify(notify.AlertEvent{
-			Category:       notify.CategoryGuardOffline,
-			Title:          "FaradAiWire Security Alert",
-			Message:        "Semantic Guard is offline; L1 regex fallback active.",
-			TargetFragment: "guards",
-		})
+	if broadcaster == nil {
 		return
 	}
 
-	NotifyDarwin("FaradAiWire Security Alert", "Semantic Guard is offline; L1 regex fallback active.")
+	now := time.Now().UTC()
+	if nowFn != nil {
+		now = nowFn().UTC()
+	}
+	nowUnix := now.Unix()
+	cooldown := f.offlineAlertCooldownSec.Load()
+	if cooldown <= 0 {
+		cooldown = defaultOfflineAlertCooldownSec
+	}
+
+	for {
+		last := f.lastOfflineAlertUnix.Load()
+		if last != 0 && nowUnix-last < cooldown {
+			return
+		}
+		if f.lastOfflineAlertUnix.CompareAndSwap(last, nowUnix) {
+			break
+		}
+	}
+
+	safeTool := strings.TrimSpace(toolName)
+	if len(safeTool) > 64 {
+		safeTool = safeTool[:64]
+	}
+	safeTool = cmp.Or(safeTool, "unknown")
+
+	broadcaster.Broadcast(map[string]interface{}{
+		"type":            "SECURITY_ALERT",
+		"category":        "guard_offline",
+		"title":           "Semantic Guard Offline",
+		"message":         fmt.Sprintf("Semantic Security Guard is offline; L1 regex fallback active (tool: %s).", safeTool),
+		"target_fragment": "guards",
+		"event_id":        fmt.Sprintf("guard-offline-%d", nowUnix),
+		"timestamp":       now.Format(time.RFC3339),
+		"tool_name":       safeTool,
+		"filter_name":     "guard",
+	})
 }
 
 // AppendFallbackNotice safely appends the FallbackNotice to a JSON-encoded tool response
@@ -121,4 +159,3 @@ func AppendFallbackNotice(raw json.RawMessage) json.RawMessage {
 
 	return raw
 }
-

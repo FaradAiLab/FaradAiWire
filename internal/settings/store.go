@@ -35,7 +35,19 @@ func NewDuckDBStore(db *sql.DB) *DuckDBStore {
 	}
 }
 
-// Migrate creates the system_settings table idempotently if it does not already exist.
+// deprecatedSettingKeys lists removed settings purged idempotently during Migrate
+// so upgraded DuckDB vaults remain free of orphaned overrides (ADR-0067).
+var deprecatedSettingKeys = []string{
+	"guard.desktop_alerts_enabled",
+	"guard.alert_on_guard_offline",
+	"guard.alert_on_hitl_pending",
+	"guard.alert_on_block",
+	"guard.alert_on_audit",
+	"guard.alert_cooldown_sec",
+}
+
+// Migrate creates the system_settings table idempotently if it does not already exist
+// and removes any deprecated setting overrides.
 func (s *DuckDBStore) Migrate(ctx context.Context) error {
 	if s.db == nil {
 		return errors.New("duckdb connection is nil")
@@ -57,6 +69,12 @@ func (s *DuckDBStore) Migrate(ctx context.Context) error {
 
 	if _, err := s.db.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("migrate system_settings table: %w", err)
+	}
+
+	for _, key := range deprecatedSettingKeys {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM system_settings WHERE key = ?", key); err != nil {
+			return fmt.Errorf("cleanup deprecated setting %q: %w", key, err)
+		}
 	}
 
 	return nil

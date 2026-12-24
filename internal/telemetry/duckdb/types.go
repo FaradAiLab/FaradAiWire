@@ -99,6 +99,7 @@ type AuditQuerySummary struct {
 	Masked       int64   `json:"masked"`
 	Audit        int64   `json:"audit"`
 	Blocked      int64   `json:"blocked"` // Includes BLOCKED, ERROR, and CRITICAL
+	Pending      int64   `json:"pending"`
 	AvgLatencyMs float64 `json:"avg_latency_ms"`
 }
 
@@ -118,13 +119,14 @@ type AuditSessionSummary struct {
 	ClientName    string    `json:"client_name,omitempty"`
 	ClientVersion string    `json:"client_version,omitempty"`
 	FirstSeen     time.Time `json:"first_seen"`
-	LastSeen     time.Time `json:"last_seen"`
-	TotalCalls   int64     `json:"total_calls"`
-	AllowedCount int64     `json:"allowed_count"`
-	MaskedCount  int64     `json:"masked_count"`
-	AuditCount   int64     `json:"audit_count"`
-	BlockedCount int64     `json:"blocked_count"`
-	AvgLatencyMs float64   `json:"avg_latency_ms"`
+	LastSeen      time.Time `json:"last_seen"`
+	TotalCalls    int64     `json:"total_calls"`
+	AllowedCount  int64     `json:"allowed_count"`
+	MaskedCount   int64     `json:"masked_count"`
+	AuditCount    int64     `json:"audit_count"`
+	BlockedCount  int64     `json:"blocked_count"`
+	PendingCount  int64     `json:"pending_count"`
+	AvgLatencyMs  float64   `json:"avg_latency_ms"`
 }
 
 // SessionQueryFilter defines criteria for querying grouped MCP audit sessions.
@@ -134,8 +136,8 @@ type SessionQueryFilter struct {
 	AgentName  string
 	ClientName string
 	Search     string
-	Since     *time.Time
-	Until     *time.Time
+	Since      *time.Time
+	Until      *time.Time
 }
 
 // SessionQueryResult represents the paginated result of an audit session query.
@@ -182,12 +184,13 @@ type SecurityQueryFilter struct {
 
 // SessionClientRecord represents a persisted MCP client identity attribution record for a session.
 type SessionClientRecord struct {
-	SessionID     string
-	AgentName     string
-	APIKeyID      string
-	ClientName    string
-	ClientVersion string
-	LastSeen      time.Time
+	SessionID          string
+	AgentName          string
+	APIKeyID           string
+	ClientName         string
+	ClientVersion      string
+	ElicitationCapable bool
+	LastSeen           time.Time
 }
 
 // SecurityQueryResult represents the paginated result of a control-plane security audit query.

@@ -109,7 +109,6 @@ Runtime settings (Settings in the Web Console, stored in the operational setting
 | `guard.cold_timeout_ms` | `3000` ms | Cold-start inference SLA (`500`–`30000` ms, must be `>= guard.timeout_ms`). |
 | `guard.hitl_timeout_sec` | `60` s | Wait time (`10`–`600` s) for operator approval when `guarded_hitl` escalates. Dynamically overrides `filters.hitl.timeout_seconds`. |
 | `guard.discovery.*` | `auto` / loopback | Live discovery mode (`auto`, `ollama`, `docker`, `custom`) and endpoint URLs (`ollama_url`, `docker_url`, `custom_url`). |
-| `guard.desktop_alerts_*` | enabled (`60` s cooldown) | Native macOS desktop alert toggles (`guard.desktop_alerts_enabled`, `guard.alert_on_guard_offline`, `guard.alert_on_hitl_pending`, `guard.alert_on_block`, `guard.alert_on_audit`, `guard.alert_cooldown_sec`). |
 
 > [!NOTE]
 > The `confidence_threshold` and `timeout_ms` YAML keys under `filters.guard` that appeared in early drafts are not read; configure `guard.threshold_score`, `guard.timeout_ms`, and `guard.cold_timeout_ms` through [Runtime Settings](/docs/wire/04-configuration/runtime-settings/).

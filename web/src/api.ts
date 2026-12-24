@@ -517,11 +517,16 @@ export const api = {
     request<ReadyzResponse>('/admin/readyz', { signal }),
 
   // Human-in-the-Loop Safety
-  respondHITL: (callId: string, approved: boolean) =>
-    request<{ status: string; call_id: string; approved: boolean }>('/admin/guards/hitl/respond', {
-      method: 'POST',
-      body: JSON.stringify({ call_id: callId, approved }),
-    }),
+  respondHITL: (target: string | { call_id?: string; approval_id?: string }, approved: boolean) => {
+    const payload = typeof target === 'string' ? { call_id: target, approved } : { ...target, approved }
+    return request<{ status: string; kind?: string; call_id?: string; approval_id?: string; approved: boolean }>(
+      '/admin/guards/hitl/respond',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    )
+  },
   getPendingHITL: (signal?: AbortSignal) =>
     request<{ pending: HITLApprovalRequest[] }>('/admin/guards/hitl/pending', { signal }),
 

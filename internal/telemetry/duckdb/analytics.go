@@ -32,6 +32,7 @@ type AnalyticsSummary struct {
 	BlockedCount int64           `json:"blocked_count"`
 	MaskedCount  int64           `json:"masked_count"`
 	AuditCount   int64           `json:"audit_count"`
+	PendingCount int64           `json:"pending_count"`
 	ErrorCount   int64           `json:"error_count"`
 	BlockRate    float64         `json:"block_rate"`
 	P50LatencyMS float64         `json:"p50_latency_ms"`
@@ -96,6 +97,7 @@ func (e *Engine) GetAnalyticsSummary(ctx context.Context, window string) (*Analy
 		blockedCount  int64
 		maskedCount   int64
 		auditCount    int64
+		pendingCount  int64
 		errorCount    int64
 		p50, p95, p99 float64
 	)
@@ -107,6 +109,7 @@ func (e *Engine) GetAnalyticsSummary(ctx context.Context, window string) (*Analy
 			COALESCE(SUM(CASE WHEN UPPER(decision) IN ('BLOCKED', 'CRITICAL') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN UPPER(decision) = 'MASKED' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN UPPER(decision) = 'AUDIT' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN UPPER(decision) = 'PENDING' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN UPPER(decision) = 'ERROR' THEN 1 ELSE 0 END), 0),
 			COALESCE(QUANTILE_CONT(latency_ms, 0.50), 0),
 			COALESCE(QUANTILE_CONT(latency_ms, 0.95), 0),
@@ -119,6 +122,7 @@ func (e *Engine) GetAnalyticsSummary(ctx context.Context, window string) (*Analy
 		&blockedCount,
 		&maskedCount,
 		&auditCount,
+		&pendingCount,
 		&errorCount,
 		&p50,
 		&p95,
@@ -192,6 +196,7 @@ func (e *Engine) GetAnalyticsSummary(ctx context.Context, window string) (*Analy
 		BlockedCount: blockedCount,
 		MaskedCount:  maskedCount,
 		AuditCount:   auditCount,
+		PendingCount: pendingCount,
 		ErrorCount:   errorCount,
 		BlockRate:    blockRate,
 		P50LatencyMS: math.Round(p50*100) / 100,

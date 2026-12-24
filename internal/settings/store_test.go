@@ -189,3 +189,40 @@ func TestDuckDBStore_NilDB(t *testing.T) {
 		t.Error("expected error on Delete with nil DB")
 	}
 }
+
+func TestDuckDBStore_MigrateCleansDeprecatedAlertKeys(t *testing.T) {
+	t.Parallel()
+
+	store, db := setupTestStore(t)
+	defer db.Close()
+
+	ctx := context.Background()
+	for _, key := range deprecatedSettingKeys {
+		if _, err := db.ExecContext(ctx,
+			"INSERT INTO system_settings (key, value, category, data_type, description) VALUES (?, 'true', 'guard', 'bool', 'legacy')",
+			key,
+		); err != nil {
+			t.Fatalf("seed legacy setting %q: %v", key, err)
+		}
+	}
+	if err := store.Set(ctx, "guard.hitl_timeout_sec", "45"); err != nil {
+		t.Fatalf("seed active setting: %v", err)
+	}
+
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("re-migrate: %v", err)
+	}
+
+	all, err := store.GetAll(ctx)
+	if err != nil {
+		t.Fatalf("GetAll: %v", err)
+	}
+	for _, key := range deprecatedSettingKeys {
+		if _, ok := all[key]; ok {
+			t.Errorf("expected deprecated key %q to be deleted during Migrate", key)
+		}
+	}
+	if all["guard.hitl_timeout_sec"] != "45" {
+		t.Errorf("expected active setting guard.hitl_timeout_sec=45 preserved, got %q", all["guard.hitl_timeout_sec"])
+	}
+}

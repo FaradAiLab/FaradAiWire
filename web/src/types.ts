@@ -355,6 +355,7 @@ export interface AuditQuerySummary {
   masked: number
   audit: number
   blocked: number
+  pending?: number
   avg_latency_ms: number
 }
 
@@ -420,7 +421,9 @@ export interface AuditSessionsResponse {
 }
 
 export interface HITLApprovalRequest {
+  kind?: 'live' | 'deferred'
   call_id: string
+  approval_id?: string
   client_name?: string
   tool_name: string
   arguments: Record<string, unknown>
@@ -628,4 +631,17 @@ export interface PolicySimulateResponse {
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark'
+
+export interface SecurityAlertEvent {
+  type: 'SECURITY_ALERT'
+  category: 'block' | 'critical' | 'guard_offline' | string
+  title: string
+  message: string
+  target_fragment: 'audit' | 'guards' | string
+  event_id: string
+  timestamp: string
+  tool_name?: string
+  filter_name?: string
+  decision?: string
+}
 

@@ -197,4 +197,71 @@ func TestGetAnalyticsSummary_MetricsAnd5sCache(t *testing.T) {
 	if sum24h.TotalCalls != 5 {
 		t.Fatalf("expected 5 total events in 24h window (3 recent + 1 old + a-4), got %d", sum24h.TotalCalls)
 	}
+
+	// Insert a PENDING event and verify PENDING filter + summary count parity
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "a-pending",
+		Timestamp: now,
+		AgentName: "agent-a",
+		ToolName:  "delete_record",
+		Decision:  filter.DecisionPending,
+		LatencyMs: 2,
+	})
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush pending: %v", err)
+	}
+	qPending, err := eng.QueryAuditLogs(ctx, QueryFilter{Decision: "PENDING"})
+	if err != nil {
+		t.Fatalf("QueryAuditLogs(PENDING): %v", err)
+	}
+	if qPending.Total != 1 || qPending.Summary == nil || qPending.Summary.Pending != 1 {
+		t.Fatalf("expected PENDING query total=1 and summary.pending=1, got total=%d summary=%+v", qPending.Total, qPending.Summary)
+	}
+
+	// Response-path deferred HITL (request ALLOWED, response PENDING) must consolidate to PENDING
+	// across QueryAuditLogs, GetAnalyticsSummary, and QueryAuditSessions.
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "a-resp-pending",
+		SessionID: "sess-resp-pend",
+		Timestamp: now,
+		AgentName: "agent-resp",
+		ToolName:  "fetch_secret",
+		Phase:     filter.AuditPhaseRequest,
+		Decision:  filter.DecisionAllowed,
+		LatencyMs: 3,
+	})
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "a-resp-pending",
+		SessionID: "sess-resp-pend",
+		Timestamp: now.Add(time.Millisecond),
+		AgentName: "agent-resp",
+		ToolName:  "fetch_secret",
+		Phase:     filter.AuditPhaseResponse,
+		Decision:  filter.DecisionPending,
+		LatencyMs: 4,
+	})
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush response-path pending: %v", err)
+	}
+	qRespPending, err := eng.QueryAuditLogs(ctx, QueryFilter{Decision: "PENDING", SessionID: "sess-resp-pend"})
+	if err != nil {
+		t.Fatalf("QueryAuditLogs(resp PENDING): %v", err)
+	}
+	if qRespPending.Total != 1 || len(qRespPending.Logs) != 1 || qRespPending.Logs[0].Decision != "PENDING" {
+		t.Fatalf("expected response-path deferred record consolidated as PENDING, got total=%d logs=%+v", qRespPending.Total, qRespPending.Logs)
+	}
+	sum7d, err := eng.GetAnalyticsSummary(ctx, "7d")
+	if err != nil {
+		t.Fatalf("GetAnalyticsSummary(7d): %v", err)
+	}
+	if sum7d.PendingCount != 2 {
+		t.Fatalf("expected AnalyticsSummary.PendingCount=2, got %d", sum7d.PendingCount)
+	}
+	sessRes, err := eng.QueryAuditSessions(ctx, SessionQueryFilter{AgentName: "agent-resp"})
+	if err != nil {
+		t.Fatalf("QueryAuditSessions(agent-resp): %v", err)
+	}
+	if len(sessRes.Sessions) != 1 || sessRes.Sessions[0].PendingCount != 1 {
+		t.Fatalf("expected session PendingCount=1, got %+v", sessRes.Sessions)
+	}
 }

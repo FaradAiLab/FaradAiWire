@@ -198,10 +198,10 @@ Supported optional fields: `enabled`, `mode` (`auto` | `ollama` | `docker` | `cu
 - `POST /admin/guards/models/{id}/connect`: Verify and bind an external Ollama, Docker, or vLLM AI Guard endpoint.
 - `POST /admin/guards/models/{id}/activate`, `POST /admin/guards/models/{id}/deactivate`, & `POST /admin/guards/models/deactivate`: Zero-downtime hot-swap or return to L1-only mode.
 - `POST|PUT /admin/guards/models/{id}/policy`: Configure `default_action` (`hitl` / `block`) and `critical_tools`.
-- `GET /admin/guards/hitl/pending` & `POST /admin/guards/hitl/respond`: Inspect and resolve pending HITL approvals.
+- `GET /admin/guards/hitl/pending` & `POST /admin/guards/hitl/respond`: Inspect and resolve pending `live` (`call_id`) and `deferred` (`approval_id`) HITL approvals (`404` if missing, `409` if already resolved/expired).
 
 ### `GET /ws`
-Authenticated WebSocket channel for bi-directional Web Console HITL prompts, live audit updates, and AI Guard install notifications (subject to strict `Origin` CSWSH validation).
+Authenticated WebSocket channel (never opened while `AuthGateModal` is locked) for bi-directional Web Console HITL prompts, metadata-only `SECURITY_ALERT` in-app toasts (`block`, `critical`, `guard_offline`), and AI Guard status updates (subject to strict `Origin` CSWSH validation).
 
 
 ---

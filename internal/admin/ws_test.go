@@ -38,7 +38,6 @@ func TestWSHub_Lifecycle_And_Broadcast(t *testing.T) {
 func TestAdminServer_HITL_WSHub_Integration(t *testing.T) {
 	dispatcher := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
 		Timeout:       2 * time.Second,
-		DisableTTY:    true,
 		AllowRESTOnly: true,
 	})
 	server, _, cleanup := setupTestAdminServerWithGuards(t, func(d *AdminDependencies) {
@@ -290,5 +289,54 @@ func TestWSHub_CSWSH_WildcardCORSStillRejectsUntrustedOrigin(t *testing.T) {
 				t.Fatalf("did not expect 403 Forbidden for allowlisted origin, got %d", rec.Code)
 			}
 		})
+	}
+}
+
+func TestWSHub_FullBufferDropsSecurityAlertWithoutDegradingReadyz(t *testing.T) {
+	server, _, cleanup := setupTestAdminServerWithGuards(t)
+	defer cleanup()
+
+	hub := server.WSHub()
+	if hub == nil {
+		t.Fatal("expected non-nil WSHub on AdminServer")
+	}
+
+	// Register a slow client with a completely full send buffer (64 buffered frames).
+	slowClient := &wsClient{
+		send: make(chan []byte, 64),
+		done: make(chan struct{}),
+		hub:  hub,
+	}
+	for i := 0; i < cap(slowClient.send); i++ {
+		slowClient.send <- []byte("prefilled")
+	}
+	hub.register(slowClient)
+	defer hub.unregister(slowClient)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.Broadcast(map[string]interface{}{
+			"type":            "SECURITY_ALERT",
+			"category":        "block",
+			"title":           "Security Policy Blocked Request",
+			"message":         "dlp blocked query_db",
+			"target_fragment": "audit",
+			"event_id":        "evt-drop-1",
+			"timestamp":       time.Now().UTC().Format(time.RFC3339),
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WSHub.Broadcast blocked on a full client buffer")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/readyz", nil)
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /admin/readyz to stay 200 OK after dropped WS alert, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

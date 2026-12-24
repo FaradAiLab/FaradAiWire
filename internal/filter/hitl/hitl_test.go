@@ -1,7 +1,6 @@
 package hitl
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,69 +68,54 @@ func TestHITLFilter_NonDestructivePassthrough(t *testing.T) {
 	}
 }
 
-func TestHITLFilter_CLI_ContextCancellation(t *testing.T) {
-	filter := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
-
-	pr, pw := io.Pipe()
-	defer pw.Close()
-	var outBuf bytes.Buffer
-	filter.SetCLIReaderWriter(pr, &outBuf)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
+func TestHITLFilter_NoDispatcher_FailsClosed(t *testing.T) {
+	f := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
 
 	req := &mcp.Request{
 		Method: "tools/call",
 		Params: json.RawMessage(`{"name":"delete_database","arguments":{"target":"prod-db"}}`),
 	}
 
-	start := time.Now()
-	_, mErr := filter.FilterRequest(ctx, req)
-	elapsed := time.Since(start)
-
+	_, mErr := f.FilterRequest(context.Background(), req)
 	if mErr == nil {
-		t.Fatal("Expected error on context cancellation, got nil")
+		t.Fatal("Expected fail-closed error without dispatcher, got nil")
 	}
-	if !strings.Contains(mErr.Message, "context canceled") {
-		t.Fatalf("Expected context canceled error, got: %s", mErr.Message)
-	}
-	if elapsed > 1*time.Second {
-		t.Fatalf("Expected promptCLI to abort immediately on context cancellation, took %v", elapsed)
+	if !strings.Contains(mErr.Message, hitltypes.ErrHeadlessFailClosed.Error()) {
+		t.Fatalf("Expected ErrHeadlessFailClosed message, got: %s", mErr.Message)
 	}
 }
 
-func TestHITLFilter_CLI_ApprovalAndRejection(t *testing.T) {
+func TestHITLFilter_Dispatcher_ApprovalAndRejection(t *testing.T) {
 	t.Run("Approve", func(t *testing.T) {
-		filter := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
-		filter.SetCLIReaderWriter(strings.NewReader("y\n"), &bytes.Buffer{})
+		f := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
+		mock := &mockHITLApprover{approved: true}
+		f.SetHITLDispatcher(mock)
 
 		req := &mcp.Request{
 			Method: "tools/call",
 			Params: json.RawMessage(`{"name":"delete_database","arguments":{"target":"prod-db"}}`),
 		}
 
-		res, mErr := filter.FilterRequest(context.Background(), req)
+		res, mErr := f.FilterRequest(context.Background(), req)
 		if mErr != nil {
 			t.Fatalf("Expected approval, got error: %v", mErr)
 		}
-		if res == nil {
-			t.Fatal("Expected non-nil request returned on approval")
+		if res == nil || !mock.called {
+			t.Fatal("Expected non-nil request and dispatcher called on approval")
 		}
 	})
 
 	t.Run("Reject", func(t *testing.T) {
-		filter := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
-		filter.SetCLIReaderWriter(strings.NewReader("n\n"), &bytes.Buffer{})
+		f := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 5)
+		mock := &mockHITLApprover{approved: false, err: hitltypes.ErrHITLDenied}
+		f.SetHITLDispatcher(mock)
 
 		req := &mcp.Request{
 			Method: "tools/call",
 			Params: json.RawMessage(`{"name":"delete_database","arguments":{"target":"prod-db"}}`),
 		}
 
-		_, mErr := filter.FilterRequest(context.Background(), req)
+		_, mErr := f.FilterRequest(context.Background(), req)
 		if mErr == nil {
 			t.Fatal("Expected rejection error, got nil")
 		}
@@ -356,13 +340,10 @@ func TestHITLFilter_SafetyEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("CLITimeout_ReturnsErrHITLTimeout", func(t *testing.T) {
+	t.Run("DispatcherTimeout_ReturnsErrHITLTimeout", func(t *testing.T) {
 		f := NewHITLFilter(true, []string{"delete_database"}, "cli", "", 1)
 		f.timeout = 30 * time.Millisecond
-		pr, pw := io.Pipe()
-		defer pr.Close()
-		defer pw.Close()
-		f.SetCLIReaderWriter(pr, &bytes.Buffer{})
+		f.SetHITLDispatcher(&mockHITLApprover{err: hitltypes.ErrHITLTimeout})
 
 		req := &mcp.Request{
 			Method: "tools/call",
@@ -376,7 +357,7 @@ func TestHITLFilter_SafetyEdgeCases(t *testing.T) {
 
 	t.Run("MatchesAggregatedPrefixedDestructiveTool", func(t *testing.T) {
 		f := NewHITLFilter(true, []string{"delete_file"}, "cli", "", 5)
-		f.SetCLIReaderWriter(strings.NewReader("n\n"), &bytes.Buffer{})
+		f.SetHITLDispatcher(&mockHITLApprover{approved: false, err: hitltypes.ErrHITLDenied})
 
 		req := &mcp.Request{
 			Method: "tools/call",
@@ -390,7 +371,7 @@ func TestHITLFilter_SafetyEdgeCases(t *testing.T) {
 
 	t.Run("MatchesCaseInsensitiveDestructiveTool", func(t *testing.T) {
 		f := NewHITLFilter(true, []string{"Delete_File"}, "cli", "", 5)
-		f.SetCLIReaderWriter(strings.NewReader("n\n"), &bytes.Buffer{})
+		f.SetHITLDispatcher(&mockHITLApprover{approved: false, err: hitltypes.ErrHITLDenied})
 
 		for _, toolName := range []string{"DELETE_FILE", "fs__DELETE_FILE", "fs_abc123__Delete_File"} {
 			req := &mcp.Request{

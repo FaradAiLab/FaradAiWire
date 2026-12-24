@@ -200,6 +200,7 @@ export function filterEventsClientSide(
       }
       if (selectedVerdict === 'MASKED' && dec !== 'MASKED') return false
       if (selectedVerdict === 'AUDIT' && dec !== 'AUDIT') return false
+      if (selectedVerdict === 'PENDING' && dec !== 'PENDING') return false
       if (selectedVerdict === 'BLOCKED' && dec !== 'BLOCKED' && dec !== 'ERROR' && dec !== 'CRITICAL') {
         return false
       }
@@ -235,6 +236,7 @@ export function computeFallbackSummary(events: AuditEvent[], totalCount: number)
   let masked = 0
   let audit = 0
   let blocked = 0
+  let pending = 0
   let latencySum = 0
   let latencyCount = 0
 
@@ -246,7 +248,9 @@ export function computeFallbackSummary(events: AuditEvent[], totalCount: number)
       masked++
     } else if (dec === 'AUDIT' || ev.severity === 'AUDIT') {
       audit++
-    } else if (dec !== 'PENDING') {
+    } else if (dec === 'PENDING') {
+      pending++
+    } else {
       allowed++
     }
     if (typeof ev.latency_ms === 'number' && ev.latency_ms >= 0) {
@@ -261,6 +265,7 @@ export function computeFallbackSummary(events: AuditEvent[], totalCount: number)
     masked,
     audit,
     blocked,
+    pending,
     avg_latency_ms: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
   }
 }

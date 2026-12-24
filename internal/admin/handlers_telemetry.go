@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"database/sql"
 	"encoding/csv"
@@ -133,14 +134,24 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	const maxFallbackEntries = 100
+	const maxFallbackScannedLines = 25000
 	const fallbackScannerMaxBytes = 2 * 1024 * 1024 // 2 MB > 1 MB minimum
 	sessionFilter := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	clientFilter := strings.TrimSpace(r.URL.Query().Get("client_name"))
 	clientFilterLower := strings.ToLower(clientFilter)
+	decisionFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("decision")))
 
-	var parsedLogs []interface{}
+	// Stream segments newest-first (segments slice is already ordered oldest-to-newest or newest-first;
+	// keep newest maxFallbackEntries matches using a bounded ring without loading full files into RAM).
+	var summary duckdb.AuditQuerySummary
+	var latencySum float64
+	var latencyCount int64
+	var matchedTotal int64
+	var scannedLines int
+	parsedLogs := make([]interface{}, 0, maxFallbackEntries)
+
 	for _, segPath := range segments {
-		if len(parsedLogs) >= maxFallbackEntries {
+		if r.Context().Err() != nil || scannedLines >= maxFallbackScannedLines {
 			break
 		}
 		file, err := os.Open(segPath)
@@ -149,31 +160,29 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		var segLines []string
+		// Keep only a bounded tail ring per segment so very large files never exhaust RAM.
+		segRing := make([][]byte, 0, maxFallbackEntries)
 		scanner := bufio.NewScanner(file)
 		scanner.Buffer(make([]byte, 64*1024), fallbackScannerMaxBytes)
 		for scanner.Scan() {
-			text := strings.TrimSpace(scanner.Text())
-			if text == "" {
+			if r.Context().Err() != nil || scannedLines >= maxFallbackScannedLines {
+				break
+			}
+			scannedLines++
+			rawTrimmed := bytes.TrimSpace(scanner.Bytes())
+			if len(rawTrimmed) == 0 {
 				continue
 			}
-			segLines = append(segLines, text)
-		}
-		if sErr := scanner.Err(); sErr != nil {
-			slog.WarnContext(r.Context(), "Fallback audit log scanner warning", slog.String("path", segPath), slog.String("error", sErr.Error()))
-		}
-		_ = file.Close()
 
-		for i := len(segLines) - 1; i >= 0 && len(parsedLogs) < maxFallbackEntries; i-- {
-			line := segLines[i]
-			raw := []byte(line)
 			var meta struct {
-				RecordType string `json:"record_type"`
-				Type       string `json:"type"`
-				SessionID  string `json:"session_id"`
-				ClientName string `json:"client_name"`
+				RecordType string  `json:"record_type"`
+				Type       string  `json:"type"`
+				SessionID  string  `json:"session_id"`
+				ClientName string  `json:"client_name"`
+				Decision   string  `json:"decision"`
+				LatencyMs  float64 `json:"latency_ms"`
 			}
-			if json.Unmarshal(raw, &meta) == nil {
+			if json.Unmarshal(rawTrimmed, &meta) == nil {
 				if meta.RecordType == "segment_header" || meta.Type == "segment_header" || meta.RecordType == "security_audit" {
 					continue
 				}
@@ -183,21 +192,92 @@ func (a *AdminServer) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 				if clientFilterLower != "" && !strings.Contains(strings.ToLower(meta.ClientName), clientFilterLower) {
 					continue
 				}
-				parsedLogs = append(parsedLogs, json.RawMessage(raw))
+
+				decUpper := strings.ToUpper(strings.TrimSpace(meta.Decision))
+				summary.Total++
+				switch decUpper {
+				case "ALLOWED", "ALLOW":
+					summary.Allowed++
+				case "MASKED":
+					summary.Masked++
+				case "AUDIT":
+					summary.Audit++
+				case "BLOCKED", "ERROR", "CRITICAL":
+					summary.Blocked++
+				case "PENDING":
+					summary.Pending++
+				}
+				if meta.LatencyMs >= 0 {
+					latencySum += meta.LatencyMs
+					latencyCount++
+				}
+
+				if decisionFilter != "" && decisionFilter != "ALL" {
+					matched := false
+					switch decisionFilter {
+					case "BLOCKED":
+						matched = decUpper == "BLOCKED" || decUpper == "ERROR" || decUpper == "CRITICAL"
+					case "ALLOWED", "ALLOW":
+						matched = decUpper == "ALLOWED" || decUpper == "ALLOW"
+					default:
+						matched = decUpper == decisionFilter
+					}
+					if !matched {
+						continue
+					}
+				}
+				matchedTotal++
+				if len(segRing) < maxFallbackEntries {
+					cp := make([]byte, len(rawTrimmed))
+					copy(cp, rawTrimmed)
+					segRing = append(segRing, cp)
+				} else {
+					copy(segRing, segRing[1:])
+					cp := make([]byte, len(rawTrimmed))
+					copy(cp, rawTrimmed)
+					segRing[maxFallbackEntries-1] = cp
+				}
 			} else {
-				if sessionFilter != "" || clientFilterLower != "" {
+				if sessionFilter != "" || clientFilterLower != "" || (decisionFilter != "" && decisionFilter != "ALL") {
 					continue
 				}
-				parsedLogs = append(parsedLogs, line)
+				summary.Total++
+				matchedTotal++
+				cp := make([]byte, len(rawTrimmed))
+				copy(cp, rawTrimmed)
+				if len(segRing) < maxFallbackEntries {
+					segRing = append(segRing, cp)
+				} else {
+					copy(segRing, segRing[1:])
+					segRing[maxFallbackEntries-1] = cp
+				}
+			}
+		}
+		if sErr := scanner.Err(); sErr != nil {
+			slog.WarnContext(r.Context(), "Fallback audit log scanner warning", slog.String("path", segPath), slog.String("error", sErr.Error()))
+		}
+		_ = file.Close()
+
+		for i := len(segRing) - 1; i >= 0 && len(parsedLogs) < maxFallbackEntries; i-- {
+			entryBytes := segRing[i]
+			if json.Valid(entryBytes) {
+				parsedLogs = append(parsedLogs, json.RawMessage(entryBytes))
+			} else {
+				parsedLogs = append(parsedLogs, string(entryBytes))
 			}
 		}
 	}
 
+	if latencyCount > 0 {
+		summary.AvgLatencyMs = latencySum / float64(latencyCount)
+	}
 	if parsedLogs == nil {
 		parsedLogs = []interface{}{}
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"enabled": true,
+		"total":   matchedTotal,
+		"summary": summary,
 		"logs":    parsedLogs,
 		"events":  parsedLogs,
 	})

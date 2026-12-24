@@ -122,8 +122,12 @@ func (s *SSEProxy) Shutdown(ctx context.Context) error {
 		s.closed = true
 		server := s.server
 		cancel := s.baseCancel
+		streamCancels := s.collectMCPStreamCancelsLocked()
 		s.mu.Unlock()
 
+		for _, c := range streamCancels {
+			c()
+		}
 		if server != nil {
 			slog.Info("Shutting down SSE proxy server...")
 			shutdownErr = server.Shutdown(ctx)
@@ -154,10 +158,29 @@ func (s *SSEProxy) BroadcastShutdownEvent() {
 	mgr.BroadcastShutdownEvent()
 }
 
+func (s *SSEProxy) collectMCPStreamCancelsLocked() []context.CancelFunc {
+	if len(s.mcpStreams) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(s.mcpStreams))
+	for _, st := range s.mcpStreams {
+		if st != nil && st.cancel != nil {
+			cancels = append(cancels, st.cancel)
+		}
+	}
+	return cancels
+}
+
 // DrainActiveStreams broadcasts a shutdown event to all connected SSE clients and actively evicts bridges.
 func (s *SSEProxy) DrainActiveStreams() {
 	if s == nil {
 		return
+	}
+	s.mu.Lock()
+	streamCancels := s.collectMCPStreamCancelsLocked()
+	s.mu.Unlock()
+	for _, c := range streamCancels {
+		c()
 	}
 	mgr := s.SessionManager()
 	if mgr == nil {

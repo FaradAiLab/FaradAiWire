@@ -348,11 +348,21 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, req *mcp.Request) (finalR
 		}
 
 		if mcpErr != nil {
-			// Log block decision with explicit redaction note for RawPayload while
+			// Map -32005 deferred approval challenges to canonical PENDING verdict (never BLOCKED).
+			auditDecision := DecisionBlocked
+			if mcpErr.Code == mcp.ErrHITLApprovalRequired {
+				auditDecision = DecisionPending
+			}
+			// Log decision with explicit notice for RawPayload while
 			// preserving local-vault OriginalRequest and error Response when enabled.
 			if needBlockAudit {
+				var auditPayload string
+				if auditDecision == DecisionPending {
+					auditPayload = fmt.Sprintf("[PENDING - Approval required by %s]", f.Name())
+				} else {
+					auditPayload = fmt.Sprintf("[REDACTED - Blocked by %s: %s]", f.Name(), mcpErr.Message)
+				}
 				latency := float64(time.Since(filterStart).Microseconds()) / 1000.0
-				blockedPayload := fmt.Sprintf("[REDACTED - Blocked by %s: %s]", f.Name(), mcpErr.Message)
 				var errRespJSON string
 				if retainLocalPayloads {
 					var reqID any
@@ -372,8 +382,8 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, req *mcp.Request) (finalR
 					FilterName:      f.Name(),
 					MatchedRule:     f.Name(),
 					Phase:           AuditPhaseComplete,
-					Decision:        DecisionBlocked,
-					RequestDecision: DecisionBlocked,
+					Decision:        auditDecision,
+					RequestDecision: auditDecision,
 					ErrorCode:       mcpErr.Code,
 					Message:         mcpErr.Message,
 					ErrorMessage:    mcpErr.Message,
@@ -384,13 +394,13 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, req *mcp.Request) (finalR
 					ClientName:      types.GetClientName(ctx),
 					ClientVersion:   types.GetClientVersion(ctx),
 					InputBytes:      inputBytes,
-					RawPayload:      blockedPayload,
+					RawPayload:      auditPayload,
 					OriginalRequest: origReqCaptured,
 					Response:        errRespJSON,
 				})
 			}
 			metrics.Default().ObserveFilterDuration("request", string(pathType), time.Since(startTime))
-			metrics.Default().ObserveRequest(DecisionBlocked, AuditPhaseRequest, f.Name(), string(pathType))
+			metrics.Default().ObserveRequest(auditDecision, AuditPhaseRequest, f.Name(), string(pathType))
 			return nil, mcpErr
 		}
 
@@ -665,11 +675,20 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 		}
 
 		if mcpErr != nil {
-			// Log block decision with explicit redaction note for RawPayload while
+			auditDecision := DecisionBlocked
+			if mcpErr.Code == mcp.ErrHITLApprovalRequired {
+				auditDecision = DecisionPending
+			}
+			// Log decision with explicit notice for RawPayload while
 			// retaining raw upstream OriginalResponse and error Response locally when enabled.
 			if needAudit {
+				var auditPayload string
+				if auditDecision == DecisionPending {
+					auditPayload = fmt.Sprintf("[PENDING - Approval required by %s]", f.Name())
+				} else {
+					auditPayload = fmt.Sprintf("[REDACTED - Blocked by %s: %s]", f.Name(), mcpErr.Message)
+				}
 				latency := float64(time.Since(filterStart).Microseconds()) / 1000.0
-				blockedPayload := fmt.Sprintf("[REDACTED - Blocked by %s: %s]", f.Name(), mcpErr.Message)
 				var errRespJSON string
 				if retainLocalPayloads {
 					var respID any
@@ -689,8 +708,8 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 					FilterName:       f.Name(),
 					MatchedRule:      f.Name(),
 					Phase:            AuditPhaseResponse,
-					Decision:         DecisionBlocked,
-					ResponseDecision: DecisionBlocked,
+					Decision:         auditDecision,
+					ResponseDecision: auditDecision,
 					ErrorCode:        mcpErr.Code,
 					Message:          mcpErr.Message,
 					ErrorMessage:     mcpErr.Message,
@@ -701,13 +720,13 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 					ClientName:       types.GetClientName(ctx),
 					ClientVersion:    types.GetClientVersion(ctx),
 					OutputBytes:      outputBytes,
-					RawPayload:       blockedPayload,
+					RawPayload:       auditPayload,
 					OriginalResponse: origRespCaptured,
 					Response:         errRespJSON,
 				})
 			}
 			metrics.Default().ObserveFilterDuration("response", string(pathType), time.Since(startTime))
-			metrics.Default().ObserveRequest(DecisionBlocked, AuditPhaseResponse, f.Name(), string(pathType))
+			metrics.Default().ObserveRequest(auditDecision, AuditPhaseResponse, f.Name(), string(pathType))
 			return nil, mcpErr
 		}
 

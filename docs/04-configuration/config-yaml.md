@@ -112,8 +112,8 @@ filters:
       - "delete_records"
       - "execute_sql"
       - "send_email"
-    approval_mode: "cli"           # "cli" (dual-channel TTY/UI/macOS alert) or "webhook"
-    webhook_url: ""                # Webhook URL for remote notifications
+    approval_mode: "tiered"        # "tiered" (default; "cli" accepted as alias) or "webhook"
+    webhook_url: ""                # Webhook URL for synchronous remote approval
     timeout_seconds: 60            # Baseline wait seconds (overridden live by guard.hitl_timeout_sec)
 
   # Infinite loop prevention

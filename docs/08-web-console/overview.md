@@ -36,7 +36,9 @@ FaradAiWire embeds its React + Tailwind Web Console directly into the binary on 
 
 ---
 
-## Real-Time HITL Modal & Settings Drawer
+## Real-Time HITL Modal, Security Alert Toasts & Settings Drawer
 
-- **WebSocket HITL Prompts (`/ws`):** Whenever a destructive tool call (`filters.hitl`), DLP `hitl` rule, or `guarded_hitl` AI Guard verdict escalates, the console opens an interactive **Human-in-the-Loop** modal showing the target tool and originating **Client App** (`client_name`, when known), synced with `guard.hitl_timeout_sec` (default `60s`), recording operator approval/denial and `web_console` provenance.
-- **Settings Modal:** Manage scoped ingress **API Keys** (`role: "Agent"` `faw_live_...`), toggle **Security Filters** (`filters.*`), and tune all **24 Operational Settings** (including restart badges for restart-bound keys and reset actions).
+- **WebSocket HITL Prompts (`/ws`):** Whenever a destructive tool call (`filters.hitl`), DLP `hitl` rule, or `guarded_hitl` AI Guard verdict escalates, the console opens an interactive **Human-in-the-Loop** modal supporting both **live** (`call_id`, synced with `guard.hitl_timeout_sec`) and **deferred** (`approval_id`, `5m` TTL badge) requests, recording `web_ws` or `web_rest_deferred` provenance.
+- **Metadata-Only Security Alert Toasts:** `BLOCKED`, `CRITICAL`, and rate-limited `guard_offline` events arrive on the same single `/ws` connection (zero browser `window.Notification` prompts, zero extra SSE connections, suppressed while `AuthGateModal` is locked) as clickable toasts linking to `#audit` or `#guards`.
+- **Audit `PENDING` Verdict Chip:** Deferred `-32005` challenges appear under the dedicated `PENDING` verdict chip and badge distinct from `BLOCKED`.
+- **Settings Modal:** Manage scoped ingress **API Keys** (`role: "Agent"` `faw_live_...`), toggle **Security Filters** (`filters.*`), and tune operational settings (including restart badges for restart-bound keys and reset actions).

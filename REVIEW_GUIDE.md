@@ -16,7 +16,7 @@ Understand how rules are loaded, overlaid via DuckDB, hot-reloaded dynamically, 
 * **[internal/config/provider.go](internal/config/provider.go) & [yaml.go](internal/config/yaml.go)**
   - Configuration loading, `~/` home-directory expansion, env/CLI precedence, and standalone baseline generation.
 * **[internal/settings/registry.go](internal/settings/registry.go) & [filters.go](internal/settings/filters.go)**
-  - Live DuckDB `system_settings` overlay (24 operational settings, 4 `guard.discovery.*` keys, and 7 `filters.*` switches) layered atop read-only `config.yaml`.
+  - Live DuckDB `system_settings` overlay (18 operational settings, 4 `guard.discovery.*` keys, and 7 `filters.*` switches) layered atop read-only `config.yaml`.
 * **[internal/config/watcher.go](internal/config/watcher.go)**
   - Employs `fsnotify` (with a 500ms debounce) to monitor `config.yaml` and hot-reload atomically without gateway downtime.
 * **[pkg/filter/filter.go](pkg/filter/filter.go) & [internal/filter/pipeline.go](internal/filter/pipeline.go)**
@@ -29,7 +29,7 @@ Review the individual security filters and boundary guards:
 * **[internal/filter/schema/schema.go](internal/filter/schema/schema.go)** — JSON Schema parameter validation and drift logging (`baseline_pinning` / `dynamic_capture`).
 * **[internal/filter/dlp/dlp.go](internal/filter/dlp/dlp.go)** — Data Loss Prevention (`block`, `mask`, `hitl`, `audit`), RFC 3986 URL canonicalization pre-scan, and per-agent Policy Pack compilation.
 * **[internal/guard/filter.go](internal/guard/filter.go) & [filter_pipeline.go](internal/guard/filter_pipeline.go)** — Two-tier AI Guard (`L1` regex + `L2` neural HTTP/MLX/Ollama/Docker inference) protecting requests and scanning tool responses for indirect prompt injection.
-* **[internal/filter/hitl/hitl.go](internal/filter/hitl/hitl.go)** — Human-in-the-Loop gate honoring live `guard.hitl_timeout_sec` across CLI, Web Console WebSocket, macOS UserNotifications ([internal/notify/](internal/notify/)), and SSRF-checked webhooks.
+* **[internal/filter/hitl/hitl.go](internal/filter/hitl/hitl.go)** — Zero-OS Three-Tier Human-in-the-Loop gate honoring live `guard.hitl_timeout_sec` across MCP `2025-06-18` Form-Mode Elicitation, Web Console WebSocket, Deferred Approval grants (`-32005`, DuckDB `hitl_approvals`), and SSRF-checked webhooks.
 * **Boundary Guards:** **[internal/transport/](internal/transport/)** (SSRF-safe HTTP dialing & redirect verification), **[internal/pathguard/path_guard.go](internal/pathguard/path_guard.go)** (workspace path sandboxing), and **[internal/processguard/guard.go](internal/processguard/guard.go)** (stdio command sanitization).
 
 ## 4. Gateway, Control Plane, Storage & Web Console

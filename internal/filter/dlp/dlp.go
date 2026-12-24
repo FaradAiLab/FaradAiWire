@@ -126,6 +126,22 @@ func (d *DLPFilter) ReloadAgentDLP(agentName string) {
 	}
 }
 
+// MaskPreview redacts text using only the DLP rules resolved for the agent carried in ctx
+// (mask, hitl and block actions; audit-only rules and exempt tools are left untouched).
+func (d *DLPFilter) MaskPreview(ctx context.Context, text string) string {
+	if d == nil || d.provider == nil || text == "" {
+		return text
+	}
+	rules := d.provider.ResolveRules(ctx)
+	if !rules.Enabled || len(rules.Patterns) == 0 {
+		return text
+	}
+	if toolName := extractToolName(ctx, nil); toolName != "" && rules.IsExempt(toolName, FlagExemptRequest) {
+		return text
+	}
+	return MaskForPreview(text, rules.Patterns)
+}
+
 // FilterRequest scans and filters incoming tool call arguments.
 func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.Request, *mcp.Error) {
 	if req.Method != "tools/call" || len(req.Params) == 0 {
@@ -153,16 +169,17 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 
 	if result.RequiresHITL {
 		var callParams struct {
-			Name      string                 `json:"name"`
-			Arguments map[string]interface{} `json:"arguments"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
 		_ = json.Unmarshal(req.Params, &callParams)
 		if callParams.Name == "" {
 			callParams.Name = toolName
 		}
+		argsMap, _ := hitltypes.DecodeToolCallArguments(callParams.Arguments)
 
 		targetLabel := fmt.Sprintf("tool '%s'", callParams.Name)
-		if mcpErr := d.requestHITLApproval(ctx, callParams.Name, targetLabel, callParams.Arguments, result); mcpErr != nil {
+		if mcpErr := d.requestHITLApproval(ctx, callParams.Name, targetLabel, argsMap, result); mcpErr != nil {
 			return nil, mcpErr
 		}
 		// Apply remaining audit and mask rules now that human approval has been granted.
@@ -261,6 +278,7 @@ func (d *DLPFilter) requestHITLApproval(
 	d.mu.RUnlock()
 
 	if dispatcher == nil {
+		types.SetHITLResolution(ctx, false, "system:fail_closed", hitltypes.ChannelHeadless)
 		return mcp.NewError(
 			mcp.ErrHITLDenied,
 			fmt.Sprintf("Human-in-the-loop approval denied for %s: safety dispatcher unavailable", targetLabel),
@@ -279,8 +297,16 @@ func (d *DLPFilter) requestHITLApproval(
 		cwe = res.HITLRule
 	}
 
+	ownerAPIKeyID := ""
+	if uVal := ctx.Value(types.UserContextKey); uVal != nil {
+		if u, ok := uVal.(*types.UserContext); ok && u != nil {
+			ownerAPIKeyID = u.APIKeyID
+		}
+	}
 	hitlReq := &hitltypes.HITLRequest{
 		SessionID:      types.GetSessionID(ctx),
+		AgentName:      types.GetAgentName(ctx),
+		OwnerAPIKeyID:  ownerAPIKeyID,
 		ClientName:     types.GetClientName(ctx),
 		ToolName:       toolName,
 		Arguments:      arguments,
@@ -291,7 +317,14 @@ func (d *DLPFilter) requestHITLApproval(
 	}
 	approved, err := dispatcher.RequestApproval(hitlCtx, hitlReq)
 	if err != nil {
+		var deferredErr *hitltypes.DeferredApprovalError
+		if errors.As(err, &deferredErr) {
+			types.SetHITLResolution(ctx, false, "", hitltypes.ChannelWebRestDeferred)
+			return mcp.NewError(mcp.ErrHITLApprovalRequired, deferredErr.Error(), deferredErr.RPCData())
+		}
 		if errors.Is(err, hitltypes.ErrHITLTimeout) || errors.Is(err, hitltypes.ErrHeadlessFailClosed) {
+			types.SetHITLResolution(ctx, false, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
+		} else if errors.Is(err, hitltypes.ErrHITLDenied) {
 			types.SetHITLResolution(ctx, false, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
 		} else {
 			types.SetHITLResolution(ctx, false, "", "")

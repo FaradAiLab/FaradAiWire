@@ -1,12 +1,10 @@
 package hitl_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,16 +73,6 @@ func TestPipeline_HITLProvenance_AllChannels(t *testing.T) {
 			timeout:        2,
 		},
 		{
-			name:           "cli_tty approve",
-			mode:           "cli_tty",
-			cliInput:       "y\n",
-			wantApproved:   true,
-			wantChannel:    "cli_tty",
-			wantApprovedBy: "local-operator",
-			wantOutcome:    "allowed",
-			timeout:        2,
-		},
-		{
 			name:            "webhook approve with actor",
 			mode:            "webhook",
 			webhookResponse: `{"approved":true,"approved_by":"pagerduty:oncall-1"}`,
@@ -136,7 +124,6 @@ func TestPipeline_HITLProvenance_AllChannels(t *testing.T) {
 			case "dispatcher":
 				d := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
 					Timeout:       time.Duration(tc.timeout) * time.Second,
-					DisableTTY:    true,
 					AllowRESTOnly: true,
 					OnResolved: func(info hitltypes.HITLResolutionInfo) {
 						mu.Lock()
@@ -155,8 +142,6 @@ func TestPipeline_HITLProvenance_AllChannels(t *testing.T) {
 						time.Sleep(5 * time.Millisecond)
 					}
 				}()
-			case "cli_tty":
-				hf.SetCLIReaderWriter(strings.NewReader(tc.cliInput), &bytes.Buffer{})
 			}
 
 			auditLogger := &spyToolAuditLogger{}

@@ -1,21 +1,23 @@
 package guard
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/FaradAiLab/FaradAiWire/internal/console"
+	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 )
 
@@ -64,12 +66,18 @@ type pendingApproval struct {
 // HITLDispatcherConfig provides tuning and channel bindings for the HITL safety engine.
 type HITLDispatcherConfig struct {
 	Timeout         time.Duration
-	TTYIn           io.Reader
-	TTYOut          io.Writer
-	DisableTTY      bool
+	DeferredTTL     time.Duration
 	AllowRESTOnly   bool
+	AdminDisabled   bool
+	AdminHost       string
+	AdminPort       int
+	AdminTLSEnabled bool
+	AdminPublicURL  string
 	WSHub           WebSocketHub
-	DesktopNotifier notify.DesktopNotifier
+	ApprovalStore   hitltypes.ApprovalStore
+	Elicitation     ElicitationRequester
+	PreviewMasker   PreviewMasker
+	AgentRepo       agent.Resolver
 	SettingsCache   *settings.Cache
 	OnResolved      func(hitltypes.HITLResolutionInfo)
 }
@@ -81,14 +89,12 @@ func DefaultHITLDispatcherConfig() HITLDispatcherConfig {
 	}
 }
 
-// HITLDispatcher coordinates dual-channel human verification across terminal TTY and Web Console.
+// HITLDispatcher coordinates Web Console human verification over WebSocket.
 type HITLDispatcher struct {
 	cfg           HITLDispatcherConfig
 	settingsCache *settings.Cache
 	pending       map[string]*pendingApproval
 	mu            sync.RWMutex
-	ttySemOnce    sync.Once
-	ttySem        chan struct{}
 }
 
 // NewHITLDispatcher constructs an initialized HITLDispatcher.
@@ -100,7 +106,6 @@ func NewHITLDispatcher(cfg HITLDispatcherConfig) *HITLDispatcher {
 		cfg:           cfg,
 		settingsCache: cfg.SettingsCache,
 		pending:       make(map[string]*pendingApproval),
-		ttySem:        make(chan struct{}, 1),
 	}
 }
 
@@ -124,20 +129,6 @@ func resolveHITLTimeout(baseTimeout time.Duration, sCache *settings.Cache) time.
 	return timeout
 }
 
-func (d *HITLDispatcher) acquireTTYSem(ctx context.Context) (func(), bool) {
-	d.ttySemOnce.Do(func() {
-		if d.ttySem == nil {
-			d.ttySem = make(chan struct{}, 1)
-		}
-	})
-	select {
-	case d.ttySem <- struct{}{}:
-		return func() { <-d.ttySem }, true
-	case <-ctx.Done():
-		return nil, false
-	}
-}
-
 // SetWSHub dynamically updates or binds the WebSocket hub.
 func (d *HITLDispatcher) SetWSHub(hub WebSocketHub) {
 	d.mu.Lock()
@@ -145,89 +136,412 @@ func (d *HITLDispatcher) SetWSHub(hub WebSocketHub) {
 	d.cfg.WSHub = hub
 }
 
-// SetDesktopNotifier dynamically updates or binds the workstation desktop alert dispatcher.
-func (d *HITLDispatcher) SetDesktopNotifier(notifier notify.DesktopNotifier) {
+// SetApprovalStore binds or clears the deferred HITL ApprovalStore.
+func (d *HITLDispatcher) SetApprovalStore(store hitltypes.ApprovalStore) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.cfg.DesktopNotifier = notifier
+	d.cfg.ApprovalStore = store
+}
+
+// ApprovalStore returns the currently bound deferred HITL ApprovalStore.
+func (d *HITLDispatcher) ApprovalStore() hitltypes.ApprovalStore {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.cfg.ApprovalStore
+}
+
+// SetElicitationRequester binds or clears the MCP 2025-06-18 elicitation adapter (Tier 1).
+func (d *HITLDispatcher) SetElicitationRequester(reqr ElicitationRequester) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cfg.Elicitation = reqr
+}
+
+// SetPreviewMasker binds or clears the agent-scoped DLP preview masker used for Tier 1 prompts.
+func (d *HITLDispatcher) SetPreviewMasker(m PreviewMasker) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cfg.PreviewMasker = m
+}
+
+// SetAgentRepository binds the Security Profile resolver for require_out_of_band_approval checks.
+func (d *HITLDispatcher) SetAgentRepository(repo agent.Resolver) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cfg.AgentRepo = repo
+}
+
+func (d *HITLDispatcher) requireOutOfBandApproval(ctx context.Context, agentName string) bool {
+	d.mu.RLock()
+	repo := d.cfg.AgentRepo
+	d.mu.RUnlock()
+	if repo == nil || agentName == "" {
+		return false
+	}
+	cfg, err := repo.GetAgentConfig(agentName)
+	if err != nil {
+		if errors.Is(err, agent.ErrAgentNotFound) {
+			return false
+		}
+		slog.WarnContext(ctx, "HITL profile lookup failed during out-of-band check; failing closed to out-of-band approval",
+			slog.String("agent", agentName),
+			slog.String("error", err.Error()),
+		)
+		return true
+	}
+	return cfg != nil && cfg.RequireOutOfBandApproval
+}
+
+func (d *HITLDispatcher) resolveSafeApprovalURL() string {
+	d.mu.RLock()
+	publicURL := strings.TrimRight(strings.TrimSpace(d.cfg.AdminPublicURL), "/")
+	adminHost := strings.TrimSpace(d.cfg.AdminHost)
+	adminPort := d.cfg.AdminPort
+	tlsEnabled := d.cfg.AdminTLSEnabled
+	d.mu.RUnlock()
+
+	if publicURL != "" {
+		if err := config.ValidateAdminPublicURL(publicURL); err != nil {
+			return ""
+		}
+		return publicURL + "/admin/dashboard#audit"
+	}
+	if adminPort <= 0 || !isLoopbackAdminHost(adminHost) {
+		return ""
+	}
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	host := adminHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s://%s:%d/admin/dashboard#audit", scheme, host, adminPort)
+}
+
+func isLoopbackAdminHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(host, "[]"))
+	if h == "" || strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // HasAttachedChannel checks whether at least one interactive operator channel is attached.
 func (d *HITLDispatcher) HasAttachedChannel() bool {
 	d.mu.RLock()
-	disableTTY := d.cfg.DisableTTY
-	hasCustomTTY := d.cfg.TTYIn != nil && d.cfg.TTYOut != nil
 	wsHub := d.cfg.WSHub
 	d.mu.RUnlock()
 
-	if isTTYAvailable(disableTTY, hasCustomTTY) {
+	return wsHub != nil && wsHub.ClientCount() > 0
+}
+
+// HasAttachedChannelForSession checks whether either a Tier 2 WebSocket console OR a Tier 1
+// MCP elicitation channel is available for the given session.
+func (d *HITLDispatcher) HasAttachedChannelForSession(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) bool {
+	d.mu.RLock()
+	wsHub := d.cfg.WSHub
+	elic := d.cfg.Elicitation
+	d.mu.RUnlock()
+
+	if wsHub != nil && wsHub.ClientCount() > 0 {
 		return true
 	}
-	if wsHub != nil && wsHub.ClientCount() > 0 {
+	if elic != nil && sessionID != "" && !d.requireOutOfBandApproval(ctx, agentName) &&
+		elic.HasClientChannel(sessionID) && elic.IsElicitationCapable(ctx, sessionID, agentName, ownerAPIKeyID) {
 		return true
 	}
 	return false
 }
 
-func isTTYAvailable(disableTTY, hasCustomTTY bool) bool {
-	if disableTTY {
-		return false
-	}
-	if hasCustomTTY {
-		return true
-	}
-	// Probe whether an interactive console device is attached in the current OS environment.
-	c, err := console.OpenInteractiveConsole()
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
-}
-
 func generateCallID() string {
 	bytes := make([]byte, 8)
 	if _, err := rand.Read(bytes); err != nil {
-		return fmt.Sprintf("hitl-%d", time.Now().UnixNano())
+		panic(fmt.Sprintf("guard: crypto/rand failed: %v", err))
 	}
 	return fmt.Sprintf("hitl-%s", hex.EncodeToString(bytes))
 }
 
-// RequestApproval broadcasts the tool call simultaneously across TTY and WebSocket,
+func (d *HITLDispatcher) escalateToDeferred(
+	ctx context.Context,
+	store hitltypes.ApprovalStore,
+	req *HITLRequest,
+	grantKey hitltypes.GrantKey,
+	deferredTTL time.Duration,
+	approvalID string,
+	approvedBy string,
+	channel string,
+	detachCtx bool,
+) (bool, error) {
+	persistCtx := ctx
+	var persistCancel context.CancelFunc
+	if detachCtx {
+		persistCtx, persistCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer persistCancel()
+	}
+	rec, reused, err := store.GetOrCreatePending(persistCtx, &hitltypes.ApprovalRecord{
+		ApprovalID:     approvalID,
+		SessionID:      grantKey.SessionID,
+		OwnerAPIKeyID:  grantKey.OwnerAPIKeyID,
+		AgentName:      grantKey.AgentName,
+		ToolName:       grantKey.ToolName,
+		ArgsHash:       grantKey.ArgsHash,
+		ClientName:     req.ClientName,
+		ThreatDomain:   req.ThreatDomain,
+		CWE:            req.CWE,
+		RiskScore:      req.RiskScore,
+		DecisionEngine: req.DecisionEngine,
+		Arguments:      req.Arguments,
+	}, deferredTTL)
+	if err != nil {
+		if errors.Is(err, hitltypes.ErrHITLDenied) {
+			actor := "local-operator"
+			if rec != nil && rec.ResolvedBy != "" {
+				actor = rec.ResolvedBy
+			}
+			req.ApprovedBy = actor
+			req.ApprovalChannel = hitltypes.ChannelWebRestDeferred
+			req.ResolutionState = "denied"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelWebRestDeferred, "denied")
+			return false, ErrHITLDenied
+		}
+		req.ApprovedBy = "system:fail_closed"
+		req.ApprovalChannel = hitltypes.ChannelHeadless
+		req.ResolutionState = "error"
+		metrics.Default().IncHITLDecision(hitltypes.ChannelHeadless, "error")
+		return false, fmt.Errorf("create deferred approval failed: %w", err)
+	}
+	req.ApprovedBy = approvedBy
+	req.ApprovalChannel = channel
+	req.ResolutionState = "pending"
+	metrics.Default().IncHITLDecision(channel, "deferred")
+	slog.InfoContext(ctx, "HITL escalation deferred (pending operator approval)",
+		slog.String("approval_id", rec.ApprovalID),
+		slog.String("tool", req.ToolName),
+		slog.String("channel", channel),
+		slog.Bool("reused", reused),
+	)
+	return false, &hitltypes.DeferredApprovalError{
+		ApprovalID:  rec.ApprovalID,
+		ToolName:    req.ToolName,
+		ExpiresAt:   rec.ExpiresAt,
+		ApprovalURL: d.resolveSafeApprovalURL(),
+	}
+}
+
+// RequestApproval broadcasts the tool call to the Web Console WebSocket hub,
 // blocking until approved, denied, or timed out (fail-closed).
 func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) (bool, error) {
 	if req == nil {
 		return false, errors.New("nil HITLRequest")
 	}
 
-	if req.CallID == "" {
-		req.CallID = generateCallID()
-	}
-
 	d.mu.RLock()
 	baseTimeout := d.cfg.Timeout
+	deferredTTL := d.cfg.DeferredTTL
 	sCache := d.settingsCache
 	allowRESTOnly := d.cfg.AllowRESTOnly
+	adminDisabled := d.cfg.AdminDisabled
 	wsHub := d.cfg.WSHub
-	ttyIn := d.cfg.TTYIn
-	ttyOut := d.cfg.TTYOut
-	disableTTY := d.cfg.DisableTTY
-	desktopNotifier := d.cfg.DesktopNotifier
+	store := d.cfg.ApprovalStore
+	elicitation := d.cfg.Elicitation
+	previewMasker := d.cfg.PreviewMasker
 	d.mu.RUnlock()
 	timeout := resolveHITLTimeout(baseTimeout, sCache)
+	if deferredTTL <= 0 {
+		deferredTTL = hitltypes.DefaultApprovalTTL
+	}
 
-	isTTYAvail := isTTYAvailable(disableTTY, ttyIn != nil && ttyOut != nil)
-	hasChannel := isTTYAvail || (wsHub != nil && wsHub.ClientCount() > 0)
+	if req.CallID == "" {
+		if !adminDisabled && store != nil {
+			req.CallID = hitltypes.GenerateApprovalID()
+		} else {
+			req.CallID = generateCallID()
+		}
+	}
 
-	// Enforce fail-closed safety in unattended headless environments (DEC-10)
+	// Pre-escalation grant consumption / denial check when an ApprovalStore is attached.
+	var grantKey hitltypes.GrantKey
+	if store != nil {
+		argsHash, hashErr := hitltypes.CanonicalArgsHash(req.Arguments)
+		if hashErr != nil {
+			req.ApprovedBy = "system:fail_closed"
+			req.ApprovalChannel = hitltypes.ChannelHeadless
+			req.ResolutionState = "error"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelHeadless, "error")
+			return false, fmt.Errorf("compute approval args hash: %w", hashErr)
+		}
+		grantKey = hitltypes.GrantKey{
+			SessionID:     req.SessionID,
+			OwnerAPIKeyID: req.OwnerAPIKeyID,
+			AgentName:     cmp.Or(req.AgentName, "default"),
+			ToolName:      req.ToolName,
+			ArgsHash:      argsHash,
+		}
+		if rec, consumed, cErr := store.ConsumeGrant(ctx, grantKey); cErr != nil {
+			req.ApprovedBy = "system:fail_closed"
+			req.ApprovalChannel = hitltypes.ChannelHeadless
+			req.ResolutionState = "error"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelHeadless, "error")
+			slog.WarnContext(ctx, "HITL approval store error during ConsumeGrant; failing closed",
+				slog.String("tool", req.ToolName),
+				slog.String("error", cErr.Error()),
+			)
+			return false, fmt.Errorf("approval store consume grant failed: %w", cErr)
+		} else if consumed && rec != nil {
+			req.ApprovedBy = cmp.Or(rec.ResolvedBy, "local-operator")
+			req.ApprovalChannel = hitltypes.ChannelWebRestDeferred
+			req.ResolutionState = "approved"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelWebRestDeferred, "consumed")
+			slog.InfoContext(ctx, "HITL deferred approval grant consumed (single-use)",
+				slog.String("approval_id", rec.ApprovalID),
+				slog.String("tool", req.ToolName),
+				slog.String("actor_id", req.ApprovedBy),
+			)
+			return true, nil
+		}
+		if rec, denied, dErr := store.CheckDenied(ctx, grantKey); dErr != nil {
+			req.ApprovedBy = "system:fail_closed"
+			req.ApprovalChannel = hitltypes.ChannelHeadless
+			req.ResolutionState = "error"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelHeadless, "error")
+			slog.WarnContext(ctx, "HITL approval store error during CheckDenied; failing closed",
+				slog.String("tool", req.ToolName),
+				slog.String("error", dErr.Error()),
+			)
+			return false, fmt.Errorf("approval store check denied failed: %w", dErr)
+		} else if denied && rec != nil {
+			req.ApprovedBy = cmp.Or(rec.ResolvedBy, "local-operator")
+			req.ApprovalChannel = hitltypes.ChannelWebRestDeferred
+			req.ResolutionState = "denied"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelWebRestDeferred, "denied")
+			slog.WarnContext(ctx, "HITL request matched operator-denied deferred decision",
+				slog.String("approval_id", rec.ApprovalID),
+				slog.String("tool", req.ToolName),
+			)
+			return false, ErrHITLDenied
+		}
+	}
+
+	// Tier 1: Inline MCP Elicitation (2025-06-18 Form Mode) unless profile enforces out-of-band approval.
+	agentName := cmp.Or(req.AgentName, grantKey.AgentName, "default")
+	if !d.requireOutOfBandApproval(ctx, agentName) &&
+		elicitation != nil &&
+		req.SessionID != "" &&
+		elicitation.HasClientChannel(req.SessionID) &&
+		elicitation.IsElicitationCapable(ctx, req.SessionID, agentName, req.OwnerAPIKeyID) {
+		eRes := tryElicitationWithResult(ctx, elicitation, req, timeout, previewMasker)
+		switch eRes.outcome {
+		case elicitationApproved:
+			req.ApprovedBy = "ide-operator"
+			req.ApprovalChannel = eRes.channel
+			req.ResolutionState = "approved"
+			metrics.Default().IncElicitationRequest("approved")
+			metrics.Default().IncHITLDecision(eRes.channel, "approved")
+			if eRes.reason != "" {
+				slog.InfoContext(ctx, "HITL Tier 1 elicitation approved with operator reason",
+					slog.String("call_id", req.CallID),
+					slog.String("tool", req.ToolName),
+					slog.String("reason", truncateRunes(eRes.reason, 200)),
+				)
+			}
+			d.notifyResolved(hitltypes.HITLResolutionInfo{
+				CallID:          req.CallID,
+				SessionID:       req.SessionID,
+				ClientName:      req.ClientName,
+				ToolName:        req.ToolName,
+				Approved:        true,
+				ApprovedBy:      "ide-operator",
+				ApprovalChannel: eRes.channel,
+				Outcome:         "allowed",
+				DecisionEngine:  req.DecisionEngine,
+			})
+			return true, nil
+		case elicitationDenied:
+			req.ApprovedBy = "ide-operator"
+			req.ApprovalChannel = eRes.channel
+			req.ResolutionState = "denied"
+			metrics.Default().IncElicitationRequest("denied")
+			metrics.Default().IncHITLDecision(eRes.channel, "denied")
+			if eRes.reason != "" {
+				slog.WarnContext(ctx, "HITL Tier 1 elicitation denied with operator reason",
+					slog.String("call_id", req.CallID),
+					slog.String("tool", req.ToolName),
+					slog.String("reason", truncateRunes(eRes.reason, 200)),
+				)
+			}
+			d.notifyResolved(hitltypes.HITLResolutionInfo{
+				CallID:          req.CallID,
+				SessionID:       req.SessionID,
+				ClientName:      req.ClientName,
+				ToolName:        req.ToolName,
+				Approved:        false,
+				ApprovedBy:      "ide-operator",
+				ApprovalChannel: eRes.channel,
+				Outcome:         "denied",
+				DecisionEngine:  req.DecisionEngine,
+			})
+			return false, ErrHITLDenied
+		case elicitationTimeout:
+			metrics.Default().IncElicitationRequest("timeout")
+			if !adminDisabled && store != nil {
+				_, dErr := d.escalateToDeferred(ctx, store, req, grantKey, deferredTTL, req.CallID, "system:timeout", hitltypes.ChannelMCPElicitation, true)
+				var defErr *hitltypes.DeferredApprovalError
+				if errors.As(dErr, &defErr) || errors.Is(dErr, ErrHITLDenied) {
+					return false, dErr
+				}
+				slog.WarnContext(ctx, "HITL Tier 1 timeout deferred escalation failed; falling back to ErrHITLTimeout",
+					slog.String("call_id", req.CallID),
+					slog.String("error", fmt.Sprint(dErr)),
+				)
+			}
+			req.ApprovedBy = "system:timeout"
+			req.ApprovalChannel = hitltypes.ChannelMCPElicitation
+			req.ResolutionState = "timeout"
+			metrics.Default().IncHITLDecision(hitltypes.ChannelMCPElicitation, "timeout")
+			d.notifyResolved(hitltypes.HITLResolutionInfo{
+				CallID:          req.CallID,
+				SessionID:       req.SessionID,
+				ClientName:      req.ClientName,
+				ToolName:        req.ToolName,
+				Approved:        false,
+				ApprovedBy:      "system:timeout",
+				ApprovalChannel: hitltypes.ChannelMCPElicitation,
+				Outcome:         "timeout",
+				DecisionEngine:  req.DecisionEngine,
+			})
+			return false, ErrHITLTimeout
+		case elicitationFallthrough:
+			metrics.Default().IncElicitationRequest("fallthrough")
+			slog.DebugContext(ctx, "HITL Tier 1 elicitation unavailable/errored; falling through to Tier 2/3",
+				slog.String("tool", req.ToolName),
+				slog.String("reason", eRes.errMsg),
+			)
+		}
+	}
+
+	hasChannel := wsHub != nil && wsHub.ClientCount() > 0
+
+	// Unattended headless path: route to Deferred Approval (-32005) when Admin is enabled,
+	// or fail closed only when AdminDisabled (or no ApprovalStore is bound).
 	if !allowRESTOnly && !hasChannel {
+		if !adminDisabled && store != nil {
+			return d.escalateToDeferred(ctx, store, req, grantKey, deferredTTL, "", "", hitltypes.ChannelWebRestDeferred, false)
+		}
+
 		slog.WarnContext(ctx, "HITL escalation in headless environment: no operator attached, failing-closed",
 			slog.String("call_id", req.CallID),
 			slog.String("tool", req.ToolName),
 		)
 		req.ApprovedBy = "system:fail_closed"
-		req.ApprovalChannel = "cli_tty"
+		req.ApprovalChannel = hitltypes.ChannelHeadless
 		req.ResolutionState = "headless_fail_closed"
+		metrics.Default().IncHITLDecision(hitltypes.ChannelHeadless, "error")
 		d.notifyResolved(hitltypes.HITLResolutionInfo{
 			CallID:          req.CallID,
 			SessionID:       req.SessionID,
@@ -235,7 +549,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			ToolName:        req.ToolName,
 			Approved:        false,
 			ApprovedBy:      "system:fail_closed",
-			ApprovalChannel: "cli_tty",
+			ApprovalChannel: hitltypes.ChannelHeadless,
 			Outcome:         "denied",
 			DecisionEngine:  req.DecisionEngine,
 		})
@@ -256,22 +570,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 
 	defer d.removePending(req.CallID)
 
-	// Notify workstation operator only after headless fail-closed checks pass and
-	// the CallID is live in d.pending so clicking #audit displays an actionable modal.
-	if desktopNotifier != nil {
-		threatDomain := req.ThreatDomain
-		if threatDomain == "" {
-			threatDomain = "POLICY"
-		}
-		desktopNotifier.Notify(notify.AlertEvent{
-			Category:       notify.CategoryHITLPending,
-			Title:          "FaradAiWire HITL Approval Required",
-			Message:        fmt.Sprintf("Tool '%s' awaiting operator confirmation (%s).", req.ToolName, threatDomain),
-			TargetFragment: "audit",
-		})
-	}
-
-	// 1. Broadcast to Web Console WebSocket channel
+	// Broadcast to Web Console WebSocket channel
 	if wsHub != nil {
 		wsHub.Broadcast(map[string]interface{}{
 			"type":            "HITL_APPROVAL_REQUIRED",
@@ -289,27 +588,11 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 		})
 	}
 
-	reqCtx, cancelPrompt := context.WithCancel(ctx)
-	var promptDone chan struct{}
-
-	// 2. Broadcast to local terminal console channel if attached
-	if !disableTTY && isTTYAvail {
-		promptDone = make(chan struct{})
-		go d.promptTTY(reqCtx, req, pa, ttyIn, ttyOut, promptDone)
-	}
-
-	defer func() {
-		cancelPrompt()
-		if promptDone != nil {
-			<-promptDone
-		}
-	}()
-
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	// 3. Await first response from either channel, or enforce fail-closed timeout expiration
-	timeoutChannel := defaultTimeoutChannel(isTTYAvail, wsHub, allowRESTOnly)
+	// Await operator response or enforce fail-closed timeout expiration
+	timeoutChannel := defaultTimeoutChannel(wsHub, allowRESTOnly)
 	select {
 	case dec := <-pa.respCh:
 		req.ApprovedBy = dec.actorID
@@ -334,9 +617,24 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 
 	case <-timer.C:
 		if pa.state.CompareAndSwap(hitlStatePending, hitlStateTimeout) {
+			d.removePending(req.CallID)
+			if !adminDisabled && store != nil {
+				_, dErr := d.escalateToDeferred(ctx, store, req, grantKey, deferredTTL, req.CallID, "system:timeout", timeoutChannel, true)
+				var defErr *hitltypes.DeferredApprovalError
+				if errors.As(dErr, &defErr) || errors.Is(dErr, ErrHITLDenied) {
+					d.broadcastResolution(req.CallID, false, "deferred")
+					return false, dErr
+				}
+				slog.WarnContext(ctx, "HITL timeout deferred escalation failed; falling back to ErrHITLTimeout",
+					slog.String("call_id", req.CallID),
+					slog.String("error", fmt.Sprint(dErr)),
+				)
+			}
+
 			req.ApprovedBy = "system:timeout"
 			req.ApprovalChannel = timeoutChannel
 			req.ResolutionState = "timeout"
+			metrics.Default().IncHITLDecision(timeoutChannel, "timeout")
 			slog.WarnContext(ctx, "HITL tool call timed out: failing-closed",
 				slog.String("call_id", req.CallID),
 				slog.String("tool", req.ToolName),
@@ -372,9 +670,11 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 
 	case <-ctx.Done():
 		if pa.state.CompareAndSwap(hitlStatePending, hitlStateCancelled) {
+			d.removePending(req.CallID)
 			req.ApprovedBy = "system:cancelled"
 			req.ApprovalChannel = timeoutChannel
 			req.ResolutionState = "cancelled"
+			metrics.Default().IncHITLDecision(timeoutChannel, "cancelled")
 			d.broadcastResolution(req.CallID, false, "cancelled")
 			d.notifyResolved(hitltypes.HITLResolutionInfo{
 				CallID:          req.CallID,
@@ -389,78 +689,6 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			})
 		}
 		return false, ctx.Err()
-	}
-}
-
-// promptTTY renders the terminal prompt to the operator and captures y/N response.
-func (d *HITLDispatcher) promptTTY(ctx context.Context, req *HITLRequest, pa *pendingApproval, customIn io.Reader, customOut io.Writer, promptDone chan struct{}) {
-	if promptDone != nil {
-		defer close(promptDone)
-	}
-
-	// Serialize concurrent TTY prompts without head-of-line blocking canceled or web-resolved requests.
-	releaseTTY, acquired := d.acquireTTYSem(ctx)
-	if !acquired {
-		return
-	}
-	defer releaseTTY()
-
-	if ctx.Err() != nil {
-		return
-	}
-
-	argsJSON, _ := json.Marshal(req.Arguments)
-	riskPct := req.RiskScore * 100
-	if riskPct == 0 && req.RiskScore > 0 {
-		riskPct = req.RiskScore
-	}
-
-	prompt := fmt.Sprintf(
-		"\n🚨 [Farad Ai Guard] SUSPICIOUS TOOL CALL DETECTED (Risk: %.0f%% - %s)\nTool: %s\nArgs: %s\nApprove execution? (y/N): ",
-		riskPct,
-		console.SanitizeTerminalText(req.ThreatDomain),
-		console.SanitizeTerminalText(req.ToolName),
-		console.SanitizeTerminalText(string(argsJSON)),
-	)
-
-	var out io.Writer
-	var readFn func(context.Context) (string, error)
-	if customIn != nil && customOut != nil {
-		out = customOut
-		readFn = func(readCtx context.Context) (string, error) {
-			return console.ReadLineFromReader(readCtx, customIn)
-		}
-	} else {
-		c, err := console.OpenInteractiveConsole()
-		if err != nil {
-			return
-		}
-		defer func() { _ = c.Close() }()
-		out = c
-		readFn = c.ReadLine
-	}
-
-	_, _ = fmt.Fprint(out, prompt)
-
-	line, err := readFn(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			writeExternalResolutionNotice(out, pa.state.Load())
-		}
-		return
-	}
-
-	d.ResolveWithContext(req.CallID, console.ParseYesNoAnswer(line), "cli_tty", "local-operator", "")
-}
-
-func writeExternalResolutionNotice(w io.Writer, state int32) {
-	switch state {
-	case hitlStateApproved:
-		_, _ = fmt.Fprint(w, "\n✅ Action approved via Web Console\n\n")
-	case hitlStateDenied:
-		_, _ = fmt.Fprint(w, "\n❌ Action rejected via Web Console\n\n")
-	case hitlStateTimeout:
-		_, _ = fmt.Fprint(w, "\n⏱️ Action timed out without operator approval\n\n")
 	}
 }
 
@@ -487,23 +715,20 @@ func (d *HITLDispatcher) notifyResolved(info hitltypes.HITLResolutionInfo) {
 	}
 }
 
-func defaultTimeoutChannel(isTTYAvail bool, wsHub WebSocketHub, allowRESTOnly bool) string {
-	if wsHub != nil && wsHub.ClientCount() > 0 && !isTTYAvail {
-		return "web_ws"
-	}
-	if isTTYAvail {
-		return "cli_tty"
+func defaultTimeoutChannel(wsHub WebSocketHub, allowRESTOnly bool) string {
+	if wsHub != nil && wsHub.ClientCount() > 0 {
+		return hitltypes.ChannelWebWS
 	}
 	if allowRESTOnly {
-		return "web_rest"
+		return hitltypes.ChannelWebRestDeferred
 	}
-	return "web_ws"
+	return hitltypes.ChannelWebWS
 }
 
 // Resolve resolves a pending approval request by CallID using default local operator provenance.
 // Returns true if successfully resolved, or false if not found or already resolved.
 func (d *HITLDispatcher) Resolve(callID string, approved bool) bool {
-	return d.ResolveWithContext(callID, approved, "web_rest", "local-operator", "")
+	return d.ResolveWithContext(callID, approved, hitltypes.ChannelWebWS, "local-operator", "")
 }
 
 // ResolveWithProvenance resolves a pending approval request with explicit channel and actor attribution.
@@ -522,7 +747,7 @@ func (d *HITLDispatcher) ResolveWithContext(callID string, approved bool, channe
 	}
 
 	if channel == "" {
-		channel = "web_rest"
+		channel = hitltypes.ChannelWebWS
 	}
 	if actorID == "" {
 		actorID = "local-operator"
@@ -540,6 +765,7 @@ func (d *HITLDispatcher) ResolveWithContext(callID string, approved bool, channe
 		return false
 	}
 
+	metrics.Default().IncHITLDecision(channel, outcome)
 	d.broadcastResolution(callID, approved, stateStr)
 	d.removePending(callID)
 	d.notifyResolved(hitltypes.HITLResolutionInfo{
@@ -585,19 +811,34 @@ func (d *HITLDispatcher) broadcastResolution(callID string, approved bool, reaso
 	}
 }
 
-// ListPending returns a snapshot of all currently unresolved approval requests.
+func cloneHITLRequest(req *HITLRequest) *HITLRequest {
+	if req == nil {
+		return nil
+	}
+	cp := *req
+	if req.Arguments != nil {
+		argsCopy := make(map[string]any, len(req.Arguments))
+		for k, v := range req.Arguments {
+			argsCopy[k] = v
+		}
+		cp.Arguments = argsCopy
+	}
+	return &cp
+}
+
+// ListPending returns cloned snapshots of all currently unresolved approval requests.
 func (d *HITLDispatcher) ListPending() []*HITLRequest {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	res := make([]*HITLRequest, 0, len(d.pending))
 	for _, pa := range d.pending {
-		res = append(res, pa.req)
+		res = append(res, cloneHITLRequest(pa.req))
 	}
 	return res
 }
 
-// GetPending retrieves a specific unresolved approval request.
+// GetPending retrieves a cloned snapshot of a specific unresolved approval request.
 func (d *HITLDispatcher) GetPending(callID string) (*HITLRequest, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -606,5 +847,69 @@ func (d *HITLDispatcher) GetPending(callID string) (*HITLRequest, bool) {
 	if !ok {
 		return nil, false
 	}
-	return pa.req, true
+	return cloneHITLRequest(pa.req), true
+}
+
+// PendingCount returns the current number of live in-flight HITL requests.
+func (d *HITLDispatcher) PendingCount() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.pending)
+}
+
+// ListDeferredPending returns all unexpired pending deferred approval requests from the ApprovalStore.
+func (d *HITLDispatcher) ListDeferredPending(ctx context.Context) ([]*hitltypes.ApprovalRecord, error) {
+	d.mu.RLock()
+	store := d.cfg.ApprovalStore
+	d.mu.RUnlock()
+	if store == nil {
+		return []*hitltypes.ApprovalRecord{}, nil
+	}
+	return store.ListPending(ctx)
+}
+
+// ResolveDeferred atomically approves or denies a deferred approval request, broadcasts HITL_RESOLVED,
+// and emits the canonical web_rest_deferred HITLResolutionInfo audit event.
+func (d *HITLDispatcher) ResolveDeferred(ctx context.Context, approvalID string, approved bool, actorID, actorIP string) (*hitltypes.ApprovalRecord, error) {
+	d.mu.RLock()
+	store := d.cfg.ApprovalStore
+	hub := d.cfg.WSHub
+	d.mu.RUnlock()
+	if store == nil {
+		return nil, hitltypes.ErrApprovalNotFound
+	}
+	actor := cmp.Or(actorID, "local-operator")
+	rec, err := store.Resolve(ctx, approvalID, approved, actor, hitltypes.ChannelWebRestDeferred)
+	if err != nil {
+		return nil, err
+	}
+	stateStr := "denied"
+	outcome := "denied"
+	if approved {
+		stateStr = "approved"
+		outcome = "allowed"
+	}
+	metrics.Default().IncHITLDecision(hitltypes.ChannelWebRestDeferred, outcome)
+	if hub != nil {
+		hub.Broadcast(map[string]interface{}{
+			"type":        "HITL_RESOLVED",
+			"call_id":     approvalID,
+			"approval_id": approvalID,
+			"approved":    approved,
+			"reason":      stateStr,
+		})
+	}
+	d.notifyResolved(hitltypes.HITLResolutionInfo{
+		CallID:          approvalID,
+		SessionID:       rec.SessionID,
+		ClientName:      rec.ClientName,
+		ToolName:        rec.ToolName,
+		Approved:        approved,
+		ApprovedBy:      actor,
+		ApprovalChannel: hitltypes.ChannelWebRestDeferred,
+		Outcome:         outcome,
+		ActorIP:         actorIP,
+		DecisionEngine:  rec.DecisionEngine,
+	})
+	return rec, nil
 }

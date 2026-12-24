@@ -251,19 +251,20 @@ type GuardOverride struct {
 
 // RouteConfig represents an agent's routing policy and attached MCP protocols.
 type RouteConfig struct {
-	AgentID            string                                   `json:"agent_id"`
-	AgentName          string                                   `json:"agent_name"`
-	Description        string                                   `json:"description"`
-	RoutingMode        string                                   `json:"routing_mode"` // "aggregated" (default) or "direct"
-	Protocols          []ProtocolConfig                         `json:"protocols"`
-	EnabledTools       []string                                 `json:"enabled_tools,omitempty"`       // Layer 2 scoping whitelist
-	ToolOverrides      *ToolOverrides                           `json:"tool_overrides,omitempty"`      // Layer 2 scoping overrides
-	ToolGovernance     map[string]ToolGovernanceMode            `json:"tool_governance,omitempty"`     // Layer 3 tool governance & HITL matrix
-	RetainedGovernance map[string]map[string]ToolGovernanceMode `json:"retained_governance,omitempty"` // Layer 3 configuration retention per detached protocol
-	RateLimit          *RateLimitOverride                       `json:"rate_limit,omitempty"`          // Agent-level Rate Limiting override (ADR-0042)
-	LoopProtection     *LoopProtectionOverride                  `json:"loop_protection,omitempty"`     // Agent-level Loop Protection override (ADR-0042)
-	SchemaValidation   *SchemaValidationOverride                `json:"schema_validation,omitempty"`   // Agent-level Schema Validation mode (SEC-023)
-	Guard              *GuardOverride                           `json:"guard,omitempty"`               // Agent-level Semantic Security Guard mode (SEC-023)
+	AgentID                  string                                   `json:"agent_id"`
+	AgentName                string                                   `json:"agent_name"`
+	Description              string                                   `json:"description"`
+	RoutingMode              string                                   `json:"routing_mode"` // "aggregated" (default) or "direct"
+	Protocols                []ProtocolConfig                         `json:"protocols"`
+	EnabledTools             []string                                 `json:"enabled_tools,omitempty"`       // Layer 2 scoping whitelist
+	ToolOverrides            *ToolOverrides                           `json:"tool_overrides,omitempty"`      // Layer 2 scoping overrides
+	ToolGovernance           map[string]ToolGovernanceMode            `json:"tool_governance,omitempty"`     // Layer 3 tool governance & HITL matrix
+	RetainedGovernance       map[string]map[string]ToolGovernanceMode `json:"retained_governance,omitempty"` // Layer 3 configuration retention per detached protocol
+	RateLimit                *RateLimitOverride                       `json:"rate_limit,omitempty"`          // Agent-level Rate Limiting override (ADR-0042)
+	LoopProtection           *LoopProtectionOverride                  `json:"loop_protection,omitempty"`     // Agent-level Loop Protection override (ADR-0042)
+	SchemaValidation         *SchemaValidationOverride                `json:"schema_validation,omitempty"`   // Agent-level Schema Validation mode (SEC-023)
+	Guard                    *GuardOverride                           `json:"guard,omitempty"`               // Agent-level Semantic Security Guard mode (SEC-023)
+	RequireOutOfBandApproval bool                                     `json:"require_out_of_band_approval,omitempty"`
 }
 
 // GetSchemaValidationMode resolves the effective SchemaValidationMode, defaulting to enforce.
@@ -309,10 +310,11 @@ func (r *RouteConfig) Clone() *RouteConfig {
 		return nil
 	}
 	clone := &RouteConfig{
-		AgentID:     r.AgentID,
-		AgentName:   r.AgentName,
-		Description: r.Description,
-		RoutingMode: r.RoutingMode,
+		AgentID:                  r.AgentID,
+		AgentName:                r.AgentName,
+		Description:              r.Description,
+		RoutingMode:              r.RoutingMode,
+		RequireOutOfBandApproval: r.RequireOutOfBandApproval,
 	}
 
 	if r.Protocols != nil {

@@ -14,20 +14,22 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 )
 
 func applyGuardFilterDependencies(
 	gf *guard.GuardFilter,
 	hitl *guard.HITLDispatcher,
+	broadcaster guard.AlertBroadcaster,
 	cat guard.CatalogStore,
 	sc *settings.Cache,
 	repo agent.Repository,
-	dn notify.DesktopNotifier,
 ) {
 	if hitl != nil {
 		gf.SetHITLDispatcher(hitl)
+	}
+	if broadcaster != nil {
+		gf.SetAlertBroadcaster(broadcaster)
 	}
 	if cat != nil {
 		gf.SetCatalog(cat)
@@ -37,9 +39,6 @@ func applyGuardFilterDependencies(
 	}
 	if repo != nil {
 		gf.SetAgentRepository(repo)
-	}
-	if dn != nil {
-		gf.SetDesktopNotifier(dn)
 	}
 }
 
@@ -68,17 +67,20 @@ func (a *AdminServer) ensureGuardFilterRegistered(mgr guard.Manager) {
 		return
 	}
 	hitl := a.getGuardHITL()
+	var broadcaster guard.AlertBroadcaster
+	if hub := a.WSHub(); hub != nil {
+		broadcaster = hub
+	}
 	cat := a.getGuardCatalog()
 	sc := a.getSettingsCache()
 	repo := a.getAgentRepository()
-	dn := a.getDesktopNotifier()
 	if gf, ok := pl.GetFilter("guard").(*guard.GuardFilter); ok && gf != nil {
 		gf.SetManager(mgr)
-		applyGuardFilterDependencies(gf, hitl, cat, sc, repo, dn)
+		applyGuardFilterDependencies(gf, hitl, broadcaster, cat, sc, repo)
 		return
 	}
 	gf := guard.NewFilter(guardCfg, mgr)
-	applyGuardFilterDependencies(gf, hitl, cat, sc, repo, dn)
+	applyGuardFilterDependencies(gf, hitl, broadcaster, cat, sc, repo)
 	registerFilter(pl, gf)
 }
 
@@ -130,6 +132,7 @@ func (a *AdminServer) handleGuardDeactivateGlobal(w http.ResponseWriter, r *http
 		return
 	}
 
+	a.guardLifecycleMu.Lock()
 	active, _ := catalog.GetActive(r.Context())
 	if active != nil {
 		_ = catalog.SetActive(r.Context(), active.ID, false)
@@ -137,6 +140,7 @@ func (a *AdminServer) handleGuardDeactivateGlobal(w http.ResponseWriter, r *http
 
 	stopRunningGuardManager(a.getGuardManager())
 	a.setGuardEnabled(false)
+	a.guardLifecycleMu.Unlock()
 	a.broadcastGuardStatus("", false, nil)
 	activeID := "*"
 	if active != nil {
@@ -162,6 +166,7 @@ func (a *AdminServer) handleGuardDeactivateModel(w http.ResponseWriter, r *http.
 		return
 	}
 
+	a.guardLifecycleMu.Lock()
 	active, _ := catalog.GetActive(r.Context())
 	isActiveTarget := active != nil && active.ID == modelID
 
@@ -170,6 +175,9 @@ func (a *AdminServer) handleGuardDeactivateModel(w http.ResponseWriter, r *http.
 	if isActiveTarget {
 		stopRunningGuardManager(a.getGuardManager())
 		a.setGuardEnabled(false)
+	}
+	a.guardLifecycleMu.Unlock()
+	if isActiveTarget {
 		a.broadcastGuardStatus("", false, nil)
 	}
 	a.broadcastGuardModelUpdated(modelID)
@@ -260,15 +268,19 @@ func (a *AdminServer) handleGuardConnect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	a.guardLifecycleMu.Lock()
 	if err := catalog.UpdateConnection(r.Context(), modelID, reqPayload.RuntimeType, reqPayload.EndpointURL); err != nil {
+		a.guardLifecycleMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "CATALOG_UPDATE_FAILED", err.Error())
 		return
 	}
 	if err := catalog.UpdateContextWindow(r.Context(), modelID, reqPayload.ContextWindow); err != nil {
+		a.guardLifecycleMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "CATALOG_UPDATE_FAILED", err.Error())
 		return
 	}
 	if err := catalog.SetActive(r.Context(), modelID, true); err != nil {
+		a.guardLifecycleMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "CATALOG_ACTIVATE_FAILED", err.Error())
 		return
 	}
@@ -286,12 +298,14 @@ func (a *AdminServer) handleGuardConnect(w http.ResponseWriter, r *http.Request)
 		startCancel()
 		if startErr != nil {
 			_ = catalog.SetActive(context.Background(), modelID, false)
+			a.guardLifecycleMu.Unlock()
 			writeError(w, http.StatusInternalServerError, "MODEL_START_FAILED", fmt.Sprintf("Failed to start guard process for '%s': %v", modelID, startErr))
 			return
 		}
 	}
 
 	a.ensureGuardFilterRegistered(mgr)
+	a.guardLifecycleMu.Unlock()
 	a.broadcastGuardStatus(modelID, true, map[string]interface{}{
 		"endpoint_url":   reqPayload.EndpointURL,
 		"runtime_type":   reqPayload.RuntimeType,
@@ -348,6 +362,7 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	a.guardLifecycleMu.Lock()
 	mgr := a.getGuardManager()
 	if mgr != nil {
 		// Zero-Downtime Hot-Swap:
@@ -357,6 +372,7 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 
 		// 3. Mark newly activated model in DuckDB catalog
 		if err := catalog.SetActive(r.Context(), modelID, true); err != nil {
+			a.guardLifecycleMu.Unlock()
 			writeError(w, http.StatusInternalServerError, "CATALOG_UPDATE_FAILED", err.Error())
 			return
 		}
@@ -370,6 +386,7 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 			// Startup failure: record FAILED in DuckDB, gateway remains safe under L1 protection
 			_ = catalog.SetActive(context.Background(), modelID, false)
 			_ = catalog.UpdateStatus(context.Background(), modelID, guard.InstallStatusFailed)
+			a.guardLifecycleMu.Unlock()
 			a.broadcastGuardStatus("", false, nil)
 			a.broadcastGuardModelUpdated(modelID)
 			writeError(w, http.StatusInternalServerError, "ACTIVATION_FAILED", fmt.Sprintf("Failed to start guard process for '%s': %v", modelID, startErr))
@@ -377,12 +394,14 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		if err := catalog.SetActive(r.Context(), modelID, true); err != nil {
+			a.guardLifecycleMu.Unlock()
 			writeError(w, http.StatusInternalServerError, "CATALOG_UPDATE_FAILED", err.Error())
 			return
 		}
 	}
 
 	a.ensureGuardFilterRegistered(mgr)
+	a.guardLifecycleMu.Unlock()
 	a.broadcastGuardStatus(modelID, true, nil)
 	a.broadcastGuardModelUpdated(modelID)
 	a.logSecurityAudit(r, "guard_mutated", "activate", "guard_model", modelID, "allowed", "Guard model activated", nil)

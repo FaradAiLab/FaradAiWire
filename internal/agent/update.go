@@ -43,6 +43,7 @@ type UpdateSpec struct {
 	LoopProtection           *LoopProtectionOverride
 	SchemaValidation         *SchemaValidationOverride
 	Guard                    *GuardOverride
+	RequireOutOfBandApproval *bool
 }
 
 // Validate verifies governance modes and numerical bounds on an UpdateSpec.
@@ -240,6 +241,9 @@ func (c *RouteConfig) ApplyUpdate(spec UpdateSpec, manifest []ToolMetadata) {
 	if spec.Guard != nil {
 		cp := *spec.Guard
 		c.Guard = &cp
+	}
+	if spec.RequireOutOfBandApproval != nil {
+		c.RequireOutOfBandApproval = *spec.RequireOutOfBandApproval
 	}
 }
 

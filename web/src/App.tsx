@@ -1,8 +1,15 @@
-import React, { useState, useEffect, useCallback, Suspense } from 'react'
+import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react'
 import { Header } from './components/Header'
 import { Navigation, TabId } from './components/Navigation'
 import { HITLModal } from './components/HITLModal'
-import { GatewayStatus, ThemeMode } from './types'
+import { SecurityAlertToasts } from './components/SecurityAlertToasts'
+import {
+  SECURITY_ALERT_TTL_MS,
+  dismissSecurityAlert,
+  pushSecurityAlert,
+  type SecurityAlertTargetFragment,
+} from './components/securityAlertLogic'
+import { GatewayStatus, SecurityAlertEvent, ThemeMode } from './types'
 import { api, ADMIN_UNAUTHORIZED_EVENT } from './api'
 import { getAdminConsoleHost } from './constants'
 import type { GuardrailSubTab } from './components/SecurityGuardrailsTab'
@@ -91,6 +98,70 @@ export const App: React.FC = () => {
   const [settingsInitialTab, setSettingsInitialTab] = useState<'keys' | 'filters' | 'operational'>('keys')
   const [isAuthLocked, setIsAuthLocked] = useState(false)
   const [authEpoch, setAuthEpoch] = useState(0)
+  const [securityAlerts, setSecurityAlerts] = useState<SecurityAlertEvent[]>([])
+  const alertTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+
+  const clearAllAlertTimers = useCallback(() => {
+    for (const timer of alertTimersRef.current.values()) {
+      clearTimeout(timer)
+    }
+    alertTimersRef.current.clear()
+  }, [])
+
+  const handleDismissSecurityAlert = useCallback((eventId: string) => {
+    const existing = alertTimersRef.current.get(eventId)
+    if (existing) {
+      clearTimeout(existing)
+      alertTimersRef.current.delete(eventId)
+    }
+    setSecurityAlerts((prev) => dismissSecurityAlert(prev, eventId))
+  }, [])
+
+  const handleSecurityAlert = useCallback(
+    (alert: SecurityAlertEvent) => {
+      setSecurityAlerts((prev) => {
+        const next = pushSecurityAlert(prev, alert)
+        const nextIds = new Set(next.map((item) => item.event_id))
+        for (const [id, timer] of alertTimersRef.current.entries()) {
+          if (!nextIds.has(id)) {
+            clearTimeout(timer)
+            alertTimersRef.current.delete(id)
+          }
+        }
+        return next
+      })
+
+      const prevTimer = alertTimersRef.current.get(alert.event_id)
+      if (prevTimer) {
+        clearTimeout(prevTimer)
+      }
+      const timer = setTimeout(() => {
+        alertTimersRef.current.delete(alert.event_id)
+        setSecurityAlerts((prev) => dismissSecurityAlert(prev, alert.event_id))
+      }, SECURITY_ALERT_TTL_MS)
+      alertTimersRef.current.set(alert.event_id, timer)
+    },
+    []
+  )
+
+  const handleNavigateSecurityAlert = useCallback((fragment: SecurityAlertTargetFragment) => {
+    if (typeof window !== 'undefined') {
+      window.location.hash = fragment
+    }
+  }, [])
+
+  useEffect(() => {
+    if (isAuthLocked) {
+      clearAllAlertTimers()
+      setSecurityAlerts([])
+    }
+  }, [isAuthLocked, clearAllAlertTimers])
+
+  useEffect(() => {
+    return () => {
+      clearAllAlertTimers()
+    }
+  }, [clearAllAlertTimers])
 
   // Theme state with localStorage and OS preference sync
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -359,7 +430,17 @@ export const App: React.FC = () => {
         initialTab={settingsInitialTab}
       />
 
-      <HITLModal key={`hitl-${authEpoch}`} />
+      <HITLModal
+        key={`hitl-${authEpoch}`}
+        enabled={!isAuthLocked}
+        onSecurityAlert={handleSecurityAlert}
+      />
+
+      <SecurityAlertToasts
+        alerts={isAuthLocked ? [] : securityAlerts}
+        onDismiss={handleDismissSecurityAlert}
+        onNavigate={handleNavigateSecurityAlert}
+      />
 
       <AuthGateModal isOpen={isAuthLocked} onAuthenticated={handleAuthenticated} />
     </div>

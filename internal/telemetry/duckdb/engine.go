@@ -303,11 +303,15 @@ func (e *Engine) initSchema() error {
 		api_key_id VARCHAR,
 		client_name VARCHAR NOT NULL,
 		client_version VARCHAR,
+		elicitation_capable BOOLEAN DEFAULT FALSE,
 		last_seen TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 	);
 	`
 	if _, err := e.db.Exec(sessionClientSchema); err != nil {
 		return fmt.Errorf("failed to initialize mcp_session_clients table: %w", err)
+	}
+	if _, aErr := e.db.Exec("ALTER TABLE mcp_session_clients ADD COLUMN IF NOT EXISTS elicitation_capable BOOLEAN DEFAULT FALSE;"); aErr != nil {
+		slog.Debug("Optional mcp_session_clients migration note", slog.String("info", aErr.Error()))
 	}
 
 	return e.initSecurityAuditSchema()
@@ -900,6 +904,7 @@ consolidated AS (
 			WHEN 'CRITICAL' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'CRITICAL'
 			WHEN 'BLOCKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'BLOCKED'
 			WHEN 'ERROR' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ERROR'
+			WHEN 'PENDING' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'PENDING'
 			WHEN 'MASKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'MASKED'
 			WHEN 'AUDIT' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'AUDIT'
 			WHEN 'ALLOWED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ALLOWED'
@@ -1043,7 +1048,6 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 
 	// 1. Single-pass summary aggregate across all non-decision-filtered rows
 	var summary AuditQuerySummary
-	var pendingCount int64
 	summaryQuery := cteSQL + `
 		SELECT
 			COUNT(*),
@@ -1060,7 +1064,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 		&summary.Masked,
 		&summary.Audit,
 		&summary.Blocked,
-		&pendingCount,
+		&summary.Pending,
 		&summary.AvgLatencyMs,
 	); err != nil {
 		return nil, fmt.Errorf("failed to aggregate audit logs summary: %w", err)
@@ -1079,7 +1083,7 @@ func (e *Engine) QueryAuditLogs(ctx context.Context, f QueryFilter) (*QueryResul
 	case "BLOCKED":
 		total = summary.Blocked
 	case "PENDING":
-		total = pendingCount
+		total = summary.Pending
 	default:
 		countQuery := cteSQL + "SELECT COUNT(*) FROM consolidated " + consWhereSQL
 		if err := e.db.QueryRowContext(ctx, countQuery, allArgs...).Scan(&total); err != nil {
@@ -1187,6 +1191,7 @@ consolidated AS (
 			WHEN 'CRITICAL' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'CRITICAL'
 			WHEN 'BLOCKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'BLOCKED'
 			WHEN 'ERROR' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ERROR'
+			WHEN 'PENDING' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'PENDING'
 			WHEN 'MASKED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'MASKED'
 			WHEN 'AUDIT' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'AUDIT'
 			WHEN 'ALLOWED' IN (UPPER(COALESCE(NULLIF(l.request_decision, ''), l.decision)), UPPER(COALESCE(r.response_decision, ''))) THEN 'ALLOWED'
@@ -1264,6 +1269,7 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 			masked_count,
 			audit_count,
 			blocked_count,
+			pending_count,
 			avg_latency_ms
 		FROM (
 			SELECT
@@ -1278,6 +1284,7 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 				COALESCE(SUM(CASE WHEN UPPER(decision) = 'MASKED' THEN 1 ELSE 0 END), 0) AS masked_count,
 				COALESCE(SUM(CASE WHEN UPPER(decision) = 'AUDIT' THEN 1 ELSE 0 END), 0) AS audit_count,
 				COALESCE(SUM(CASE WHEN UPPER(decision) IN ('BLOCKED', 'ERROR', 'CRITICAL') THEN 1 ELSE 0 END), 0) AS blocked_count,
+				COALESCE(SUM(CASE WHEN UPPER(decision) = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending_count,
 				COALESCE(AVG(CASE WHEN latency_ms >= 0 THEN latency_ms END), 0) AS avg_latency_ms
 			FROM consolidated
 			GROUP BY session_id
@@ -1317,6 +1324,7 @@ func (e *Engine) QueryAuditSessions(ctx context.Context, f SessionQueryFilter) (
 			&s.MaskedCount,
 			&s.AuditCount,
 			&s.BlockedCount,
+			&s.PendingCount,
 			&s.AvgLatencyMs,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan audit session row: %w", scanErr)
@@ -1375,14 +1383,14 @@ func scanAuditRecord(row auditRowScanner) (AuditRecord, error) {
 	var r AuditRecord
 	var (
 		traceID, sessionID, clientName, clientVersion, userID, clientIP, apiKeyID, pathType sql.NullString
-		reqDec, respDec, matchedRule, errMsg                                                  sql.NullString
-		auditedRules, approvedBy, approvalChannel                                             sql.NullString
-		hashVersion                                                                           sql.NullString
-		errCode                                                                               sql.NullInt32
-		humanApproved                                                                         sql.NullBool
-		inputBytes, outputBytes                                                               sql.NullInt32
-		rawPreview, origPreview                                                               sql.NullString
-		origReq, sentReq, origResp, finalResp                                                 sql.NullString
+		reqDec, respDec, matchedRule, errMsg                                                sql.NullString
+		auditedRules, approvedBy, approvalChannel                                           sql.NullString
+		hashVersion                                                                         sql.NullString
+		errCode                                                                             sql.NullInt32
+		humanApproved                                                                       sql.NullBool
+		inputBytes, outputBytes                                                             sql.NullInt32
+		rawPreview, origPreview                                                             sql.NullString
+		origReq, sentReq, origResp, finalResp                                               sql.NullString
 	)
 
 	if err := row.Scan(

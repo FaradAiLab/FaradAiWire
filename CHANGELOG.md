@@ -13,6 +13,11 @@ All notable changes to FaradAiWire are documented in this file.
 - **MCP client identity store hardening:** a panicking backing-store lookup can no longer wedge a session forever (the in-flight marker is always released), waiters now honor their own request deadline, and cold-miss database reads are capped at 2 concurrent lookups across all sessions — excess lookups fail closed immediately and are not negative-cached.
 
 ### Added
+- **Zero-OS Tiered HITL, Deferred Approval Grants & MCP Elicitation (ADR-0067):** Replaced all OS-dependent notification and TTY console code (`internal/notify`, `internal/console`, `guard/notifier_*`, 6 `guard.*alert*` settings, `FARADAI_ALERT_*`) with a zero-OS 3-tier model (`approval_mode: "tiered"`, `"cli"` alias, `"webhook"` preserved):
+  1. **Tier 1 — MCP `2025-06-18` Form-Mode Elicitation (`elicitation/create`)** with DLP-masked preview (`<= 200` runes), persisted per-session capability negotiation, non-blocking concurrent `faradaiwire connect` dispatch, and `require_out_of_band_approval` Security Profile Separation of Duties hook.
+  2. **Tier 2 — Web Console WebSocket (`/ws`, `HITLModal`)** live approval prompts.
+  3. **Tier 3 — Deferred Approval (`ErrHITLApprovalRequired = -32005`, `PENDING` verdict)** backed by DuckDB `hitl_approvals` single-use, payload-bound grants (`5m` TTL, hot cache, safe `approval_url` disclosure via `admin_public_url` or loopback only), reusing existing `:19415` Admin endpoints.
+- **Metadata-Only `/ws` Security Alert Toasts:** Broadcasts `SECURITY_ALERT` (`block`, `critical`, rate-limited `guard_offline`) over the single existing `/ws` hub with auth-gate suppression (`!isAuthLocked`) and zero browser `window.Notification` prompts.
 - `SECURITY.md` (private vulnerability reporting via GitHub Security Advisories), `.editorconfig`, and `.golangci.yml`.
 
 ## [v0.1.8] - 2026-12-01

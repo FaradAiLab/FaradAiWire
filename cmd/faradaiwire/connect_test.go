@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -774,5 +775,171 @@ func TestRunBridge_ForwardsInitializeClientInfoVerbatim(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for POST to gateway")
+	}
+}
+
+func TestRunBridge_ConcurrentElicitationNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	elicitationAnswered := make(chan struct{})
+	sseSendCh := make(chan string, 4)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse/elic":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /sse/elic/message?sessionId=sess_elic_1\n\n")
+			flusher.Flush()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case ev := <-sseSendCh:
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", ev)
+					flusher.Flush()
+				}
+			}
+		case "/sse/elic/message":
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			if strings.Contains(body, `"method":"tools/call"`) {
+				// Emit elicitation/create over SSE and block until client responds with srv_deadlock01.
+				sseSendCh <- `{"jsonrpc":"2.0","id":"srv_deadlock01","method":"elicitation/create","params":{"message":"approve?"}}`
+				select {
+				case <-elicitationAnswered:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":10,"result":{"approved":true}}`))
+				case <-time.After(3 * time.Second):
+					w.WriteHeader(http.StatusGatewayTimeout)
+				}
+				return
+			}
+			if strings.Contains(body, `"id":"srv_deadlock01"`) {
+				close(elicitationAnswered)
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	inData := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"delete_record","arguments":{"id":"1"}}}`,
+		`{"jsonrpc":"2.0","id":"srv_deadlock01","result":{"action":"accept","content":{"confirm":true}}}`,
+		"",
+	}, "\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var out, errOut bytes.Buffer
+	err := runBridgeWithOptions(ctx, bridgeOptions{
+		profile: "elic",
+		scheme:  "http",
+		host:    h,
+		port:    port,
+		token:   "tok",
+		in:      strings.NewReader(inData),
+		out:     &out,
+		errOut:  &errOut,
+	})
+	if err != nil {
+		t.Fatalf("runBridgeWithOptions deadlocked or failed: %v (errOut=%s)", err, errOut.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected at least 2 intact JSON lines (elicitation + tool result), got %q", out.String())
+	}
+	var foundToolResult, foundElic bool
+	for _, line := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("interleaved/invalid JSON line on stdout: %q (%v)", line, err)
+		}
+		if obj["id"] == "srv_deadlock01" {
+			foundElic = true
+		}
+		if obj["id"] == float64(10) {
+			foundToolResult = true
+		}
+	}
+	if !foundElic || !foundToolResult {
+		t.Fatalf("missing expected frames (elic=%v, result=%v): %q", foundElic, foundToolResult, out.String())
+	}
+}
+
+func TestRunBridge_NoDeadlockWhenErrChFullAndSaturatedPoolCancels(t *testing.T) {
+	t.Parallel()
+
+	sseStarted := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse/errflood":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flush", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, "event: endpoint\ndata: /sse/errflood/message?sessionId=s-flood\n\n")
+			flusher.Flush()
+			close(sseStarted)
+			<-r.Context().Done()
+			// Emit trailing malformed/oversized event edge while closing.
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", strings.Repeat("x", 16))
+			flusher.Flush()
+		case "/sse/errflood/message":
+			// Reject every POST with 401 so >4 concurrent workers fill errCh simultaneously
+			// while the pool is saturated.
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	h, pStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(pStr)
+
+	var inBuf strings.Builder
+	for i := 0; i < 32; i++ {
+		fmt.Fprintf(&inBuf, `{"jsonrpc":"2.0","id":%d,"method":"tools/list"}`+"\n", i+1)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		var out, errOut bytes.Buffer
+		done <- runBridgeWithOptions(ctx, bridgeOptions{
+			profile: "errflood",
+			scheme:  "http",
+			host:    h,
+			port:    port,
+			token:   "tok",
+			in:      strings.NewReader(inBuf.String()),
+			out:     &out,
+			errOut:  &errOut,
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected error from HTTP 401 flood, got nil")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("runBridgeWithOptions deadlocked when errCh filled during shutdown")
 	}
 }

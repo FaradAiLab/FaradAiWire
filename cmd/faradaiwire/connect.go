@@ -554,11 +554,12 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 
 	bridgeCtx, bridgeCancel := context.WithCancel(ctx)
 	var (
-		ioMu       sync.Mutex
-		ioClosed   bool
-		sseDone    chan struct{}
-		closerDone chan struct{}
-		resp       *http.Response
+		ioMu          sync.Mutex
+		ioClosed      bool
+		sseDone       chan struct{}
+		closerDone    chan struct{}
+		resp          *http.Response
+		postTransport *http.Transport
 	)
 	var shutdownOnce sync.Once
 	shutdownBridge := func() {
@@ -572,6 +573,9 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 			}
 			if sseDone != nil {
 				<-sseDone
+			}
+			if postTransport != nil {
+				postTransport.CloseIdleConnections()
 			}
 			ioMu.Lock()
 			ioClosed = true
@@ -663,6 +667,13 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	endpointCh := make(chan string, 1)
 	errCh := make(chan error, 4)
+	sendErrOnce := func(sendErr error) {
+		select {
+		case errCh <- sendErr:
+		default:
+		}
+		bridgeCancel()
+	}
 	sseDone = make(chan struct{})
 
 	// Goroutine 1: Read SSE stream, assemble multi-line data events, and write messages to out.
@@ -730,24 +741,21 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 			line, readErr := readBoundedLine(reader, maxSSEEventBytes)
 			if len(line) > 0 {
 				if pErr := processLine(line); pErr != nil {
-					errCh <- pErr
+					sendErrOnce(pErr)
 					return
 				}
 			}
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) && len(dataLines) > 0 {
 					if pErr := dispatchEvent(); pErr != nil {
-						errCh <- pErr
+						sendErrOnce(pErr)
 						return
 					}
 				}
-				select {
-				case <-bridgeCtx.Done():
-					return
-				default:
-					errCh <- readErr
-					return
+				if bridgeCtx.Err() == nil {
+					sendErrOnce(readErr)
 				}
+				return
 			}
 		}
 	}()
@@ -781,8 +789,19 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 		return errors.New("timed out waiting for SSE 'event: endpoint'")
 	}
 
-	// Setup dedicated connection-pooled HTTP client with 30s timeout for POST requests
-	var postTransport *http.Transport
+	// Setup dedicated connection-pooled HTTP client with HITL-safe per-request deadlines.
+	// Default 660s covers the maximum guard.hitl_timeout_sec (600s) plus 60s buffer.
+	const (
+		maxConcurrentConnectPOSTs = 16
+		defaultConnectPOSTTimeout = 660 * time.Second
+	)
+	postTimeout := defaultConnectPOSTTimeout
+	if raw := strings.TrimSpace(os.Getenv("FARADAI_WIRE_CONNECT_TIMEOUT_SEC")); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			postTimeout = time.Duration(secs) * time.Second
+		}
+	}
+
 	if baseTr, ok := http.DefaultTransport.(*http.Transport); ok && baseTr != nil {
 		postTransport = baseTr.Clone()
 	} else {
@@ -790,106 +809,123 @@ func runBridgeWithOptions(ctx context.Context, opts bridgeOptions) error {
 	}
 	postTransport.MaxIdleConnsPerHost = 16
 	postTransport.IdleConnTimeout = 90 * time.Second
-	defer postTransport.CloseIdleConnections()
 	postClient := &http.Client{
 		Transport:     postTransport,
-		Timeout:       30 * time.Second,
+		Timeout:       0,
 		CheckRedirect: blockRedirects,
 	}
 
-	// Goroutine 2: Read host stdin line by line and POST to postURL
+	// Goroutine 2: Read host stdin line by line and dispatch POSTs concurrently (bounded worker pool)
+	// so elicitation/create responses are never blocked behind an in-flight tools/call POST.
 	stdinScanner := bufio.NewScanner(in)
 	// Support up to 10MB token size for large MCP write_file/schema payloads
 	stdinScanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
 	stdinDone := make(chan struct{})
+	postSem := make(chan struct{}, maxConcurrentConnectPOSTs)
+	var postWg sync.WaitGroup
+
+	dispatchPost := func(payload []byte) {
+		defer func() {
+			<-postSem
+			postWg.Done()
+		}()
+		if bridgeCtx.Err() != nil {
+			return
+		}
+
+		reqCtx, reqCancel := context.WithTimeout(bridgeCtx, postTimeout)
+		defer reqCancel()
+
+		pReq, pErr := http.NewRequestWithContext(reqCtx, http.MethodPost, postURLStr, bytes.NewReader(payload))
+		if pErr != nil {
+			writeErrf("[faradaiwire connect] failed to construct POST request: %v\n", pErr)
+			return
+		}
+		pReq.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			pReq.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		pResp, pErr := postClient.Do(pReq)
+		if pErr != nil {
+			if bridgeCtx.Err() != nil {
+				return
+			}
+			writeErrf("[faradaiwire connect] gateway POST error: %v\n", pErr)
+			return
+		}
+
+		ct := strings.ToLower(pResp.Header.Get("Content-Type"))
+		if pResp.StatusCode == http.StatusUnauthorized || pResp.StatusCode == http.StatusForbidden {
+			_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
+			_ = pResp.Body.Close()
+			sendErrOnce(fmt.Errorf("gateway rejected POST message with HTTP %d", pResp.StatusCode))
+			return
+		}
+		if pResp.StatusCode >= http.StatusOK && pResp.StatusCode < http.StatusMultipleChoices && strings.Contains(ct, "application/json") {
+			rawBody, readErr := io.ReadAll(io.LimitReader(pResp.Body, maxSSEEventBytes))
+			_ = pResp.Body.Close()
+			if readErr != nil {
+				writeErrf("[faradaiwire connect] failed to read gateway JSON response: %v\n", readErr)
+				return
+			}
+			trimmedBody := bytes.TrimSpace(rawBody)
+			if len(trimmedBody) > 0 && (trimmedBody[0] == '{' || trimmedBody[0] == '[') {
+				var compact bytes.Buffer
+				compact.Grow(len(trimmedBody) + 1)
+				if cErr := json.Compact(&compact, trimmedBody); cErr == nil {
+					compact.WriteByte('\n')
+					if wErr := writeOutputRaw(compact.Bytes()); wErr != nil {
+						if bridgeCtx.Err() == nil {
+							sendErrOnce(fmt.Errorf("write stdout: %w", wErr))
+						}
+						return
+					}
+				} else {
+					writeErrf("[faradaiwire connect] invalid JSON response from gateway: %v\n", cErr)
+				}
+			}
+		} else {
+			if pResp.StatusCode >= http.StatusBadRequest {
+				rawErrBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4096))
+				if detail := extractGatewayErrorDetail(rawErrBody); detail != "" {
+					writeErrf("[faradaiwire connect] gateway POST returned HTTP %d: %s\n", pResp.StatusCode, detail)
+				} else {
+					writeErrf("[faradaiwire connect] gateway POST returned HTTP %d\n", pResp.StatusCode)
+				}
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
+			}
+			_ = pResp.Body.Close()
+		}
+	}
 
 	go func() {
 		defer close(stdinDone)
-		var compact bytes.Buffer
+	stdinLoop:
 		for stdinScanner.Scan() {
 			if bridgeCtx.Err() != nil {
-				return
+				break stdinLoop
 			}
 			line := stdinScanner.Bytes()
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
-
-			// Forward JSON-RPC call to gateway
-			pReq, pErr := http.NewRequestWithContext(bridgeCtx, http.MethodPost, postURLStr, bytes.NewReader(line))
-			if pErr != nil {
-				writeErrf("[faradaiwire connect] failed to construct POST request: %v\n", pErr)
-				continue
-			}
-			pReq.Header.Set("Content-Type", "application/json")
-			if token != "" {
-				pReq.Header.Set("Authorization", "Bearer "+token)
-			}
-
-			pResp, pErr := postClient.Do(pReq)
-			if pErr != nil {
-				if bridgeCtx.Err() != nil {
-					return
-				}
-				writeErrf("[faradaiwire connect] gateway POST error: %v\n", pErr)
-				continue
-			}
-
-			ct := strings.ToLower(pResp.Header.Get("Content-Type"))
-			if pResp.StatusCode == http.StatusUnauthorized || pResp.StatusCode == http.StatusForbidden {
-				_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
-				_ = pResp.Body.Close()
-				errCh <- fmt.Errorf("gateway rejected POST message with HTTP %d", pResp.StatusCode)
-				return
-			}
-			if pResp.StatusCode >= http.StatusOK && pResp.StatusCode < http.StatusMultipleChoices && strings.Contains(ct, "application/json") {
-				rawBody, readErr := io.ReadAll(io.LimitReader(pResp.Body, maxSSEEventBytes))
-				_ = pResp.Body.Close()
-				if readErr != nil {
-					writeErrf("[faradaiwire connect] failed to read gateway JSON response: %v\n", readErr)
-					continue
-				}
-				trimmedBody := bytes.TrimSpace(rawBody)
-				if len(trimmedBody) > 0 && (trimmedBody[0] == '{' || trimmedBody[0] == '[') {
-					compact.Reset()
-					if compact.Cap() > 256*1024 && len(trimmedBody) <= 64*1024 {
-						compact = bytes.Buffer{}
-					}
-					compact.Grow(len(trimmedBody) + 1)
-					if cErr := json.Compact(&compact, trimmedBody); cErr == nil {
-						compact.WriteByte('\n')
-						if wErr := writeOutputRaw(compact.Bytes()); wErr != nil {
-							if bridgeCtx.Err() == nil {
-								errCh <- fmt.Errorf("write stdout: %w", wErr)
-							}
-							return
-						}
-					} else {
-						writeErrf("[faradaiwire connect] invalid JSON response from gateway: %v\n", cErr)
-					}
-				}
-			} else {
-				if pResp.StatusCode >= http.StatusBadRequest {
-					rawErrBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4096))
-					if detail := extractGatewayErrorDetail(rawErrBody); detail != "" {
-						writeErrf("[faradaiwire connect] gateway POST returned HTTP %d: %s\n", pResp.StatusCode, detail)
-					} else {
-						writeErrf("[faradaiwire connect] gateway POST returned HTTP %d\n", pResp.StatusCode)
-					}
-				} else {
-					_, _ = io.Copy(io.Discard, io.LimitReader(pResp.Body, 4096))
-				}
-				_ = pResp.Body.Close()
+			payload := append([]byte(nil), line...)
+			select {
+			case <-bridgeCtx.Done():
+				break stdinLoop
+			case postSem <- struct{}{}:
+				postWg.Add(1)
+				go dispatchPost(payload)
 			}
 		}
 		if scanErr := stdinScanner.Err(); scanErr != nil {
-			select {
-			case <-bridgeCtx.Done():
-				return
-			default:
-				errCh <- scanErr
+			if bridgeCtx.Err() == nil {
+				sendErrOnce(scanErr)
 			}
 		}
+		postWg.Wait()
 	}()
 
 	select {

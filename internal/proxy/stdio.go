@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
@@ -33,24 +34,60 @@ type StdioProxy struct {
 	out   io.Writer
 	outMu sync.Mutex
 
-	mu            sync.Mutex
-	isStopped     bool
-	currSession   *session.UpstreamSession
-	settingsCache *settings.Cache
-	clientName    string
-	clientVersion string
+	mu                 sync.Mutex
+	isStopped          bool
+	currSession        *session.UpstreamSession
+	settingsCache      *settings.Cache
+	clientName         string
+	clientVersion      string
+	elicitationCapable bool
+	sessionID          string
+	runGen             atomic.Uint64
+	clientRequester    *session.ClientRequester
 }
 
-func (s *StdioProxy) recordClientInfoOnce(name, version string) {
-	if s == nil || name == "" {
+// ClientRequester returns the bidirectional server->client requester bound to StdioProxy.
+func (s *StdioProxy) ClientRequester() *session.ClientRequester {
+	if s == nil {
+		return nil
+	}
+	return s.clientRequester
+}
+
+func (s *StdioProxy) recordClientInfoOnce(name, version string, elicitationCapable bool) {
+	if s == nil || (name == "" && !elicitationCapable) {
 		return
 	}
 	s.mu.Lock()
-	if s.clientName == "" {
+	if s.clientName == "" && !s.elicitationCapable {
 		s.clientName = name
 		s.clientVersion = version
+		s.elicitationCapable = elicitationCapable
 	}
 	s.mu.Unlock()
+}
+
+// ActiveSessionID returns the current stdio session identifier.
+func (s *StdioProxy) ActiveSessionID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
+// IsElicitationCapable reports whether the connected stdio client negotiated capabilities.elicitation.
+func (s *StdioProxy) IsElicitationCapable(sessionID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sessionID != "" && s.sessionID != "" && sessionID != s.sessionID {
+		return false
+	}
+	return s.elicitationCapable
 }
 
 func (s *StdioProxy) getClientInfo() (string, string) {
@@ -107,13 +144,14 @@ func NewStdioProxyWithIO(
 		dialer = session.NewStdioDialer()
 	}
 	return &StdioProxy{
-		cmdPath:     cmdPath,
-		cmdArgs:     cmdArgs,
-		autoRestart: autoRestart,
-		pipeline:    pipeline,
-		in:          in,
-		out:         out,
-		dialer:      dialer,
+		cmdPath:         cmdPath,
+		cmdArgs:         cmdArgs,
+		autoRestart:     autoRestart,
+		pipeline:        pipeline,
+		in:              in,
+		out:             out,
+		dialer:          dialer,
+		clientRequester: session.NewClientRequester(),
 	}
 }
 
@@ -202,6 +240,10 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
 
+	// Increment per-run generation so draining handlers/senders from a prior subprocess
+	// never interfere with a restarted run while preserving the instance sessionID.
+	myGen := s.runGen.Add(1)
+
 	userCtx := context.WithValue(sessionCtx, filter.UserContextKey, &filter.UserContext{
 		UserID: "local-developer",
 		Role:   "Developer",
@@ -234,7 +276,28 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 		return nil
 	}
 	s.currSession = upSess
+	s.sessionID = sessionID
 	s.mu.Unlock()
+
+	if s.clientRequester != nil {
+		s.clientRequester.RegisterSender(sessionID, func(sendCtx context.Context, payload []byte) error {
+			if s.runGen.Load() != myGen {
+				return session.ErrClientSessionClosed
+			}
+			if err := sendCtx.Err(); err != nil {
+				return err
+			}
+			return s.writeOutput(payload)
+		})
+		defer func() {
+			if s.runGen.Load() == myGen {
+				s.clientRequester.UnregisterSession(sessionID)
+			}
+		}()
+	}
+
+	const maxConcurrentStdioHandlers = 32
+	handlerSem := make(chan struct{}, maxConcurrentStdioHandlers)
 
 	var sessionWg sync.WaitGroup
 	// Wait for event forwarder and in-flight inbound handlers AFTER upSess.Close() and sessionCancel() run.
@@ -312,7 +375,9 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 			lineCopy := line
 			req, resp, isRequest, parseErr := mcp.ParseMessage(lineCopy)
 			if parseErr == nil && isRequest && req != nil && req.Method == "initialize" && !req.IsNotification() {
-				s.recordClientInfoOnce(req.ExtractClientInfo())
+				cName, cVer := req.ExtractClientInfo()
+				_, elicCap := req.ExtractClientCapabilities()
+				s.recordClientInfoOnce(cName, cVer, elicCap)
 			}
 			if cachedClientName == "" {
 				if cName, cVer := s.getClientInfo(); cName != "" {
@@ -325,24 +390,46 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 			}
 			lineCtx := cachedLineCtx
 
-			sessionWg.Add(1)
-			go func(msgCtx context.Context, rawLine []byte, parsedReq *mcp.Request, parsedResp *mcp.Response, parsedIsReq bool, pErr error) {
-				defer sessionWg.Done()
-				s.handleInboundLine(sessionCtx, msgCtx, upSess, rawLine, parsedReq, parsedResp, parsedIsReq, pErr)
-			}(lineCtx, lineCopy, req, resp, isRequest, parseErr)
+			select {
+			case <-sessionCtx.Done():
+				return sessionCtx.Err()
+			case handlerSem <- struct{}{}:
+				sessionWg.Add(1)
+				go func(msgCtx context.Context, rawLine []byte, parsedReq *mcp.Request, parsedResp *mcp.Response, parsedIsReq bool, pErr error) {
+					defer func() {
+						<-handlerSem
+						sessionWg.Done()
+					}()
+					s.handleInboundLine(sessionCtx, msgCtx, sessionID, myGen, upSess, rawLine, parsedReq, parsedResp, parsedIsReq, pErr)
+				}(lineCtx, lineCopy, req, resp, isRequest, parseErr)
+			}
 		}
 	}
 }
 
 // handleInboundLine routes a single pre-parsed JSON-RPC line through request/response filters and upSess.
-func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Context, upSess *session.UpstreamSession, line []byte, req *mcp.Request, _ *mcp.Response, isRequest bool, err error) {
+func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Context, sessionID string, myGen uint64, upSess *session.UpstreamSession, line []byte, req *mcp.Request, resp *mcp.Response, isRequest bool, err error) {
+	if s.runGen.Load() != myGen {
+		return
+	}
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.runGen.Load() != myGen {
 			return
 		}
-		resp := mcp.NewErrorResponse(nil, mcp.ErrParseError, "Parse error: "+err.Error(), nil)
-		_ = s.writeJSON(resp)
+		errResp := mcp.NewErrorResponse(nil, mcp.ErrParseError, "Parse error: "+err.Error(), nil)
+		_ = s.writeJSON(errResp)
 		return
+	}
+
+	// Intercept client responses to server-initiated requests (e.g. elicitation/create)
+	// before filter pipeline or upstream forwarding.
+	if !isRequest && resp != nil {
+		if _, isSrv := session.IsServerRequestID(resp.ID); isSrv {
+			if s.clientRequester != nil && s.runGen.Load() == myGen {
+				_ = s.clientRequester.HandleResponse(sessionID, resp)
+			}
+			return
+		}
 	}
 
 	if isRequest && req != nil && !req.IsNotification() {
@@ -372,7 +459,7 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 			var mcpErr *mcp.Error
 			filteredReq, mcpErr = s.pipeline.ProcessRequest(reqCtx, req)
 			if mcpErr != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || s.runGen.Load() != myGen {
 					return
 				}
 				resp := mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data)
@@ -384,7 +471,7 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 		// Execute against stdio subprocess
 		resp, callErr := upSess.CallTool(reqCtx, filteredReq)
 		if callErr != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || s.runGen.Load() != myGen {
 				return
 			}
 			errResp := mcp.NewErrorResponse(req.ID, mcp.ErrInternalError, callErr.Error(), nil)
@@ -406,12 +493,18 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 			var mcpRespErr *mcp.Error
 			filteredResp, mcpRespErr = s.pipeline.ProcessResponse(respCtx, resp)
 			if mcpRespErr != nil {
+				if s.runGen.Load() != myGen {
+					return
+				}
 				errResp := mcp.NewErrorResponse(req.ID, mcpRespErr.Code, mcpRespErr.Message, mcpRespErr.Data)
 				_ = s.writeJSON(errResp)
 				return
 			}
 		}
 
+		if s.runGen.Load() != myGen {
+			return
+		}
 		_ = s.writeJSON(filteredResp)
 	} else {
 		// Notifications or raw messages
@@ -451,7 +544,10 @@ func (s *StdioProxy) writeJSON(v interface{}) error {
 func (s *StdioProxy) writeOutput(data []byte) error {
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
-	_, err := s.out.Write(append(data, '\n'))
+	buf := make([]byte, len(data)+1)
+	copy(buf, data)
+	buf[len(data)] = '\n'
+	_, err := s.out.Write(buf)
 	return err
 }
 

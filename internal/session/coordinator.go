@@ -47,6 +47,7 @@ type InboundCoordinator struct {
 	correlationStore   CorrelationStore
 	forwarder          UpstreamForwarder
 	clientStore        *SessionClientStore
+	clientRequester    *ClientRequester
 	defaultTargetURL   string
 	mu                 sync.RWMutex
 }
@@ -62,7 +63,7 @@ func NewInboundCoordinator(
 	forwarder UpstreamForwarder,
 	defaultTargetURL string,
 ) *InboundCoordinator {
-	return &InboundCoordinator{
+	c := &InboundCoordinator{
 		pipeline:           pipeline,
 		agentRepo:          agentRepo,
 		sessionMgr:         sessionMgr,
@@ -71,7 +72,18 @@ func NewInboundCoordinator(
 		correlationStore:   correlationStore,
 		forwarder:          forwarder,
 		clientStore:        NewSessionClientStore(),
+		clientRequester:    NewClientRequester(),
 		defaultTargetURL:   defaultTargetURL,
+	}
+	c.bindForwarderRequester()
+	return c
+}
+
+// bindForwarderRequester shares the coordinator's ClientRequester with a concrete Forwarder
+// so Direct SSE streams can carry gateway-initiated requests.
+func (c *InboundCoordinator) bindForwarderRequester() {
+	if fwd, ok := c.forwarder.(*Forwarder); ok && fwd != nil {
+		fwd.SetClientRequester(c.clientRequester)
 	}
 }
 
@@ -132,6 +144,7 @@ func (c *InboundCoordinator) SetForwarder(f UpstreamForwarder) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forwarder = f
+	c.bindForwarderRequester()
 }
 
 // Pipeline returns the active security filter pipeline.
@@ -201,6 +214,27 @@ func (c *InboundCoordinator) SetClientStore(cs *SessionClientStore) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clientStore = cs
+}
+
+// ClientRequester returns the active bidirectional server->client requester (nil-safe).
+func (c *InboundCoordinator) ClientRequester() *ClientRequester {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.clientRequester
+}
+
+// SetClientRequester replaces the bidirectional server->client requester.
+func (c *InboundCoordinator) SetClientRequester(cr *ClientRequester) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clientRequester = cr
+	c.bindForwarderRequester()
 }
 
 // ExecuteMessage coordinates request authentication verification, in-flight correlation tracking,
@@ -279,9 +313,11 @@ func (c *InboundCoordinator) ExecuteMessage(
 		storeSessionID = clientSessionID
 	}
 
-	var initClientName, initClientVersion string
+	var initClientName, initClientVersion, initProtoVersion string
+	var initElicitationCapable bool
 	if req != nil && req.Method == "initialize" && !req.IsNotification() {
 		initClientName, initClientVersion = req.ExtractClientInfo()
+		initProtoVersion, initElicitationCapable = req.ExtractClientCapabilities()
 	}
 
 	var resolvedClientName, resolvedClientVersion string
@@ -320,9 +356,9 @@ func (c *InboundCoordinator) ExecuteMessage(
 		}
 	}
 	var invocationID string
+	var toolName string
 
 	if isRequest {
-		var toolName string
 		if req.Method == "tools/call" || req.Method == "tools/list" {
 			invocationID = filter.GenerateTraceID()
 			userCtx = context.WithValue(userCtx, filter.InvocationIDContextKey, invocationID)
@@ -391,9 +427,9 @@ func (c *InboundCoordinator) ExecuteMessage(
 			}
 		}
 
-		// Commit write-once MCP Client Identity strictly AFTER pipeline validation succeeds.
-		if clientStore != nil && req.Method == "initialize" && !req.IsNotification() && initClientName != "" && storeSessionID != "" {
-			clientStore.RecordOnce(storeSessionID, agentName, callerAPIKeyID, initClientName, initClientVersion)
+		// Commit write-once MCP Client Identity & negotiated capabilities strictly AFTER pipeline validation succeeds.
+		if clientStore != nil && req.Method == "initialize" && !req.IsNotification() && (initClientName != "" || initElicitationCapable) && storeSessionID != "" {
+			clientStore.RecordOnceWithCapabilities(storeSessionID, agentName, callerAPIKeyID, initClientName, initClientVersion, initElicitationCapable)
 		}
 
 		// MCP protocol lifecycle: initialize
@@ -407,7 +443,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				serverName = fmt.Sprintf("farad-ai-%s", effectiveAgent)
 			}
 			resultBytes, _ := json.Marshal(map[string]interface{}{
-				"protocolVersion": "2024-11-05",
+				"protocolVersion": mcp.NegotiateProtocolVersion(initProtoVersion),
 				"capabilities": map[string]interface{}{
 					"tools": map[string]interface{}{
 						"listChanged": false,
@@ -548,15 +584,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 	var authToken string
 	var dispatchRes *ToolExecutionResult
 
-	var toolName string
-	if isRequest && req != nil && req.Method == "tools/call" {
-		var callParams struct {
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(req.Params, &callParams); err == nil {
-			toolName = callParams.Name
-		}
-	}
+	// toolName was hoisted from the initial tools/call parse to avoid a duplicate json.Unmarshal.
 
 	rejectToolPolicyViolation := func(filterName, errMsg string, data map[string]interface{}) {
 		var reqID interface{}

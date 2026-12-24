@@ -203,7 +203,6 @@ func TestPipeline_GuardFilter_EndToEndCascade(t *testing.T) {
 	// 7. Non-Critical Tool Triggers Dual-Channel HITL Escalation -> Operator Approves -> Forwards to upstream target
 	hitlDispatcher := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
 		Timeout:       2 * time.Second,
-		DisableTTY:    true,
 		AllowRESTOnly: true,
 	})
 	guardFilter.SetHITLDispatcher(hitlDispatcher)

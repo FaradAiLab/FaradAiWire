@@ -1,16 +1,13 @@
 package guard
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 )
 
@@ -44,9 +41,8 @@ func TestHITLDispatcher_HeadlessFailClosed(t *testing.T) {
 	// Headless environment: TTY disabled, zero WebSocket clients
 	hub := &mockWSHub{clientCount: 0}
 	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    1 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 1 * time.Second,
+		WSHub:   hub,
 	})
 
 	req := &HITLRequest{
@@ -64,72 +60,11 @@ func TestHITLDispatcher_HeadlessFailClosed(t *testing.T) {
 	}
 }
 
-func TestHITLDispatcher_TTY_Approved(t *testing.T) {
-	in := strings.NewReader("y\n")
-	var out bytes.Buffer
-
-	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout: 2 * time.Second,
-		TTYIn:   in,
-		TTYOut:  &out,
-	})
-
-	req := &HITLRequest{
-		ToolName:     "send_email",
-		Arguments:    map[string]interface{}{"to": "boss@company.com"},
-		RiskScore:    0.72,
-		ThreatDomain: "PHISHING_RISK",
-		CWE:          "CWE-20",
-	}
-
-	approved, err := dispatcher.RequestApproval(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !approved {
-		t.Fatal("expected tool execution to be approved via TTY")
-	}
-
-	promptOutput := out.String()
-	if !strings.Contains(promptOutput, "SUSPICIOUS TOOL CALL DETECTED") {
-		t.Errorf("expected prompt output to contain alert header, got: %s", promptOutput)
-	}
-	if !strings.Contains(promptOutput, "Approve execution? (y/N)") {
-		t.Errorf("expected prompt output to contain question, got: %s", promptOutput)
-	}
-}
-
-func TestHITLDispatcher_TTY_Denied(t *testing.T) {
-	in := strings.NewReader("N\n")
-	var out bytes.Buffer
-
-	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout: 2 * time.Second,
-		TTYIn:   in,
-		TTYOut:  &out,
-	})
-
-	req := &HITLRequest{
-		ToolName:  "execute_script",
-		Arguments: map[string]interface{}{"code": "print(1)"},
-		RiskScore: 0.90,
-	}
-
-	approved, err := dispatcher.RequestApproval(context.Background(), req)
-	if approved {
-		t.Fatal("expected tool execution to be denied via TTY")
-	}
-	if !errors.Is(err, ErrHITLDenied) {
-		t.Fatalf("expected ErrHITLDenied, got: %v", err)
-	}
-}
-
 func TestHITLDispatcher_REST_Resolve(t *testing.T) {
 	hub := &mockWSHub{clientCount: 1}
 	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    2 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 2 * time.Second,
+		WSHub:   hub,
 	})
 
 	req := &HITLRequest{
@@ -172,9 +107,8 @@ func TestHITLDispatcher_REST_Resolve(t *testing.T) {
 func TestHITLDispatcher_TimeoutFailClosed(t *testing.T) {
 	hub := &mockWSHub{clientCount: 1}
 	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    50 * time.Millisecond,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 50 * time.Millisecond,
+		WSHub:   hub,
 	})
 
 	req := &HITLRequest{
@@ -206,9 +140,8 @@ func TestHITLDispatcher_TimeoutFailClosed(t *testing.T) {
 func TestHITLDispatcher_ConcurrentResolution_RaceFree(t *testing.T) {
 	hub := &mockWSHub{clientCount: 2}
 	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    1 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 1 * time.Second,
+		WSHub:   hub,
 	})
 
 	req := &HITLRequest{
@@ -237,336 +170,6 @@ func TestHITLDispatcher_ConcurrentResolution_RaceFree(t *testing.T) {
 	wg.Wait()
 }
 
-type syncSafeBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncSafeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncSafeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func TestHITLDispatcher_DualChannel_WebWinsRaceCleanly(t *testing.T) {
-	t.Parallel()
-
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-
-	var out syncSafeBuffer
-	hub := &mockWSHub{clientCount: 1}
-	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout: 2 * time.Second,
-		TTYIn:   pr,
-		TTYOut:  &out,
-		WSHub:   hub,
-	})
-
-	req := &HITLRequest{
-		CallID:    "dual-race-1",
-		ToolName:  "delete_record",
-		Arguments: map[string]interface{}{"id": 42},
-		RiskScore: 0.91,
-	}
-
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		if !dispatcher.Resolve("dual-race-1", true) {
-			t.Errorf("expected Web Console Resolve to succeed")
-		}
-	}()
-
-	start := time.Now()
-	approved, err := dispatcher.RequestApproval(context.Background(), req)
-	elapsed := time.Since(start)
-
-	if err != nil {
-		t.Fatalf("expected nil error when resolved via Web Console, got %v", err)
-	}
-	if !approved {
-		t.Fatal("expected request to be approved")
-	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("expected immediate return after Web Console resolve, took %v", elapsed)
-	}
-	if !strings.Contains(out.String(), "Approve execution? (y/N)") {
-		t.Errorf("expected TTY prompt to have been rendered, got %q", out.String())
-	}
-}
-
-func TestHITLDispatcher_ExternalRejectVsTimeoutNotice(t *testing.T) {
-	t.Parallel()
-
-	t.Run("ExternalWebRejectNotice", func(t *testing.T) {
-		t.Parallel()
-		pr, pw := io.Pipe()
-		defer pr.Close()
-		defer pw.Close()
-
-		var out syncSafeBuffer
-		hub := &mockWSHub{clientCount: 1}
-		dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-			Timeout: 2 * time.Second,
-			TTYIn:   pr,
-			TTYOut:  &out,
-			WSHub:   hub,
-		})
-
-		go func() {
-			time.Sleep(25 * time.Millisecond)
-			dispatcher.Resolve("ext-reject-1", false)
-		}()
-
-		approved, err := dispatcher.RequestApproval(context.Background(), &HITLRequest{
-			CallID:   "ext-reject-1",
-			ToolName: "delete_table",
-		})
-		if approved || !errors.Is(err, ErrHITLDenied) {
-			t.Fatalf("expected ErrHITLDenied, got approved=%v err=%v", approved, err)
-		}
-		if !strings.Contains(out.String(), "rejected via Web Console") {
-			t.Fatalf("expected Web Console rejection notice, got %q", out.String())
-		}
-	})
-
-	t.Run("TimeoutNoticeDistinctFromWebReject", func(t *testing.T) {
-		t.Parallel()
-		pr, pw := io.Pipe()
-		defer pr.Close()
-		defer pw.Close()
-
-		var out syncSafeBuffer
-		dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-			Timeout: 50 * time.Millisecond,
-			TTYIn:   pr,
-			TTYOut:  &out,
-		})
-
-		approved, err := dispatcher.RequestApproval(context.Background(), &HITLRequest{
-			CallID:   "timeout-notice-1",
-			ToolName: "drop_schema",
-		})
-		if approved || !errors.Is(err, ErrHITLTimeout) {
-			t.Fatalf("expected ErrHITLTimeout, got approved=%v err=%v", approved, err)
-		}
-		rendered := out.String()
-		if strings.Contains(rendered, "rejected via Web Console") {
-			t.Fatalf("timeout notice must not masquerade as Web Console rejection: %q", rendered)
-		}
-		if !strings.Contains(rendered, "timed out") {
-			t.Fatalf("expected timeout notice in TTY output, got %q", rendered)
-		}
-	})
-}
-
-func TestHITLDispatcher_ConcurrentPrompts_SerializedTTY(t *testing.T) {
-	t.Parallel()
-
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-
-	var out syncSafeBuffer
-	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout: 2 * time.Second,
-		TTYIn:   pr,
-		TTYOut:  &out,
-	})
-
-	type outcome struct {
-		approved bool
-		err      error
-	}
-	resCh := make(chan outcome, 2)
-	for _, callID := range []string{"conc-1", "conc-2"} {
-		id := callID
-		go func() {
-			ok, err := dispatcher.RequestApproval(context.Background(), &HITLRequest{
-				CallID:   id,
-				ToolName: "exec_cmd",
-			})
-			resCh <- outcome{approved: ok, err: err}
-		}()
-	}
-
-	// Wait for first serialized prompt, answer it, wait for second prompt, answer it.
-	deadline := time.Now().Add(1 * time.Second)
-	for strings.Count(out.String(), "Approve execution? (y/N): ") < 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if _, err := pw.Write([]byte("y\n")); err != nil {
-		t.Fatalf("pipe write 1 failed: %v", err)
-	}
-
-	for strings.Count(out.String(), "Approve execution? (y/N): ") < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if _, err := pw.Write([]byte("n\n")); err != nil {
-		t.Fatalf("pipe write 2 failed: %v", err)
-	}
-
-	o1 := <-resCh
-	o2 := <-resCh
-	if (o1.approved == o2.approved) || strings.Count(out.String(), "Approve execution? (y/N): ") != 2 {
-		t.Fatalf("expected one approval and one denial cleanly serialized, got o1=%+v o2=%+v out=%q", o1, o2, out.String())
-	}
-}
-
-func TestHITLDispatcher_TTYSemaphore_NoHeadOfLineTimeoutStall(t *testing.T) {
-	t.Parallel()
-
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-
-	var out syncSafeBuffer
-	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout: 5 * time.Second,
-		TTYIn:   pr,
-		TTYOut:  &out,
-	})
-
-	// Request A holds the TTY lock indefinitely
-	ctxA, cancelA := context.WithCancel(context.Background())
-	doneA := make(chan struct{})
-	go func() {
-		defer close(doneA)
-		_, _ = dispatcher.RequestApproval(ctxA, &HITLRequest{
-			CallID:   "hol-a",
-			ToolName: "exec_cmd",
-		})
-	}()
-
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for !strings.Contains(out.String(), "Approve execution? (y/N): ") && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// Request B cancels quickly and MUST NOT block waiting on Request A's TTY lock
-	start := time.Now()
-	ctxB, cancelB := context.WithTimeout(context.Background(), 35*time.Millisecond)
-	defer cancelB()
-	approvedB, errB := dispatcher.RequestApproval(ctxB, &HITLRequest{
-		CallID:   "hol-b",
-		ToolName: "exec_cmd",
-	})
-	elapsed := time.Since(start)
-
-	if approvedB || !errors.Is(errB, context.DeadlineExceeded) {
-		t.Fatalf("expected Request B to fail closed on deadline, got approved=%v err=%v", approvedB, errB)
-	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("head-of-line TTY stall detected: Request B took %v", elapsed)
-	}
-
-	cancelA()
-	_, _ = pw.Write([]byte("n\n"))
-	<-doneA
-}
-
-type hookDesktopNotifier struct {
-	mu       sync.Mutex
-	events   []notify.AlertEvent
-	onNotify func(notify.AlertEvent)
-}
-
-func (h *hookDesktopNotifier) Notify(event notify.AlertEvent) bool {
-	if h.onNotify != nil {
-		h.onNotify(event)
-	}
-	h.mu.Lock()
-	h.events = append(h.events, event)
-	h.mu.Unlock()
-	return true
-}
-
-func (h *hookDesktopNotifier) SetAdminBaseURL(_ string) {}
-
-func (h *hookDesktopNotifier) AdminBaseURL() string { return "" }
-
-func TestHITLDispatcher_DesktopNotifier_StrictADR0054(t *testing.T) {
-	t.Run("headless_fail_closed_emits_zero_notifications", func(t *testing.T) {
-		notifier := &mockDesktopNotifier{}
-		d := NewHITLDispatcher(HITLDispatcherConfig{
-			Timeout:         time.Second,
-			DisableTTY:      true,
-			DesktopNotifier: notifier,
-		})
-
-		approved, err := d.RequestApproval(context.Background(), &HITLRequest{
-			CallID:       "headless-1",
-			ToolName:     "exec_cmd",
-			ThreatDomain: "RCE",
-		})
-		if approved {
-			t.Fatal("expected headless request to be denied")
-		}
-		if !errors.Is(err, ErrHeadlessFailClosed) {
-			t.Fatalf("expected ErrHeadlessFailClosed, got %v", err)
-		}
-		if events := notifier.Events(); len(events) != 0 {
-			t.Fatalf("expected 0 desktop alerts in headless fail-closed mode, got %d: %+v", len(events), events)
-		}
-	})
-
-	t.Run("interactive_notifies_only_after_pending_registered", func(t *testing.T) {
-		var d *HITLDispatcher
-		var pendingVisibleOnNotify bool
-
-		notifier := &hookDesktopNotifier{
-			onNotify: func(_ notify.AlertEvent) {
-				_, ok := d.GetPending("hitl-pending-1")
-				pendingVisibleOnNotify = ok
-				// Resolve immediately once pending state is verified so RequestApproval completes cleanly.
-				d.Resolve("hitl-pending-1", true)
-			},
-		}
-
-		d = NewHITLDispatcher(HITLDispatcherConfig{
-			Timeout:       2 * time.Second,
-			AllowRESTOnly: true,
-			DisableTTY:    true,
-		})
-		d.SetDesktopNotifier(notifier)
-
-		approved, err := d.RequestApproval(context.Background(), &HITLRequest{
-			CallID:       "hitl-pending-1",
-			ToolName:     "delete_file",
-			ThreatDomain: "DATA_DESTRUCTION",
-		})
-		if err != nil || !approved {
-			t.Fatalf("expected approved=true err=nil, got approved=%v err=%v", approved, err)
-		}
-		if !pendingVisibleOnNotify {
-			t.Fatal("expected d.GetPending(callID) to be populated before DesktopNotifier.Notify fired")
-		}
-
-		notifier.mu.Lock()
-		defer notifier.mu.Unlock()
-		if len(notifier.events) != 1 {
-			t.Fatalf("expected 1 HITL desktop alert, got %d", len(notifier.events))
-		}
-		ev := notifier.events[0]
-		if ev.Category != notify.CategoryHITLPending {
-			t.Errorf("got category %q, want %q", ev.Category, notify.CategoryHITLPending)
-		}
-		if ev.TargetFragment != "audit" {
-			t.Errorf("got target fragment %q, want %q", ev.TargetFragment, "audit")
-		}
-		if !strings.Contains(ev.Message, "delete_file") {
-			t.Errorf("expected tool name in message, got %q", ev.Message)
-		}
-	})
-}
-
 func TestHITLDispatcher_SettingsCacheTimeout(t *testing.T) {
 	wsHub := &mockWSHub{clientCount: 1}
 	sCache := settings.NewCache(nil)
@@ -577,7 +180,6 @@ func TestHITLDispatcher_SettingsCacheTimeout(t *testing.T) {
 	d := NewHITLDispatcher(HITLDispatcherConfig{
 		Timeout:       60 * time.Second,
 		WSHub:         wsHub,
-		DisableTTY:    true,
 		SettingsCache: sCache,
 	})
 
@@ -607,5 +209,281 @@ func TestHITLDispatcher_SettingsCacheTimeout(t *testing.T) {
 	}
 	if ttl := time.Until(expiresAt); ttl < 110*time.Second {
 		t.Fatalf("expected ExpiresAt to reflect live 120s settingsCache timeout, got remaining %v", ttl)
+	}
+}
+
+type memoryApprovalStore struct {
+	mu          sync.Mutex
+	byID        map[string]*hitltypes.ApprovalRecord
+	byKey       map[hitltypes.GrantKey]*hitltypes.ApprovalRecord
+	forceErr    error
+	createCount int
+}
+
+func newMemoryApprovalStore() *memoryApprovalStore {
+	return &memoryApprovalStore{
+		byID:  make(map[string]*hitltypes.ApprovalRecord),
+		byKey: make(map[hitltypes.GrantKey]*hitltypes.ApprovalRecord),
+	}
+}
+
+func (m *memoryApprovalStore) GetOrCreatePending(_ context.Context, req *hitltypes.ApprovalRecord, ttl time.Duration) (*hitltypes.ApprovalRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.forceErr != nil {
+		return nil, false, m.forceErr
+	}
+	key := req.GrantKey()
+	if existing, ok := m.byKey[key]; ok && existing.Status == hitltypes.ApprovalStatusPending && time.Now().UTC().Before(existing.ExpiresAt) {
+		return existing.Clone(), true, nil
+	}
+	m.createCount++
+	rec := req.Clone()
+	rec.ApprovalID = hitltypes.GenerateApprovalID()
+	rec.Status = hitltypes.ApprovalStatusPending
+	rec.CreatedAt = time.Now().UTC()
+	rec.ExpiresAt = rec.CreatedAt.Add(ttl)
+	m.byID[rec.ApprovalID] = rec
+	m.byKey[key] = rec
+	return rec.Clone(), false, nil
+}
+
+func (m *memoryApprovalStore) ConsumeGrant(_ context.Context, key hitltypes.GrantKey) (*hitltypes.ApprovalRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.forceErr != nil {
+		return nil, false, m.forceErr
+	}
+	rec, ok := m.byKey[key]
+	if !ok || rec.Status != hitltypes.ApprovalStatusApproved || !time.Now().UTC().Before(rec.ExpiresAt) {
+		return nil, false, nil
+	}
+	rec.Status = hitltypes.ApprovalStatusConsumed
+	delete(m.byKey, key)
+	return rec.Clone(), true, nil
+}
+
+func (m *memoryApprovalStore) CheckDenied(_ context.Context, key hitltypes.GrantKey) (*hitltypes.ApprovalRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.forceErr != nil {
+		return nil, false, m.forceErr
+	}
+	rec, ok := m.byKey[key]
+	if !ok || rec.Status != hitltypes.ApprovalStatusDenied || !time.Now().UTC().Before(rec.ExpiresAt) {
+		return nil, false, nil
+	}
+	return rec.Clone(), true, nil
+}
+
+func (m *memoryApprovalStore) ListPending(_ context.Context) ([]*hitltypes.ApprovalRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []*hitltypes.ApprovalRecord{}
+	for _, rec := range m.byID {
+		if rec.Status == hitltypes.ApprovalStatusPending {
+			out = append(out, rec.Clone())
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryApprovalStore) Resolve(_ context.Context, approvalID string, approved bool, actorID, channel string) (*hitltypes.ApprovalRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.byID[approvalID]
+	if !ok {
+		return nil, hitltypes.ErrApprovalNotFound
+	}
+	if rec.Status != hitltypes.ApprovalStatusPending {
+		return nil, hitltypes.ErrApprovalAlreadyResolved
+	}
+	if approved {
+		rec.Status = hitltypes.ApprovalStatusApproved
+	} else {
+		rec.Status = hitltypes.ApprovalStatusDenied
+	}
+	rec.ResolvedBy = actorID
+	rec.ResolutionChannel = channel
+	now := time.Now().UTC()
+	rec.ResolvedAt = &now
+	return rec.Clone(), nil
+}
+
+func (m *memoryApprovalStore) Close() error { return nil }
+
+func TestHITLDispatcher_DeferredLifecycleAndGrantBinding(t *testing.T) {
+	store := newMemoryApprovalStore()
+	d := NewHITLDispatcher(HITLDispatcherConfig{
+		Timeout:       50 * time.Millisecond,
+		AdminDisabled: false,
+		AdminHost:     "127.0.0.1",
+		AdminPort:     19415,
+		ApprovalStore: store,
+		DeferredTTL:   5 * time.Minute,
+	})
+
+	req := &HITLRequest{
+		SessionID: "sess_1",
+		AgentName: "agent_1",
+		ToolName:  "delete_record",
+		Arguments: map[string]interface{}{"id": "42"},
+	}
+
+	// 1. Headless + Admin enabled -> DeferredApprovalError (-32005) with loopback approval_url
+	approved, err := d.RequestApproval(context.Background(), req)
+	var defErr *hitltypes.DeferredApprovalError
+	if approved || !errors.As(err, &defErr) {
+		t.Fatalf("expected DeferredApprovalError, got approved=%v err=%v", approved, err)
+	}
+	if defErr.ApprovalURL != "http://127.0.0.1:19415/admin/dashboard#audit" {
+		t.Fatalf("unexpected loopback approval_url: %q", defErr.ApprovalURL)
+	}
+
+	// 2. Identical retry while pending reuses same approval_id
+	reqRetry := &HITLRequest{
+		SessionID: "sess_1",
+		AgentName: "agent_1",
+		ToolName:  "delete_record",
+		Arguments: map[string]interface{}{"id": "42"},
+	}
+	_, err2 := d.RequestApproval(context.Background(), reqRetry)
+	var defErr2 *hitltypes.DeferredApprovalError
+	if !errors.As(err2, &defErr2) || defErr2.ApprovalID != defErr.ApprovalID {
+		t.Fatalf("expected reused approval_id %s, got %v", defErr.ApprovalID, err2)
+	}
+
+	// 3. Operator approves -> next identical retry consumes grant once with web_rest_deferred
+	if _, err := d.ResolveDeferred(context.Background(), defErr.ApprovalID, true, "admin-op", "127.0.0.1"); err != nil {
+		t.Fatalf("ResolveDeferred approve: %v", err)
+	}
+	reqApprove := &HITLRequest{
+		SessionID: "sess_1",
+		AgentName: "agent_1",
+		ToolName:  "delete_record",
+		Arguments: map[string]interface{}{"id": "42"},
+	}
+	approved, err = d.RequestApproval(context.Background(), reqApprove)
+	if err != nil || !approved || reqApprove.ApprovalChannel != hitltypes.ChannelWebRestDeferred || reqApprove.ApprovedBy != "admin-op" {
+		t.Fatalf("expected single-use grant approval, got approved=%v channel=%q by=%q err=%v", approved, reqApprove.ApprovalChannel, reqApprove.ApprovedBy, err)
+	}
+
+	// 4. Replay after consume yields a NEW DeferredApprovalError
+	_, errReplay := d.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_1", AgentName: "agent_1", ToolName: "delete_record", Arguments: map[string]interface{}{"id": "42"},
+	})
+	var defReplay *hitltypes.DeferredApprovalError
+	if !errors.As(errReplay, &defReplay) || defReplay.ApprovalID == defErr.ApprovalID {
+		t.Fatalf("expected new approval_id on replay, got %v", errReplay)
+	}
+
+	// 5. Changed arg or different session produces a NEW DeferredApprovalError
+	_, errArg := d.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_1", AgentName: "agent_1", ToolName: "delete_record", Arguments: map[string]interface{}{"id": "99"},
+	})
+	var defArg *hitltypes.DeferredApprovalError
+	if !errors.As(errArg, &defArg) || defArg.ApprovalID == defReplay.ApprovalID {
+		t.Fatalf("expected distinct approval_id for changed arg, got %v", errArg)
+	}
+	_, errSess := d.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_2", AgentName: "agent_1", ToolName: "delete_record", Arguments: map[string]interface{}{"id": "42"},
+	})
+	var defSess *hitltypes.DeferredApprovalError
+	if !errors.As(errSess, &defSess) || defSess.ApprovalID == defReplay.ApprovalID {
+		t.Fatalf("expected distinct approval_id for different session, got %v", errSess)
+	}
+
+	// 6. Operator denies -> next identical retry returns ErrHITLDenied
+	if _, err := d.ResolveDeferred(context.Background(), defReplay.ApprovalID, false, "admin-op", "127.0.0.1"); err != nil {
+		t.Fatalf("ResolveDeferred deny: %v", err)
+	}
+	approved, errDeny := d.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_1", AgentName: "agent_1", ToolName: "delete_record", Arguments: map[string]interface{}{"id": "42"},
+	})
+	if approved || !errors.Is(errDeny, ErrHITLDenied) {
+		t.Fatalf("expected ErrHITLDenied after operator denial, got approved=%v err=%v", approved, errDeny)
+	}
+
+	// 7. Store error fails closed (never allows)
+	store.mu.Lock()
+	store.forceErr = errors.New("db unavailable")
+	store.mu.Unlock()
+	approved, errStore := d.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_err", AgentName: "agent_1", ToolName: "delete_record", Arguments: map[string]interface{}{"id": "1"},
+	})
+	if approved || errStore == nil {
+		t.Fatalf("expected fail-closed error on store failure, got approved=%v err=%v", approved, errStore)
+	}
+}
+
+func TestHITLDispatcher_AdminDisabledAndTier2Timeout(t *testing.T) {
+	store := newMemoryApprovalStore()
+
+	// AdminDisabled: true must fail closed with ErrHeadlessFailClosed even with an ApprovalStore attached.
+	dDisabled := NewHITLDispatcher(HITLDispatcherConfig{
+		Timeout:       40 * time.Millisecond,
+		AdminDisabled: true,
+		ApprovalStore: store,
+	})
+	approved, err := dDisabled.RequestApproval(context.Background(), &HITLRequest{ToolName: "delete_record"})
+	if approved || !errors.Is(err, ErrHeadlessFailClosed) {
+		t.Fatalf("expected ErrHeadlessFailClosed when AdminDisabled=true, got approved=%v err=%v", approved, err)
+	}
+
+	// Tier 2 WS timeout escalates to DeferredApprovalError (-32005) when Admin is enabled.
+	wsHub := &mockWSHub{clientCount: 1}
+	dTier2 := NewHITLDispatcher(HITLDispatcherConfig{
+		Timeout:       30 * time.Millisecond,
+		AdminDisabled: false,
+		AdminHost:     "0.0.0.0",
+		AdminPort:     19415,
+		WSHub:         wsHub,
+		ApprovalStore: store,
+	})
+	approved, err = dTier2.RequestApproval(context.Background(), &HITLRequest{
+		SessionID: "sess_ws_to",
+		AgentName: "agent_ws",
+		ToolName:  "exec_cmd",
+		Arguments: map[string]interface{}{"cmd": "ls"},
+	})
+	var defErr *hitltypes.DeferredApprovalError
+	if approved || !errors.As(err, &defErr) {
+		t.Fatalf("expected Tier 2 timeout to escalate to DeferredApprovalError, got approved=%v err=%v", approved, err)
+	}
+	if defErr.ApprovalURL != "" {
+		t.Fatalf("expected empty approval_url for 0.0.0.0 without admin_public_url, got %q", defErr.ApprovalURL)
+	}
+}
+
+func TestHITLDispatcher_SafeApprovalURLDisclosure(t *testing.T) {
+	cases := []struct {
+		name      string
+		publicURL string
+		host      string
+		port      int
+		tls       bool
+		want      string
+	}{
+		{"explicit public url overrides host", "https://console.example.com/", "0.0.0.0", 19415, false, "https://console.example.com/admin/dashboard#audit"},
+		{"loopback ipv4", "", "127.0.0.1", 19415, false, "http://127.0.0.1:19415/admin/dashboard#audit"},
+		{"loopback localhost tls", "", "localhost", 19415, true, "https://localhost:19415/admin/dashboard#audit"},
+		{"loopback ipv6", "", "::1", 19415, false, "http://[::1]:19415/admin/dashboard#audit"},
+		{"wildcard 0.0.0.0 omitted", "", "0.0.0.0", 19415, false, ""},
+		{"rfc1918 omitted", "", "10.0.0.5", 19415, false, ""},
+		{"rfc1918 192.168 omitted", "", "192.168.1.20", 19415, false, ""},
+		{"container hostname omitted", "", "faradaiwire-admin", 19415, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewHITLDispatcher(HITLDispatcherConfig{
+				AdminPublicURL:  tc.publicURL,
+				AdminHost:       tc.host,
+				AdminPort:       tc.port,
+				AdminTLSEnabled: tc.tls,
+			})
+			if got := d.resolveSafeApprovalURL(); got != tc.want {
+				t.Fatalf("resolveSafeApprovalURL() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

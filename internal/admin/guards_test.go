@@ -404,7 +404,6 @@ func TestGuardEndpoints_Install_And_Uninstall(t *testing.T) {
 func TestGuardEndpoints_HITL_RespondAndPending(t *testing.T) {
 	dispatcher := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
 		Timeout:       5 * time.Second,
-		DisableTTY:    true,
 		AllowRESTOnly: true,
 	})
 	server, _, cleanup := setupTestAdminServerWithGuards(t, func(d *AdminDependencies) {

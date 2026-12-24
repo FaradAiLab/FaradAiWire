@@ -32,14 +32,16 @@ var (
 	errBackingLookupAborted = errors.New("session client backing lookup aborted")
 )
 
-// SessionClientRecord stores the self-asserted MCP Client Identity bound to one canonical MCP Session.
+// SessionClientRecord stores the self-asserted MCP Client Identity and negotiated capabilities
+// bound to one canonical MCP Session.
 type SessionClientRecord struct {
-	SessionID     string
-	AgentName     string
-	OwnerAPIKeyID string
-	ClientName    string
-	ClientVersion string
-	LastSeen      time.Time
+	SessionID          string
+	AgentName          string
+	OwnerAPIKeyID      string
+	ClientName         string
+	ClientVersion      string
+	ElicitationCapable bool
+	LastSeen           time.Time
 }
 
 // ClientInfoBackingStore provides optional durable persistence and cold-miss lookup for SessionClientStore
@@ -278,7 +280,7 @@ func (s *SessionClientStore) commitColdMissLocked(sessionID, agentName, ownerAPI
 	if entry, ok := s.entries[sessionID]; ok && !s.isExpiredLocked(entry.lastSeen(), now) {
 		return
 	}
-	if !found || rec.ClientName == "" || s.isExpiredLocked(rec.LastSeen, now) {
+	if !found || (rec.ClientName == "" && !rec.ElicitationCapable) || s.isExpiredLocked(rec.LastSeen, now) {
 		s.recordNegativeLocked(sessionID, now)
 		return
 	}
@@ -341,7 +343,13 @@ func (s *SessionClientStore) runColdMissLookup(ctx context.Context, bs ClientInf
 // Returns true only when a new attribution record was committed.
 // Existing non-expired entries are never overwritten; authorized callers refresh LastSeen.
 func (s *SessionClientStore) RecordOnce(sessionID, agentName, ownerAPIKeyID, clientName, clientVersion string) bool {
-	if s == nil || sessionID == "" || clientName == "" {
+	return s.RecordOnceWithCapabilities(sessionID, agentName, ownerAPIKeyID, clientName, clientVersion, false)
+}
+
+// RecordOnceWithCapabilities binds client identity and negotiated MCP elicitation capability
+// to sessionID once under (OwnerAPIKeyID, AgentName) ownership isolation.
+func (s *SessionClientStore) RecordOnceWithCapabilities(sessionID, agentName, ownerAPIKeyID, clientName, clientVersion string, elicitationCapable bool) bool {
+	if s == nil || sessionID == "" || (clientName == "" && !elicitationCapable) {
 		return false
 	}
 
@@ -366,12 +374,13 @@ func (s *SessionClientStore) RecordOnce(sessionID, agentName, ownerAPIKeyID, cli
 	}
 
 	rec := SessionClientRecord{
-		SessionID:     sessionID,
-		AgentName:     agentName,
-		OwnerAPIKeyID: ownerAPIKeyID,
-		ClientName:    clientName,
-		ClientVersion: clientVersion,
-		LastSeen:      now,
+		SessionID:          sessionID,
+		AgentName:          agentName,
+		OwnerAPIKeyID:      ownerAPIKeyID,
+		ClientName:         clientName,
+		ClientVersion:      clientVersion,
+		ElicitationCapable: elicitationCapable,
+		LastSeen:           now,
 	}
 	s.putEntryLocked(rec, now)
 	bs := s.backingStore
@@ -383,21 +392,39 @@ func (s *SessionClientStore) RecordOnce(sessionID, agentName, ownerAPIKeyID, cli
 	return true
 }
 
+// IsElicitationCapable reports whether the session negotiated capabilities.elicitation during initialize.
+// Obeys (OwnerAPIKeyID, AgentName) isolation and cold-miss backing-store rehydration; never inspects clientInfo.name.
+func (s *SessionClientStore) IsElicitationCapable(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) bool {
+	if s == nil || sessionID == "" || strings.HasPrefix(sessionID, "ephem_") {
+		return false
+	}
+	rec, ok := s.getRecord(ctx, sessionID, agentName, ownerAPIKeyID, true)
+	return ok && rec.ElicitationCapable
+}
+
 // Get retrieves the attributed (clientName, clientVersion) for sessionID, verifying fail-closed
 // ownership and idle TTL. On cold cache miss, deduplicates backing-store queries via singleflight.
 func (s *SessionClientStore) Get(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool) {
-	return s.get(ctx, sessionID, agentName, ownerAPIKeyID, true)
+	rec, ok := s.getRecord(ctx, sessionID, agentName, ownerAPIKeyID, true)
+	if !ok {
+		return "", "", false
+	}
+	return rec.ClientName, rec.ClientVersion, true
 }
 
 // LookupBySessionID returns client attribution for an already-authorized internal session
 // stream without tenant scoping; prefer Get whenever agent and API key identity are available.
 func (s *SessionClientStore) LookupBySessionID(ctx context.Context, sessionID string) (string, string, bool) {
-	return s.get(ctx, sessionID, "", "", false)
+	rec, ok := s.getRecord(ctx, sessionID, "", "", false)
+	if !ok {
+		return "", "", false
+	}
+	return rec.ClientName, rec.ClientVersion, true
 }
 
-func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, ownerAPIKeyID string, enforceOwnership bool) (string, string, bool) {
+func (s *SessionClientStore) getRecord(ctx context.Context, sessionID, agentName, ownerAPIKeyID string, enforceOwnership bool) (SessionClientRecord, bool) {
 	if s == nil || sessionID == "" {
-		return "", "", false
+		return SessionClientRecord{}, false
 	}
 
 	// Fast read path under RLock: avoids exclusive lock and atomic writes when recently seen.
@@ -408,20 +435,20 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 		if !s.isExpiredLocked(lastSeen, now) {
 			if enforceOwnership && !clientOwnershipMatches(&entry.record, agentName, ownerAPIKeyID) {
 				s.mu.RUnlock()
-				return "", "", false
+				return SessionClientRecord{}, false
 			}
-			name, ver := entry.record.ClientName, entry.record.ClientVersion
+			rec := entry.record
 			needsTouch := lastSeen.IsZero() || now.Sub(lastSeen) >= defaultClientLastSeenThreshold
 			s.mu.RUnlock()
 			if needsTouch {
 				s.touchEntry(sessionID, now)
 			}
-			return name, ver, true
+			return rec, true
 		}
 	}
 	if neg, negOK := s.negCache[sessionID]; negOK && now.Sub(neg.ts) <= s.negativeTTL {
 		s.mu.RUnlock()
-		return "", "", false
+		return SessionClientRecord{}, false
 	}
 	s.mu.RUnlock()
 
@@ -435,22 +462,22 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 		} else {
 			if enforceOwnership && !clientOwnershipMatches(&entry.record, agentName, ownerAPIKeyID) {
 				s.mu.Unlock()
-				return "", "", false
+				return SessionClientRecord{}, false
 			}
 			entry.lastSeenNano.Store(now.UnixNano())
 			entry.record.LastSeen = now
 			if entry.elem != nil {
 				s.entryList.MoveToFront(entry.elem)
 			}
-			name, ver := entry.record.ClientName, entry.record.ClientVersion
+			rec := entry.record
 			s.mu.Unlock()
-			return name, ver, true
+			return rec, true
 		}
 	}
 	if neg, negOK := s.negCache[sessionID]; negOK {
 		if now.Sub(neg.ts) <= s.negativeTTL {
 			s.mu.Unlock()
-			return "", "", false
+			return SessionClientRecord{}, false
 		}
 		s.deleteNegLocked(sessionID)
 	}
@@ -461,7 +488,7 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 	bs := s.backingStore
 	if bs == nil {
 		s.mu.Unlock()
-		return "", "", false
+		return SessionClientRecord{}, false
 	}
 
 	call, inflight := s.inFlight[sessionID]
@@ -470,10 +497,10 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 		select {
 		case <-call.done:
 		case <-ctx.Done():
-			return "", "", false
+			return SessionClientRecord{}, false
 		}
 		if call.err != nil {
-			return "", "", false
+			return SessionClientRecord{}, false
 		}
 	} else {
 		call = &clientLookupCall{done: make(chan struct{})}
@@ -482,7 +509,7 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 
 		s.runColdMissLookup(ctx, bs, sessionID, agentName, ownerAPIKeyID, enforceOwnership, call)
 		if call.err != nil {
-			return "", "", false
+			return SessionClientRecord{}, false
 		}
 	}
 
@@ -496,16 +523,16 @@ func (s *SessionClientStore) get(ctx context.Context, sessionID, agentName, owne
 	}
 	if entry, ok := s.entries[sessionID]; ok && !s.isExpiredLocked(entry.lastSeen(), now) {
 		if enforceOwnership && !clientOwnershipMatches(&entry.record, agentName, ownerAPIKeyID) {
-			return "", "", false
+			return SessionClientRecord{}, false
 		}
 		entry.lastSeenNano.Store(now.UnixNano())
 		entry.record.LastSeen = now
 		if entry.elem != nil {
 			s.entryList.MoveToFront(entry.elem)
 		}
-		return entry.record.ClientName, entry.record.ClientVersion, true
+		return entry.record, true
 	}
-	return "", "", false
+	return SessionClientRecord{}, false
 }
 
 // Cleanup evicts expired session client entries and expired negative-cache markers.

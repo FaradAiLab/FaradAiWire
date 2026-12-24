@@ -152,6 +152,35 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 	return applyAuditAndMask(input, targets, patterns)
 }
 
+// MaskForPreview redacts every non-audit rule match (mask, hitl, block) in input using semantic
+// placeholders. It is intended for operator-facing previews (e.g. MCP elicitation) where a rule
+// that triggered escalation must never leak its matched value. Percent-encoded variants that
+// match a rule cause the whole preview to be replaced by the rule placeholder.
+func MaskForPreview(input string, patterns []CompiledPattern) string {
+	if len(patterns) == 0 || input == "" {
+		return input
+	}
+	targets := CanonicalizePayload(input)
+	result := input
+	for i := range patterns {
+		p := &patterns[i]
+		if p.Action == ActionAudit || p.Regex == nil {
+			continue
+		}
+		placeholder := FormatPlaceholder(p.Name, p.Placeholder)
+		if p.Regex.MatchString(result) {
+			result = p.Regex.ReplaceAllString(result, placeholder)
+			continue
+		}
+		for _, decoded := range targets[1:] {
+			if p.Regex.MatchString(decoded) {
+				return placeholder
+			}
+		}
+	}
+	return result
+}
+
 // applyAuditAndMask evaluates non-blocking Pass 2 (Audit) and Pass 3 (Mask) rules against input.
 func applyAuditAndMask(input string, targets []string, patterns []CompiledPattern) SanitizeResult {
 	if len(patterns) == 0 || input == "" {

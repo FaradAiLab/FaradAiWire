@@ -20,6 +20,7 @@ export const AuditMetricsStrip: React.FC<AuditMetricsStripProps> = ({
     { id: 'ALLOWED', label: 'Allowed', count: summary.allowed, dot: 'bg-emerald-500' },
     { id: 'MASKED', label: 'Masked', count: summary.masked, dot: 'bg-amber-500' },
     { id: 'AUDIT', label: 'Audit', count: summary.audit, dot: 'bg-purple-600' },
+    { id: 'PENDING', label: 'Pending', count: summary.pending ?? 0, dot: 'bg-sky-500' },
     { id: 'BLOCKED', label: 'Blocked', count: summary.blocked, dot: 'bg-rose-600' },
   ]
 

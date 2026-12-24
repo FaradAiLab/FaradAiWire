@@ -80,7 +80,7 @@ func (f *GuardFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*
 	// -------------------------------------------------------------------------
 	// TIER 1: L1 Static & DLP In-Memory Regex Engine (< 0.2ms)
 	// -------------------------------------------------------------------------
-	payloadStr := string(resp.Result)
+	rawBytes := []byte(resp.Result)
 	isMasked := false
 
 	f.mu.RLock()
@@ -92,7 +92,7 @@ func (f *GuardFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*
 	// 1.1 Check block rules first to terminate early unless tool is explicitly Autonomous
 	if !bypassAutonomous {
 		for _, rule := range rules {
-			if rule.Action == "block" && rule.Regex.MatchString(payloadStr) {
+			if rule.Action == "block" && rule.Regex.Match(rawBytes) {
 				slog.WarnContext(ctx, "Semantic Security Guard L1 Policy matched tool response",
 					slog.String("rule", rule.Name),
 					slog.String("tool", toolName),
@@ -116,15 +116,17 @@ func (f *GuardFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*
 
 	// 1.2 Evaluate mask rules and mutate payload if matches occur
 	for _, rule := range rules {
-		if rule.Action == "mask" && rule.Regex.MatchString(payloadStr) {
-			payloadStr = rule.Regex.ReplaceAllString(payloadStr, "[REDACTED]")
+		if rule.Action == "mask" && rule.Regex.Match(rawBytes) {
+			rawBytes = rule.Regex.ReplaceAll(rawBytes, []byte("[REDACTED]"))
 			isMasked = true
 		}
 	}
 
 	if isMasked {
-		resp.Result = json.RawMessage(payloadStr)
+		resp.Result = json.RawMessage(rawBytes)
 	}
+
+	payloadStr := string(rawBytes)
 
 	if bypassAutonomous {
 		return resp, nil
@@ -217,8 +219,8 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 	}
 
 	var callParams struct {
-		Name      string                 `json:"name"`
-		Arguments map[string]interface{} `json:"arguments"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &callParams); err != nil {
 		return nil, mcp.NewError(mcp.ErrInvalidParams, "Invalid tools/call parameters: "+err.Error(), nil)
@@ -226,6 +228,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 	if callParams.Name == "" {
 		return nil, mcp.NewError(mcp.ErrInvalidParams, "Missing required tool name in tools/call parameters", nil)
 	}
+	argsMap, _ := hitltypes.DecodeToolCallArguments(callParams.Arguments)
 
 	policy := f.resolveProfilePolicy(ctx, callParams.Name)
 	if policy.guardMode == agent.GuardModeOff {
@@ -236,7 +239,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 	// -------------------------------------------------------------------------
 	// TIER 1: L1 Static & DLP In-Memory Regex Engine (< 0.2ms)
 	// -------------------------------------------------------------------------
-	payloadStr := string(req.Params)
+	rawBytes := []byte(req.Params)
 	isMasked := false
 
 	f.mu.RLock()
@@ -249,7 +252,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 	// 1.1 Check block rules first to terminate early unless tool is explicitly Autonomous
 	if !bypassAutonomous {
 		for _, rule := range rules {
-			if rule.Action == "block" && rule.Regex.MatchString(payloadStr) {
+			if rule.Action == "block" && rule.Regex.Match(rawBytes) {
 				if policy.guardMode == agent.GuardModeAudit {
 					slog.WarnContext(ctx, "Semantic Security Guard L1 Policy audited tool request",
 						slog.String("rule", rule.Name),
@@ -269,18 +272,19 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 
 	// 1.2 Evaluate mask rules and mutate payload if matches occur
 	for _, rule := range rules {
-		if rule.Action == "mask" && rule.Regex.MatchString(payloadStr) {
-			payloadStr = rule.Regex.ReplaceAllString(payloadStr, "[REDACTED]")
+		if rule.Action == "mask" && rule.Regex.Match(rawBytes) {
+			rawBytes = rule.Regex.ReplaceAll(rawBytes, []byte("[REDACTED]"))
 			isMasked = true
 		}
 	}
 
 	if isMasked {
-		req.Params = json.RawMessage(payloadStr)
+		req.Params = json.RawMessage(rawBytes)
 		// Re-sync arguments map for downstream L2 inspection; fail closed if masking broke JSON structure
 		if err := json.Unmarshal(req.Params, &callParams); err != nil {
 			return nil, mcp.NewError(mcp.ErrInvalidParams, "Post-redaction tools/call parameters invalid: "+err.Error(), nil)
 		}
+		argsMap, _ = hitltypes.DecodeToolCallArguments(callParams.Arguments)
 	}
 
 	// -------------------------------------------------------------------------
@@ -294,7 +298,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 	// Boundary-aware smart default when unconfigured
 	if mode == "" {
 		isFast := f.isFastPath(callParams.Name, cfg.FastPathTools)
-		argsText := ExtractArgumentsText(callParams.Arguments, req.Params)
+		argsText := ExtractArgumentsText(argsMap, req.Params)
 		promoted := false
 		if isFast {
 			promoted = ShouldPromoteToL2(argsText, cfg.MaxPayloadLength, cfg.MinWordCount)
@@ -335,6 +339,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 		}
 
 		if hitl == nil {
+			types.SetHITLResolution(ctx, false, "system:fail_closed", hitltypes.ChannelHeadless)
 			return nil, mcp.NewError(
 				mcp.ErrHITLDenied,
 				fmt.Sprintf("Human-in-the-loop approval denied for tool '%s': safety dispatcher unavailable", callParams.Name),
@@ -345,17 +350,30 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 		hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 		defer cancel()
 
+		ownerAPIKeyID := ""
+		if uVal := ctx.Value(types.UserContextKey); uVal != nil {
+			if u, ok := uVal.(*types.UserContext); ok && u != nil {
+				ownerAPIKeyID = u.APIKeyID
+			}
+		}
 		hitlReq := &HITLRequest{
 			SessionID:      types.GetSessionID(ctx),
+			AgentName:      types.GetAgentName(ctx),
+			OwnerAPIKeyID:  ownerAPIKeyID,
 			ClientName:     types.GetClientName(ctx),
 			ToolName:       callParams.Name,
-			Arguments:      callParams.Arguments,
+			Arguments:      argsMap,
 			RiskScore:      1.0,
 			ThreatDomain:   "STRICT_POLICY",
 			CWE:            "HITL-MANDATORY",
 			DecisionEngine: "STRICT_HITL_GATE",
 		}
 		approved, err := hitl.RequestApproval(hitlCtx, hitlReq)
+		var deferredErr *hitltypes.DeferredApprovalError
+		if errors.As(err, &deferredErr) {
+			types.SetHITLResolution(ctx, false, "", hitltypes.ChannelWebRestDeferred)
+			return nil, mcp.NewError(mcp.ErrHITLApprovalRequired, deferredErr.Error(), deferredErr.RPCData())
+		}
 		types.SetHITLResolution(ctx, approved, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
 		if err != nil || !approved {
 			msg := fmt.Sprintf("Human-in-the-loop approval denied for tool '%s'", callParams.Name)
@@ -390,7 +408,7 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 
 	inspReq := &InspectionRequest{
 		ToolName:         callParams.Name,
-		ToolArguments:    callParams.Arguments,
+		ToolArguments:    argsMap,
 		ExecutionContext: "Gateway PEP inline evaluation",
 		EnableL1Cascade:  false, // L1 already executed above in Go
 	}
@@ -472,17 +490,30 @@ func (f *GuardFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp
 				hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 				defer cancel()
 
+				ownerAPIKeyID := ""
+				if uVal := ctx.Value(types.UserContextKey); uVal != nil {
+					if u, ok := uVal.(*types.UserContext); ok && u != nil {
+						ownerAPIKeyID = u.APIKeyID
+					}
+				}
 				hitlReq := &HITLRequest{
 					SessionID:      types.GetSessionID(ctx),
+					AgentName:      types.GetAgentName(ctx),
+					OwnerAPIKeyID:  ownerAPIKeyID,
 					ClientName:     types.GetClientName(ctx),
 					ToolName:       callParams.Name,
-					Arguments:      callParams.Arguments,
+					Arguments:      argsMap,
 					RiskScore:      result.MaliciousProbability,
 					ThreatDomain:   threatDomain,
 					CWE:            cwe,
 					DecisionEngine: engine,
 				}
 				approved, err := hitl.RequestApproval(hitlCtx, hitlReq)
+				var deferredErr *hitltypes.DeferredApprovalError
+				if errors.As(err, &deferredErr) {
+					types.SetHITLResolution(ctx, false, "", hitltypes.ChannelWebRestDeferred)
+					return nil, mcp.NewError(mcp.ErrHITLApprovalRequired, deferredErr.Error(), deferredErr.RPCData())
+				}
 				types.SetHITLResolution(ctx, approved, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
 				if err != nil || !approved {
 					msg := fmt.Sprintf("Human-in-the-loop approval denied for tool '%s'", callParams.Name)

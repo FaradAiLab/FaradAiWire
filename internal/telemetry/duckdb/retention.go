@@ -15,16 +15,17 @@ import (
 
 // RetentionCleaner periodically sweeps the DuckDB database to enforce configurable day retention (default 30 days) and 1 GB file size ceiling.
 type RetentionCleaner struct {
-	db            *sql.DB
-	dbPath        string
-	retentionDays int
-	maxSizeBytes  int64
-	interval      time.Duration
-	settingsCache atomic.Pointer[settings.Cache]
-	stopCh        chan struct{}
-	stopOnce      sync.Once
-	wg            sync.WaitGroup
-	mu            sync.Mutex
+	db               *sql.DB
+	dbPath           string
+	retentionDays    int
+	maxSizeBytes     int64
+	interval         time.Duration
+	settingsCache    atomic.Pointer[settings.Cache]
+	onRetentionPrune func(context.Context)
+	stopCh           chan struct{}
+	stopOnce         sync.Once
+	wg               sync.WaitGroup
+	mu               sync.Mutex
 }
 
 // NewRetentionCleaner initializes a new retention cleaner instance.
@@ -56,6 +57,16 @@ func (r *RetentionCleaner) SetSettingsCache(cache *settings.Cache) {
 		return
 	}
 	r.settingsCache.Store(cache)
+}
+
+// SetOnRetentionPrune registers an optional callback run after each retention sweep (e.g. RAM cache pruning).
+func (r *RetentionCleaner) SetOnRetentionPrune(fn func(context.Context)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onRetentionPrune = fn
+	r.mu.Unlock()
 }
 
 func (r *RetentionCleaner) effectiveRetentionDays() int {
@@ -132,6 +143,11 @@ func (r *RetentionCleaner) EnforceRetention(ctx context.Context) error {
 	_, _ = r.db.ExecContext(ctx, "DELETE FROM tool_audit_responses WHERE timestamp < ?", cutoff)
 	_, _ = r.db.ExecContext(ctx, "DELETE FROM security_audit_logs WHERE timestamp < ?", cutoff)
 	_, _ = r.db.ExecContext(ctx, "DELETE FROM mcp_session_clients WHERE last_seen < ?", cutoff)
+	// Preserve expired approvals for 24h so late operator clicks return 409 EXPIRED instead of 404 NOT_FOUND.
+	_, _ = r.db.ExecContext(ctx, "DELETE FROM hitl_approvals WHERE expires_at < ?", time.Now().UTC().Add(-24*time.Hour))
+	if r.onRetentionPrune != nil {
+		r.onRetentionPrune(ctx)
+	}
 	if rowsAffected, _ := res.RowsAffected(); rowsAffected > 0 {
 		slog.InfoContext(ctx, "DuckDB telemetry pruned expired records",
 			slog.Int64("rows_deleted", rowsAffected),

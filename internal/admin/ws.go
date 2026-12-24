@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 )
 
 const (
@@ -67,6 +69,7 @@ func (c *wsClient) close() {
 // WSHub manages active WebSocket client connections and event broadcasting.
 type WSHub struct {
 	clients                  map[*wsClient]bool
+	clientCount              atomic.Int32
 	allowedOrigins           []string
 	allowSameHostNonLoopback atomic.Bool
 	mu                       sync.RWMutex
@@ -136,13 +139,18 @@ func (h *WSHub) SetOnMessage(fn func(client *wsClient, payload []byte)) {
 
 // ClientCount returns the count of active connected clients.
 func (h *WSHub) ClientCount() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.clients)
+	if h == nil {
+		return 0
+	}
+	return int(h.clientCount.Load())
 }
 
 // Broadcast serializes and dispatches an event to all connected clients.
+// Returns immediately with zero allocations when no clients are connected.
 func (h *WSHub) Broadcast(event interface{}) {
+	if h == nil || h.clientCount.Load() == 0 {
+		return
+	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		slog.Error("Failed to marshal WebSocket broadcast event", slog.String("error", err.Error()))
@@ -151,14 +159,18 @@ func (h *WSHub) Broadcast(event interface{}) {
 
 	frame := encodeTextFrame(data)
 
+	var dropped uint64
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-
 	for client := range h.clients {
 		if !client.trySend(frame) {
-			// Client closed or send channel full: drop frame to prevent slow client blocking
-			slog.Warn("WebSocket client buffer full, dropping frame")
+			dropped++
 		}
+	}
+	h.mu.RUnlock()
+
+	if dropped > 0 {
+		metrics.Default().IncWSDroppedFrames(dropped)
+		slog.Warn("WebSocket client buffer full, dropped frames", slog.Uint64("dropped", dropped))
 	}
 }
 
@@ -186,6 +198,7 @@ func (h *WSHub) SendDirect(client *wsClient, event interface{}) {
 func (h *WSHub) register(c *wsClient) {
 	h.mu.Lock()
 	h.clients[c] = true
+	h.clientCount.Store(int32(len(h.clients)))
 	connectFn := h.onConnect
 	h.mu.Unlock()
 
@@ -200,6 +213,7 @@ func (h *WSHub) unregister(c *wsClient) {
 	}
 	h.mu.Lock()
 	delete(h.clients, c)
+	h.clientCount.Store(int32(len(h.clients)))
 	h.mu.Unlock()
 	c.close()
 }

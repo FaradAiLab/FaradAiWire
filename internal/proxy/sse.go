@@ -32,6 +32,19 @@ type sessionBinding struct {
 	timestamp     time.Time
 }
 
+type mcpSSEStream struct {
+	id            uint64
+	ownerAPIKeyID string
+	agentName     string
+	cancel        context.CancelFunc
+	eventCh       chan session.SSEEvent
+}
+
+var (
+	mcpStreamKeepaliveInterval = 25 * time.Second
+	errSSEClientBackpressure   = errors.New("client SSE stream backpressured")
+)
+
 // SSEProxy acts as a thin HTTP Reverse Proxy for SSE and MCP JSON-RPC messages.
 type SSEProxy struct {
 	host                string
@@ -41,6 +54,8 @@ type SSEProxy struct {
 	httpClient          *http.Client
 	mu                  sync.RWMutex
 	sessionTargets      map[string]sessionBinding // sessionId -> sessionBinding
+	mcpStreams          map[string]*mcpSSEStream  // sessionId -> active GET /mcp stream
+	mcpStreamSeq        atomic.Uint64
 	contextExtractor    *ContextExtractor
 	secCfg              config.SecurityConfig
 	keyValidator        auth.KeyValidator
@@ -96,6 +111,7 @@ func NewSSEProxyWithCoordinator(
 		targetURL:        targetURL,
 		httpClient:       httpClient,
 		sessionTargets:   make(map[string]sessionBinding),
+		mcpStreams:       make(map[string]*mcpSSEStream),
 		contextExtractor: NewContextExtractor(),
 		secCfg:           sc,
 		coordinator:      coordinator,
@@ -144,8 +160,8 @@ func (s *SSEProxy) Handler() http.Handler {
 	mux.HandleFunc("/sse", s.handleSSE)
 	mux.HandleFunc("/sse/", s.handleSSE)
 	mux.HandleFunc("/message", s.handleMessage)
-	mux.HandleFunc("/mcp", s.handleMessage)
-	mux.HandleFunc("/mcp/", s.handleMessage)
+	mux.HandleFunc("/mcp", s.handleMCP)
+	mux.HandleFunc("/mcp/", s.handleMCP)
 
 	var h http.Handler = mux
 	if s.secCfg.RateLimiting.Enabled == nil || *s.secCfg.RateLimiting.Enabled {
@@ -365,6 +381,27 @@ func (s *SSEProxy) handleAggregatedSSE(w http.ResponseWriter, r *http.Request, a
 	}
 	defer mgr.RemoveBridge(clientSessionID)
 
+	if reqr := s.getCoordinator().ClientRequester(); reqr != nil {
+		reqr.RegisterSender(clientSessionID, func(sendCtx context.Context, payload []byte) error {
+			if bridge.BridgeCtx.Err() != nil {
+				return session.ErrClientSessionClosed
+			}
+			enqTimer := time.NewTimer(2 * time.Second)
+			defer enqTimer.Stop()
+			select {
+			case <-bridge.BridgeCtx.Done():
+				return session.ErrClientSessionClosed
+			case <-sendCtx.Done():
+				return sendCtx.Err()
+			case <-enqTimer.C:
+				return errSSEClientBackpressure
+			case bridge.EventCh <- session.SSEEvent{Event: "message", Data: string(payload)}:
+				return nil
+			}
+		})
+		defer reqr.UnregisterSession(clientSessionID)
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -375,6 +412,292 @@ func (s *SSEProxy) handleAggregatedSSE(w http.ResponseWriter, r *http.Request, a
 	flusher.Flush()
 
 	s.streamBridgeEvents(bridge, w, flusher, clientSessionID)
+}
+
+func (s *SSEProxy) resolveMCPStream(sessionID string) (*mcpSSEStream, bool) {
+	if s == nil || sessionID == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	st, ok := s.mcpStreams[sessionID]
+	s.mu.RUnlock()
+	return st, ok && st != nil
+}
+
+func (s *SSEProxy) handleMCP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		s.handleMessage(w, r)
+	case http.MethodGet, http.MethodHead:
+		s.handleMCPStream(w, r)
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleMCPStream serves optional gateway-local Streamable HTTP GET /mcp SSE streams
+// for bidirectional server->client requests (e.g. MCP 2025-06-18 elicitation/create).
+// Requires an explicit Mcp-Session-Id header, enforces strict tenant ownership, supports
+// reconnect takeover, and emits periodic keepalive comments.
+func (s *SSEProxy) handleMCPStream(w http.ResponseWriter, r *http.Request) {
+	uCtx, err := s.authenticate(r)
+	if err != nil {
+		if errors.Is(err, ErrForbiddenAdminKeyOnIngress) {
+			s.writeForbiddenIngressRole(w, r, err)
+			return
+		}
+		s.writeUnauthorized(w, r)
+		return
+	}
+	if uCtx != nil {
+		r = r.WithContext(context.WithValue(r.Context(), filter.UserContextKey, uCtx))
+	}
+	if err := validateNoLegacyRoutingQuery(r); err != nil {
+		s.writeRoutingError(w, r, err)
+		return
+	}
+
+	clientSessionID, explicitSession, validSession := extractSessionID(r)
+	if !validSession {
+		http.Error(w, "Invalid session identifier", http.StatusBadRequest)
+		return
+	}
+	if !explicitSession || clientSessionID == "" {
+		s.writeRoutingError(w, r, errors.New("MISSING_SESSION_ID: Mcp-Session-Id header is required for GET /mcp SSE stream"))
+		return
+	}
+
+	traceID := extractTraceIDFromHeader(r)
+	userCtx := r.Context()
+	if traceID != "" {
+		userCtx = context.WithValue(userCtx, filter.TraceIDContextKey, traceID)
+	}
+	userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, clientSessionID)
+	r = r.WithContext(userCtx)
+
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil {
+		meta.SessionID = clientSessionID
+		meta.TraceID = traceID
+	}
+
+	keyAgent := ""
+	ownerAPIKeyID := ""
+	if uCtx != nil {
+		ownerAPIKeyID = uCtx.APIKeyID
+		if uCtx.AgentName != "" && uCtx.AgentName != "*" {
+			keyAgent = strings.TrimSpace(uCtx.AgentName)
+		}
+	}
+
+	_, pathAgent, pathToolSource, _ := parseIngressPath(r.URL.Path)
+	if pathAgent != "" && keyAgent != "" && !strings.EqualFold(keyAgent, pathAgent) {
+		s.writeRoutingError(w, r, fmt.Errorf("AGENT_ACCESS_DENIED: API key is scoped to agent '%s', access to '%s' is forbidden", keyAgent, pathAgent))
+		return
+	}
+	agentName := pathAgent
+	if agentName == "" && keyAgent != "" {
+		agentName = keyAgent
+	}
+	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && agentName != "" {
+		meta.AgentName = agentName
+	}
+	if !isSafeControlFree(agentName) || !isSafeControlFree(pathToolSource) {
+		http.Error(w, "Invalid agent identifier", http.StatusBadRequest)
+		return
+	}
+
+	coord := s.getCoordinator()
+	mgr := coord.SessionManager()
+	repo := coord.AgentRepository()
+
+	directBinding, hasDirectSession := s.resolveSessionBinding(clientSessionID)
+	if hasDirectSession {
+		if (agentName != "" && directBinding.agentName != "" && !strings.EqualFold(directBinding.agentName, agentName)) ||
+			(directBinding.ownerAPIKeyID != "" && directBinding.ownerAPIKeyID != ownerAPIKeyID) {
+			s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", clientSessionID))
+			return
+		}
+	}
+
+	if mgr != nil {
+		if br, ok := mgr.PeekBridge(clientSessionID); ok && br != nil {
+			if (br.OwnerAPIKeyID != "" && br.OwnerAPIKeyID != ownerAPIKeyID) ||
+				(agentName != "" && br.AgentName != "" && !strings.EqualFold(br.AgentName, agentName)) {
+				s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", clientSessionID))
+				return
+			}
+			br.Touch()
+		}
+	}
+
+	if prev, hasPrev := s.resolveMCPStream(clientSessionID); hasPrev {
+		if (prev.ownerAPIKeyID != "" && prev.ownerAPIKeyID != ownerAPIKeyID) ||
+			(agentName != "" && prev.agentName != "" && !strings.EqualFold(prev.agentName, agentName)) {
+			s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", clientSessionID))
+			return
+		}
+	}
+
+	if cs := coord.ClientStore(); cs != nil {
+		if _, _, foundAny := cs.LookupBySessionID(r.Context(), clientSessionID); foundAny {
+			if _, _, okOwned := cs.Get(r.Context(), clientSessionID, agentName, ownerAPIKeyID); !okOwned {
+				s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", clientSessionID))
+				return
+			}
+		}
+	}
+
+	if agentName == "" && repo != nil {
+		hasBridge := false
+		if mgr != nil {
+			if br, ok := mgr.PeekBridge(clientSessionID); ok && br != nil {
+				hasBridge = true
+			}
+		}
+		_, hasStream := s.resolveMCPStream(clientSessionID)
+		if !hasDirectSession && !hasBridge && !hasStream {
+			s.writeRoutingError(w, r, fmt.Errorf("PROFILE_REQUIRED: wildcard API key requires an explicit profile in URL path: '/sse/{profile}' or '/mcp/{profile}'"))
+			return
+		}
+	}
+
+	if repo != nil && agentName != "" {
+		agentCfg, rErr := repo.GetAgentConfig(agentName)
+		if rErr != nil {
+			s.writeRoutingError(w, r, rErr)
+			return
+		}
+		if agentCfg != nil {
+			if agentCfg.IsDirect() {
+				if pathToolSource == "" && !(pathAgent == "" && hasDirectSession) {
+					s.writeRoutingError(w, r, fmt.Errorf("ROUTING_VIOLATION_DIRECT: Agent '%s' is configured in DIRECT mode. Please specify target MCP in path: '/mcp/%s/{mcp_name}'", agentName, agentName))
+					return
+				}
+				if pathToolSource != "" && agentCfg.FindProtocol(pathToolSource) == nil {
+					s.writeRoutingError(w, r, agent.NewProtocolNotFoundError(agentName, pathToolSource))
+					return
+				}
+			} else if pathToolSource != "" {
+				s.writeRoutingError(w, r, agent.NewRoutingModeViolationError(agentName, "AGGREGATED", fmt.Sprintf("Access using single path: '/mcp/%s'", agentName)))
+				return
+			}
+		}
+	}
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("Mcp-Session-Id", clientSessionID)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	stream := &mcpSSEStream{
+		id:            s.mcpStreamSeq.Add(1),
+		ownerAPIKeyID: ownerAPIKeyID,
+		agentName:     agentName,
+		cancel:        streamCancel,
+		eventCh:       make(chan session.SSEEvent, 64),
+	}
+
+	reqr := coord.ClientRequester()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		streamCancel()
+		http.Error(w, "Server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if s.mcpStreams == nil {
+		s.mcpStreams = make(map[string]*mcpSSEStream)
+	}
+	if prev := s.mcpStreams[clientSessionID]; prev != nil {
+		if (prev.ownerAPIKeyID != "" && prev.ownerAPIKeyID != ownerAPIKeyID) ||
+			(agentName != "" && prev.agentName != "" && !strings.EqualFold(prev.agentName, agentName)) {
+			s.mu.Unlock()
+			streamCancel()
+			s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", clientSessionID))
+			return
+		}
+		prev.cancel()
+	}
+	s.mcpStreams[clientSessionID] = stream
+	// Register sender BEFORE releasing s.mu so an evicted predecessor's defer
+	// never unregisters the replacement stream's sender.
+	if reqr != nil {
+		reqr.RegisterSender(clientSessionID, func(sendCtx context.Context, payload []byte) error {
+			if streamCtx.Err() != nil {
+				return session.ErrClientSessionClosed
+			}
+			enqTimer := time.NewTimer(2 * time.Second)
+			defer enqTimer.Stop()
+			select {
+			case <-streamCtx.Done():
+				return session.ErrClientSessionClosed
+			case <-sendCtx.Done():
+				return sendCtx.Err()
+			case <-enqTimer.C:
+				return errSSEClientBackpressure
+			case stream.eventCh <- session.SSEEvent{Event: "message", Data: string(payload)}:
+				return nil
+			}
+		})
+	}
+	s.mu.Unlock()
+
+	defer func() {
+		streamCancel()
+		s.mu.Lock()
+		isCurrent := s.mcpStreams[clientSessionID] == stream
+		if isCurrent {
+			delete(s.mcpStreams, clientSessionID)
+		}
+		s.mu.Unlock()
+		if isCurrent && reqr != nil {
+			reqr.UnregisterSession(clientSessionID)
+		}
+	}()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("Mcp-Session-Id", clientSessionID)
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	lifeCtx := s.lifecycleCtx()
+	keepalive := time.NewTicker(mcpStreamKeepaliveInterval)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-streamCtx.Done():
+			return
+		case <-lifeCtx.Done():
+			return
+		case ev := <-stream.eventCh:
+			if _, wErr := fmt.Fprint(w, session.FormatSSEFrame(ev.Event, ev.Data)); wErr != nil {
+				return
+			}
+			flusher.Flush()
+		case <-keepalive.C:
+			if _, wErr := fmt.Fprint(w, ": keepalive\n\n"); wErr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
@@ -411,7 +734,7 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, _, _, parseErr := mcp.ParseMessage(body)
+	req, resp, isRequest, parseErr := mcp.ParseMessage(body)
 	if parseErr != nil {
 		s.writeParseError(w, parseErr)
 		return
@@ -556,6 +879,41 @@ func (s *SSEProxy) handleMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if meta := middleware.GetRequestLogMeta(r.Context()); meta != nil && meta.AgentName == "" && directBinding.agentName != "" {
 		meta.AgentName = directBinding.agentName
+	}
+
+	// Intercept inbound client responses to server-initiated requests (e.g. elicitation/create)
+	// strictly AFTER auth and session ownership verification and BEFORE GetOrCreateBridgeWithOwner
+	// so crafted/late srv_* responses can never spawn bridges or cross tenant boundaries.
+	if !isRequest && resp != nil {
+		if _, isSrv := session.IsServerRequestID(resp.ID); isSrv {
+			ownedActive := hasDirectSession
+			if mcpStream, hasMCPStream := s.resolveMCPStream(statefulSessionID); hasMCPStream {
+				if (mcpStream.ownerAPIKeyID != "" && mcpStream.ownerAPIKeyID != ownerAPIKeyID) ||
+					(agentName != "" && mcpStream.agentName != "" && !strings.EqualFold(mcpStream.agentName, agentName)) {
+					s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", statefulSessionID))
+					return
+				}
+				ownedActive = true
+			}
+			if mgr != nil && statefulSessionID != "" {
+				if br, ok := mgr.PeekBridge(statefulSessionID); ok && br != nil {
+					if (br.OwnerAPIKeyID != "" && br.OwnerAPIKeyID != ownerAPIKeyID) ||
+						(agentName != "" && br.AgentName != "" && !strings.EqualFold(br.AgentName, agentName)) {
+						s.writeRoutingError(w, r, fmt.Errorf("SESSION_ACCESS_DENIED: session '%s' belongs to another profile or API key", statefulSessionID))
+						return
+					}
+					br.Touch()
+					ownedActive = true
+				}
+			}
+			if ownedActive {
+				if reqr := coord.ClientRequester(); reqr != nil && statefulSessionID != "" {
+					_ = reqr.HandleResponse(statefulSessionID, resp)
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 	}
 
 	execSessionID := statefulSessionID

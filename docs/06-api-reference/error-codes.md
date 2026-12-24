@@ -36,6 +36,7 @@ The codes below are the constants defined in `pkg/mcp/protocol.go`. The detail p
 | **`-32002`** | `ErrSchemaValidation` | Tool arguments violate the tool's JSON Schema | [Schema Validation](/docs/wire/03-security-filters/schema-validation/) |
 | **`-32003`** | `ErrPolicyDenied` | Policy authorization denied | Policy hook |
 | **`-32004`** | `ErrDLPViolation` | Sensitive data pattern or guard rule blocked the call | [DLP](/docs/wire/03-security-filters/dlp/), [Guard](/docs/wire/03-security-filters/prompt-guard/) |
+| **`-32005`** | `ErrHITLApprovalRequired` | Execution paused pending deferred human approval (`PENDING` verdict); retry identically after approval to consume single-use grant | [HITL](/docs/wire/03-security-filters/hitl/), [DLP](/docs/wire/03-security-filters/dlp/), [Guard](/docs/wire/03-security-filters/prompt-guard/) |
 | **`-32006`** | `ErrIndirectInjection` | Indirect prompt injection detected in a tool response | [Guard](/docs/wire/03-security-filters/prompt-guard/) (response path) |
 | **`-32007`** | `ErrToolSchemaDrift` | Defined for tool schema poisoning. The Schema Validation filter currently logs drift and does not return this code. | Reserved |
 | **`-32008`** | `ErrLoopDetected` | Same tool called with identical arguments more than `max_repeat` times inside the window | [Loop Protection](/docs/wire/03-security-filters/loop-protection/) |

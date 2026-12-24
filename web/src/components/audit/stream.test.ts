@@ -298,7 +298,7 @@ describe('streamLogic DESC chronology & zero-jump merging', () => {
     )
   })
 
-  it('computes fallback summary ignoring PENDING counts and invalid latencies while preserving totalCount', () => {
+  it('computes fallback summary counting PENDING separately and ignoring invalid latencies while preserving totalCount', () => {
     const list = [
       normalizeAuditEvent({ id: '1', decision: 'ALLOWED', latency_ms: 10 }),
       normalizeAuditEvent({ id: '2', decision: 'MASKED', latency_ms: 20 }),
@@ -313,8 +313,15 @@ describe('streamLogic DESC chronology & zero-jump merging', () => {
       masked: 1,
       audit: 1,
       blocked: 1,
+      pending: 1,
       avg_latency_ms: 20,
     })
+
+    const pendingOnly = filterEventsClientSide(list, 'PENDING', '', '')
+    assert.deepEqual(
+      pendingOnly.map((e) => e.id),
+      ['5']
+    )
   })
 })
 

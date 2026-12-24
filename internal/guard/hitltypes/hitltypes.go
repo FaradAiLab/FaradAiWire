@@ -9,6 +9,15 @@ import (
 	"time"
 )
 
+// Canonical HITL Provenance channel identifiers (ADR-0067).
+const (
+	ChannelMCPElicitation  = "mcp_elicitation"
+	ChannelWebWS           = "web_ws"
+	ChannelWebRestDeferred = "web_rest_deferred"
+	ChannelWebhook         = "webhook"
+	ChannelHeadless        = "headless"
+)
+
 var (
 	// ErrHITLDenied indicates human-in-the-loop approval was denied by an operator.
 	ErrHITLDenied = errors.New("human-in-the-loop approval denied")
@@ -17,8 +26,53 @@ var (
 	ErrHITLTimeout = errors.New("human-in-the-loop approval timed out without operator interaction")
 
 	// ErrHeadlessFailClosed indicates approval failed-closed because no interactive channels are attached.
-	ErrHeadlessFailClosed = errors.New("human-in-the-loop approval denied: headless environment with neither TTY nor Web Console attached")
+	ErrHeadlessFailClosed = errors.New("human-in-the-loop approval denied: headless environment with no Web Console attached")
+
+	// ErrHITLApprovalRequired indicates execution is deferred until an operator approves the request.
+	ErrHITLApprovalRequired = errors.New("human-in-the-loop approval required")
 )
+
+// DeferredApprovalError represents a non-blocking HITL challenge returned as JSON-RPC -32005.
+type DeferredApprovalError struct {
+	ApprovalID  string
+	ToolName    string
+	ExpiresAt   time.Time
+	ApprovalURL string
+}
+
+// Error returns a clear LLM-facing retry instruction without leaking internal details.
+func (e *DeferredApprovalError) Error() string {
+	if e == nil {
+		return ErrHITLApprovalRequired.Error()
+	}
+	expires := e.ExpiresAt.UTC().Format(time.RFC3339)
+	msg := fmt.Sprintf("Human approval required for tool '%s' (approval_id: %s, expires_at: %s).", e.ToolName, e.ApprovalID, expires)
+	if e.ApprovalURL != "" {
+		msg += fmt.Sprintf(" Ask the user to approve this action at %s,", e.ApprovalURL)
+	} else {
+		msg += " Ask the user to approve this action in the FaradAiWire Admin Console,"
+	}
+	msg += " then retry the exact same tool call with identical arguments. Do not try alternative tools to bypass this check."
+	return msg
+}
+
+// Unwrap allows errors.Is(err, ErrHITLApprovalRequired) matching.
+func (e *DeferredApprovalError) Unwrap() error {
+	return ErrHITLApprovalRequired
+}
+
+// RPCData formats the structured JSON-RPC error data payload for code -32005.
+func (e *DeferredApprovalError) RPCData() map[string]interface{} {
+	data := map[string]interface{}{
+		"approval_id": e.ApprovalID,
+		"status":      "pending",
+		"expires_at":  e.ExpiresAt.UTC().Format(time.RFC3339),
+	}
+	if e.ApprovalURL != "" {
+		data["approval_url"] = e.ApprovalURL
+	}
+	return data
+}
 
 // OuterDeadlineBuffer pads caller context timeouts so HITLDispatcher's internal timer
 // expires first on genuine operator timeouts while retaining a bounded safety deadline.
@@ -37,6 +91,8 @@ func FormatTimeoutError(timeout time.Duration) string {
 type HITLRequest struct {
 	CallID          string                 `json:"call_id"`
 	SessionID       string                 `json:"session_id,omitempty"`
+	AgentName       string                 `json:"agent_name,omitempty"`
+	OwnerAPIKeyID   string                 `json:"-"`
 	ClientName      string                 `json:"client_name,omitempty"`
 	ToolName        string                 `json:"tool_name"`
 	Arguments       map[string]interface{} `json:"arguments"`

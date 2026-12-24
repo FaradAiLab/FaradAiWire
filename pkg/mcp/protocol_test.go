@@ -181,3 +181,79 @@ func TestExtractClientInfo(t *testing.T) {
 		t.Fatalf("nil Request.ExtractClientInfo() = (%q, %q), want empty", gotName, gotVer)
 	}
 }
+
+func TestExtractClientCapabilities_And_NegotiateProtocolVersion(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantVer  string
+		wantElic bool
+		wantNeg  string
+	}{
+		{
+			name:     "2025-06-18 with elicitation object",
+			raw:      `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}}}}`,
+			wantVer:  "2025-06-18",
+			wantElic: true,
+			wantNeg:  "2025-06-18",
+		},
+		{
+			name:     "newer date negotiates 2025-06-18",
+			raw:      `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2026-01-15","capabilities":{"elicitation":{"form":{}}}}}`,
+			wantVer:  "2026-01-15",
+			wantElic: true,
+			wantNeg:  "2025-06-18",
+		},
+		{
+			name:     "2024-11-05 without elicitation",
+			raw:      `{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}`,
+			wantVer:  "2024-11-05",
+			wantElic: false,
+			wantNeg:  "2024-11-05",
+		},
+		{
+			name:     "2024-11-05 with elicitation object rejected by version gate",
+			raw:      `{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{"elicitation":{}}}}`,
+			wantVer:  "2024-11-05",
+			wantElic: false,
+			wantNeg:  "2024-11-05",
+		},
+		{
+			name:     "elicitation null or boolean rejected",
+			raw:      `{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":true}}}`,
+			wantVer:  "2025-06-18",
+			wantElic: false,
+			wantNeg:  "2025-06-18",
+		},
+		{
+			name:     "non-initialize ignored",
+			raw:      `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}}}}`,
+			wantVer:  "",
+			wantElic: false,
+			wantNeg:  "2024-11-05",
+		},
+		{
+			name:     "notification initialize ignored",
+			raw:      `{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}}}}`,
+			wantVer:  "",
+			wantElic: false,
+			wantNeg:  "2024-11-05",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _, isReq, err := mcp.ParseMessage([]byte(tc.raw))
+			if err != nil || !isReq {
+				t.Fatalf("ParseMessage failed: %v", err)
+			}
+			gotVer, gotElic := req.ExtractClientCapabilities()
+			if gotVer != tc.wantVer || gotElic != tc.wantElic {
+				t.Fatalf("ExtractClientCapabilities() = (%q, %v), want (%q, %v)", gotVer, gotElic, tc.wantVer, tc.wantElic)
+			}
+			if gotNeg := mcp.NegotiateProtocolVersion(gotVer); gotNeg != tc.wantNeg {
+				t.Fatalf("NegotiateProtocolVersion(%q) = %q, want %q", gotVer, gotNeg, tc.wantNeg)
+			}
+		})
+	}
+}

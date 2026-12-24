@@ -1,66 +1,63 @@
 ---
 title: "Human-In-The-Loop (HITL) Interceptor"
-description: "Halt destructive or irreversible tool executions for real-time interactive confirmation via CLI or Webhook."
+description: "Zero-OS three-tier human approval via MCP Elicitation, Web Console WebSocket, Deferred Approval grants (-32005), or Webhook."
 ---
 
 # Human-In-The-Loop (HITL) Interceptor
 
 ## What it does
 
-Autonomous agents can call tools that are destructive or irreversible (dropping records, sending email, moving money). The `hitl` filter pauses a `tools/call` request for any tool listed in `destructive_tools` and waits for a human decision before the call is forwarded upstream. It fails closed: a denial, a timeout, or the absence of any operator channel all reject the call.
+Autonomous agents can call tools that are destructive or irreversible (dropping records, sending email, moving money). The `hitl` filter pauses a `tools/call` request for any tool listed in `destructive_tools` and obtains a human decision before forwarding upstream — with **zero operating-system notification or terminal-device dependencies**. It works identically across macOS, Windows, Linux, Docker, SSH, and CI.
 
-## How it works
+## How it works (Zero-OS Three-Tier Routing)
 
 1. The filter only acts on `tools/call` requests. Every other method passes through untouched.
-2. The tool name is lower-cased and trimmed, then matched against `destructive_tools`. A match is either exact, or on the part after the first `__` for aggregated names (`<protoSlug>__<tool>`). Matching is by exact name only, with no wildcards or regex.
-3. If an upstream filter already recorded human approval for this request (for example DLP or Guard escalation), HITL does not prompt a second time.
-4. Otherwise the approval channel is chosen:
-   - `approval_mode: "webhook"` (case-insensitive): POST to `webhook_url`.
-   - Any other value, with the gateway's dual-channel dispatcher attached (normal daemon operation): terminal and Admin Web Console are asked at the same time. The first answer wins and the other channel is dismissed.
-   - Otherwise, a standalone terminal prompt (`y/N`), using `/dev/tty` on Unix/macOS, `CONIN$`/`CONOUT$` on Windows, or an interactive stdin/stdout.
-5. On approval the request is forwarded. On denial, timeout or channel failure an error response is returned.
+2. The tool name is lower-cased and trimmed, then matched against `destructive_tools` (exact match or after the first `__` for aggregated names).
+3. If an upstream filter already recorded human approval for this request (Human Supremacy Principle), HITL does not prompt a second time.
+4. If `approval_mode` is `"webhook"` (case-insensitive), FaradAiWire sends a synchronous POST to `webhook_url`.
+5. Otherwise (`approval_mode: "tiered"`, default; `"cli"` accepted as a backward-compatible alias), the dispatcher evaluates:
+   - **Pre-escalation grant/denial check:** Looks up `(session_id, agent_name, tool_name, SHA256(canonical_args))` in DuckDB `hitl_approvals` (hot-cached in memory). An unexpired `approved` grant is consumed atomically (single-use) with provenance `web_rest_deferred`. An unexpired `denied` decision returns `-32000`.
+   - **Tier 1 — MCP Elicitation (`elicitation/create`, Form Mode):** Sent inline over MCP `2025-06-18` when the client declared `capabilities.elicitation` and the Security Profile does not set `require_out_of_band_approval: true`. `accept` + `confirm: true` approves (`mcp_elicitation`); `decline`/`cancel`/`confirm: false` denies (`-32000`); transport error falls through to Tier 2/3; timeout escalates directly to Tier 3 (`-32005`).
+   - **Tier 2 — Web Console WebSocket (`/ws`, `HITLModal`):** Live blocking approval modal when an authenticated Admin Console WS client is connected (`web_ws` / `web_rest`). Timeout escalates to Tier 3 (`-32005`) when Admin is enabled.
+   - **Tier 3 — Deferred Approval (`-32005`, `PENDING` verdict):** Non-blocking challenge returning `approval_id` (`apr_<24-hex>`), `status: "pending"`, `expires_at` (5-minute default TTL), and a safe `approval_url` (emitted only for explicit `admin_public_url` or loopback hosts). Operators approve via the existing Admin Console / REST endpoints on `:19415` (zero extra ports), and the agent's identical retry consumes the grant once.
+   - **Headless fail-closed:** Fails closed immediately with `ErrHeadlessFailClosed` **only** when `AdminDisabled: true` and no live channel exists.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Agent as AI Agent
-    participant PEP as FaradAiWire (hitl filter)
-    participant CLI as Terminal
-    participant Admin as Admin API / Web Console
-    participant Hook as Webhook service
+    participant Agent as AI Agent / IDE
+    participant PEP as FaradAiWire (HITL Dispatcher)
+    participant DB as DuckDB hitl_approvals
+    participant WS as Admin Console /ws & REST
     participant Tool as Upstream MCP tool
 
     Agent->>PEP: tools/call delete_record
-    Note over PEP: Tool is in destructive_tools, pause request
-    alt approval_mode = webhook
-        PEP->>Hook: POST {tool_name, arguments, user_id}
-        Hook-->>PEP: 200 {"approved": true|false}
-    else dual-channel dispatcher (cli mode)
-        par Terminal
-            PEP->>CLI: Approve execution? (y/N)
-        and Web Console
-            PEP->>Admin: HITL_APPROVAL_REQUIRED (WebSocket)
-        end
-        Note over CLI,Admin: First response wins. Resolution via CLI, WebSocket HITL_RESPOND, or POST /admin/guards/hitl/respond
-    end
-    alt Approved
-        PEP->>Tool: forward tools/call
-        Tool-->>Agent: result
-    else Denied, timed out, or no channel
-        PEP-->>Agent: JSON-RPC error -32000
+    PEP->>DB: Check single-use grant / denial
+    alt Approved grant exists
+        DB-->>PEP: Atomic approved -> consumed
+        PEP->>Tool: Forward tools/call
+    else Tier 1 (MCP 2025-06-18 elicitation capable & !require_out_of_band_approval)
+        PEP->>Agent: elicitation/create (Form Mode, masked preview <= 200 chars)
+        Agent-->>PEP: accept(confirm: true) / decline
+    else Tier 2 (Authenticated /ws client connected)
+        PEP->>WS: HITL_APPROVAL_REQUIRED
+        WS-->>PEP: HITL_RESPOND / POST /admin/guards/hitl/respond
+    else Tier 3 (Headless with Admin enabled, or Tier 1/2 timeout)
+        PEP->>DB: GetOrCreatePending (5m TTL)
+        PEP-->>Agent: JSON-RPC -32005 {approval_id, status: "pending", expires_at, approval_url?}
     end
 ```
 
-### Resolution channels
+### Canonical Resolution Channels (Provenance)
 
-| Channel | How it resolves |
-| --- | --- |
-| Terminal | Answer to `Approve execution? (y/N)`. Anything other than an affirmative answer is a rejection. |
-| Web Console | WebSocket message `{"type":"HITL_RESPOND","call_id":"...","approved":true}`. Pending requests are replayed to newly connected clients. |
-| Admin REST | `POST /admin/guards/hitl/respond` with `{"call_id":"...","approved":true\|false}`. Returns 404 if the request is unknown or already resolved. `GET /admin/guards/hitl/pending` lists unresolved requests. |
-| Webhook | The webhook's HTTP response body. See below. |
+| Channel | Value | How it resolves |
+| --- | --- | --- |
+| Tier 1 Elicitation | `mcp_elicitation` | Inline Form-Mode `elicitation/create` inside supporting IDEs (MCP `2025-06-18`). |
+| Tier 2 WebSocket | `web_ws` | Live `HITLModal` decision over `/ws`. |
+| Tier 3 Deferred REST | `web_rest_deferred` | `POST /admin/guards/hitl/respond` with `{"approval_id":"apr_...","approved":true\|false}` (mints single-use grant). |
+| Webhook | `webhook` | Synchronous HTTP `200 {"approved": true}` response from `webhook_url`. |
 
-Resolution is atomic: only the first answer is applied, and later ones get `not found or already resolved`.
+`GET /admin/guards/hitl/pending` returns both `live` and `deferred` unresolved requests with `kind: "live" | "deferred"`. `POST /admin/guards/hitl/respond` accepts `call_id` (live) or `approval_id` (deferred) and returns `404` when missing or `409` when already resolved/expired.
 
 ### Webhook contract (as implemented)
 
@@ -74,19 +71,13 @@ FaradAiWire sends a synchronous `POST` with `Content-Type: application/json`:
 }
 ```
 
-The request is held open until the receiver answers. The response must be HTTP `200` with a JSON body such as `{"approved": true}` (body read is capped at 1 MiB). Any non-200 status, undecodable body, network error or timeout means rejection. There is no asynchronous callback URL, token or `request_id` in the payload: the decision is the HTTP response itself. `webhook_url` supports environment variable expansion (`$VAR`), and the URL is validated against the SSRF protection settings (`security.ssrf_protection`) before dispatch.
-
-## Pipeline order and scope
-
-- Order constant: `OrderHITL = 70` in `pkg/filter/filter.go`. It runs after rate limiting (10), loop protection (15), schema validation (30), DLP (50) and Guard (55), so only requests that survived those checks reach a human.
-- Request path only. `ExecuteResponse` and `FilterResponse` are pass-throughs.
-- The filter is built only when `filters.hitl.enabled` is true. It can also be toggled at runtime from the Admin Web Console; the toggle is stored as a sparse overlay in DuckDB `system_settings` and `config.yaml` is not rewritten.
+The response must be HTTP `200` with `{"approved": true}` (body capped at 1 MiB). `webhook_url` supports environment variable expansion (`$VAR`) and is validated against `security.ssrf_protection`.
 
 ## Configuration
 
-All values below are configurable in `config.yaml` under `filters.hitl`. None are hard-coded limits of the product.
-
 ```yaml
+admin_public_url: "" # Optional operator-facing base URL used in safe approval_url hints
+
 filters:
   hitl:
     enabled: true
@@ -94,68 +85,34 @@ filters:
       - "write_to_db"
       - "delete_record"
       - "send_email"
-    approval_mode: "cli"      # "cli" or "webhook"
+    approval_mode: "tiered"   # "tiered" (default; "cli" accepted as alias) or "webhook"
     webhook_url: ""           # required when approval_mode is "webhook"
     timeout_seconds: 60
 ```
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `enabled` | `true` in the generated default config (`EnsureDefaultRuntimeConfig`); `false` if the key is omitted from your file (Go zero value) | Disabled means the filter is not built at all. |
-| `destructive_tools` | `write_to_db`, `delete_record`, `send_email` in the generated config; empty if omitted | Exact tool names, case-insensitive. An empty list means nothing is ever paused. The Admin toggle fills in these three names if enabling with an empty list. |
-| `approval_mode` | `cli` in the generated config | `webhook` selects webhook mode. Any other string behaves like `cli`. |
-| `webhook_url` | empty | Used only in webhook mode. Empty in webhook mode rejects every destructive call. |
-| `timeout_seconds` | `60` in the generated config (and code fallback when `<= 0`) | Baseline wait budget for CLI/Web Console and webhook approval. Dynamically overridable at runtime via `guard.hitl_timeout_sec` (`10`–`600` seconds). |
+| `enabled` | `true` in generated config | Disabled means the filter is not built at all. |
+| `destructive_tools` | `write_to_db`, `delete_record`, `send_email` | Exact tool names, case-insensitive. |
+| `approval_mode` | `tiered` | `"cli"` is accepted as a backward-compatible alias for `"tiered"`. `"webhook"` selects synchronous webhook mode. |
+| `webhook_url` | empty | Used only in webhook mode. |
+| `timeout_seconds` | `60` | Baseline wait budget for Tier 1/2 and webhook mode; overridable live via `guard.hitl_timeout_sec` (`10`–`600`s). |
+| `admin_public_url` | empty | Top-level optional `http://` / `https://` URL (no credentials). When unset, `approval_url` is emitted only for loopback hosts. |
 
-Per-agent overrides: the `hitl` filter itself has no per-agent settings. Per-agent, per-tool governance exists in the Guard filter (`tool_governance` modes `autonomous`, `guarded_block`, `guarded_hitl`, `strict_always_hitl`), which uses the same dual-channel dispatcher. See the Guard page for details.
+Per-agent Separation of Duties: set `"require_out_of_band_approval": true` in a Security Profile's `config.json` to skip Tier 1 inline IDE elicitation and require out-of-band approval via Tier 2/3.
 
-## Error response
+## Error responses
 
-Denial, timeout and channel failures are all returned as JSON-RPC error code `-32000` (`ErrHITLDenied` in `pkg/mcp/protocol.go`):
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": "req-9812",
-  "error": {
-    "code": -32000,
-    "message": "Action denied: Destructive tool 'delete_record' was rejected by safety operator"
-  }
-}
-```
-
-Message variants:
-
-| Cause | Message |
-| --- | --- |
-| Operator denied | `Action denied: Destructive tool '<name>' was rejected by safety operator` |
-| Timeout | `Human-in-the-loop approval failed: human-in-the-loop approval timed out without operator interaction (after Ns)` |
-| Headless, no console or Web Console client | `Human-in-the-loop approval failed: human-in-the-loop approval denied: headless environment with neither TTY nor Web Console attached` |
-| Webhook mode without URL | `Human-in-the-loop approval failed: webhook mode configured without webhook URL` |
-| Webhook failure | `Human-in-the-loop approval failed: webhook ...` (non-200 status, SSRF block, decode error, timeout) |
-| Malformed `tools/call` params | `-32602` (invalid params), not `-32000` |
-
-## Limits and known caveats
-
-- **Dynamic timeout propagation (`guard.hitl_timeout_sec`).** Both dual-channel dispatcher waits (CLI, Web Console, macOS notification) and webhook POST waits honor the live `guard.hitl_timeout_sec` operational setting (falling back to `filters.hitl.timeout_seconds`, then `60s`), wrapping the outer request context with a 15s teardown grace buffer and mapping webhook HTTP timeouts to `-32000` (`ErrHITLDenied`).
-- **Four-channel resolution provenance.** Operator decisions record which channel resolved the prompt (`cli`, `web_console`, `desktop_notification`, `webhook`) alongside `approved_by` identity metadata in the audit trail.
-- **Headless fail-closed.** With no terminal and no connected Web Console client, destructive calls are rejected immediately in cli mode. Headless daemons should use `approval_mode: "webhook"`.
-- **Webhook mode bypasses the dual-channel dispatcher.** Web Console and Admin REST cannot resolve webhook-mode requests.
-- **Webhook is synchronous and unauthenticated by FaradAiWire.** No signature or token header is added to the request.
-- **Name-based matching only.** Arguments are not inspected. A destructive operation behind a tool not in the list is not paused, and renamed tools must be added manually.
-- **Approvals are per call.** There is no "remember this approval" or batch approval.
-- **Terminal prompts are serialized** by the dispatcher (one at a time), while the Web Console can show several.
-- **Pending requests are in memory only.** A gateway restart drops them, and the waiting calls fail.
-- **Webhook payload has no `request_id` or `callback_url`,** and the CLI prompt is the plain-text form shown in the code, not a boxed layout.
+- **`-32005` (`ErrHITLApprovalRequired`):** Non-blocking deferred challenge logged as canonical verdict `PENDING` (never `BLOCKED`, never triggers `SECURITY_ALERT` toasts). Includes `data: { approval_id, status: "pending", expires_at, approval_url? }`.
+- **`-32000` (`ErrHITLDenied`):** Returned when an operator denies the call, when a webhook fails, or when `AdminDisabled: true` with no live channel (`ErrHeadlessFailClosed`).
+- **`-32602`:** Malformed `tools/call` parameters.
 
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
 | --- | --- |
-| Every destructive call is rejected instantly | Headless environment. Attach a terminal or open the Web Console, or switch to `approval_mode: "webhook"`. Look for the log line `HITL escalation in headless environment`. |
-| Tool is never paused | It is not in `destructive_tools` (exact name), the filter is disabled, or an upstream filter already marked the request as human-approved. |
-| Approval prompt times out early | Check both `guard.hitl_timeout_sec` in [Runtime Settings](/docs/wire/04-configuration/runtime-settings/) and `filters.hitl.timeout_seconds` in `config.yaml` (live setting takes precedence). |
-| Webhook mode always denies | Check `webhook_url` is set, the endpoint returns HTTP 200 with `{"approved": true}`, and the host is permitted by `security.ssrf_protection` (look for `Webhook URL rejected by SSRF guardrails`). |
-| `POST /admin/guards/hitl/respond` returns 404 | The `call_id` is unknown, already resolved, or timed out. Use `GET /admin/guards/hitl/pending`. |
-| Filter toggled in the console but `config.yaml` unchanged | Expected. Overrides live in DuckDB `system_settings`; use "Reset to Default" to return to the YAML value. |
-| Windows terminal never prompts | The console is opened via `CONIN$`/`CONOUT$`. Services without an attached console fall into the headless path. |
+| Agent receives `-32005` immediately | Unattended/headless session (no elicitation channel and no `/ws` client) or Tier 1/2 timed out. Approve the `approval_id` in the Web Console (`#audit` / `HITLModal`) or via `POST /admin/guards/hitl/respond`, then retry the exact same tool call within 5 minutes. |
+| `approval_url` missing from `-32005` | Admin server is bound to a non-loopback address (`0.0.0.0`, container IP) without `admin_public_url`. Set `admin_public_url` to your operator-facing URL if you want clickable links. |
+| `POST /admin/guards/hitl/respond` returns `404` / `409` | `404` means unknown ID; `409` means deferred request is already resolved or expired. Check `GET /admin/guards/hitl/pending`. |
+| Tier 1 elicitation skipped | Client did not advertise `capabilities.elicitation` under MCP `2025-06-18`, or profile has `require_out_of_band_approval: true`. |
+| Webhook mode always denies | Check `webhook_url` is set, returns HTTP `200 {"approved": true}`, and passes `security.ssrf_protection`. |

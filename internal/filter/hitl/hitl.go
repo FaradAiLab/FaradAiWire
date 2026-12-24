@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/FaradAiLab/FaradAiWire/internal/console"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -37,13 +36,11 @@ type HITLApprover = hitltypes.HITLApprover
 type HITLFilter struct {
 	enabled          bool
 	destructiveTools map[string]bool
-	approvalMode     string // "cli" or "webhook"
+	approvalMode     string // "tiered" (default; "cli" alias) or "webhook"
 	webhookURL       string
 	timeout          time.Duration
 	httpClient       *http.Client
 	ssrfOpts         transport.SafeTransportOptions
-	cliIn            io.Reader
-	cliOut           io.Writer
 	hitlDispatcher   HITLApprover
 	settingsCache    *settings.Cache
 	onResolved       func(hitltypes.HITLResolutionInfo)
@@ -68,13 +65,18 @@ func NewHITLFilterWithSSRF(enabled bool, destructiveTools []string, approvalMode
 		timeoutSeconds = 60 // 60 seconds default aligned with guard.hitl_timeout_sec
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(approvalMode))
+	if mode == "" || mode == "cli" {
+		mode = "tiered"
+	}
+
 	timeout := time.Duration(timeoutSeconds) * time.Second
 	client := transport.NewSafeStreamingHTTPClient(ssrfOpts, 10*time.Second)
 
 	return &HITLFilter{
 		enabled:          enabled,
 		destructiveTools: toolsMap,
-		approvalMode:     approvalMode,
+		approvalMode:     mode,
 		webhookURL:       webhookURL,
 		timeout:          timeout,
 		httpClient:       client,
@@ -82,15 +84,7 @@ func NewHITLFilterWithSSRF(enabled bool, destructiveTools []string, approvalMode
 	}
 }
 
-// SetCLIReaderWriter allows overriding CLI input/output (e.g. for unit testing).
-func (h *HITLFilter) SetCLIReaderWriter(in io.Reader, out io.Writer) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.cliIn = in
-	h.cliOut = out
-}
-
-// SetHITLDispatcher thread-safely binds the dual-channel HITL dispatcher to the filter.
+// SetHITLDispatcher thread-safely binds the HITL dispatcher to the filter.
 func (h *HITLFilter) SetHITLDispatcher(dispatcher HITLApprover) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -220,7 +214,6 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 
 	h.mu.RLock()
 	dispatcher := h.hitlDispatcher
-	hasCustomCLI := h.cliIn != nil
 	h.mu.RUnlock()
 
 	if strings.EqualFold(h.approvalMode, "webhook") {
@@ -252,18 +245,21 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 			Outcome:         outcome,
 			DecisionEngine:  "hitl_filter",
 		})
-	} else if dispatcher != nil && !hasCustomCLI {
-		argsMap := make(map[string]interface{})
-		if len(callParams.Arguments) > 0 {
-			if uErr := json.Unmarshal(callParams.Arguments, &argsMap); uErr != nil {
-				argsMap["raw"] = string(callParams.Arguments)
-			}
-		}
+	} else if dispatcher != nil {
+		argsMap, _ := hitltypes.DecodeToolCallArguments(callParams.Arguments)
 		waitCtx, cancel := context.WithTimeout(ctx, h.getTimeout()+hitltypes.OuterDeadlineBuffer)
 		defer cancel()
 
+		ownerAPIKeyID := ""
+		if uVal := ctx.Value(types.UserContextKey); uVal != nil {
+			if u, ok := uVal.(*types.UserContext); ok && u != nil {
+				ownerAPIKeyID = u.APIKeyID
+			}
+		}
 		hitlReq := &hitltypes.HITLRequest{
 			SessionID:      types.GetSessionID(ctx),
+			AgentName:      types.GetAgentName(ctx),
+			OwnerAPIKeyID:  ownerAPIKeyID,
 			ClientName:     types.GetClientName(ctx),
 			ToolName:       callParams.Name,
 			Arguments:      argsMap,
@@ -272,35 +268,28 @@ func (h *HITLFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.
 			DecisionEngine: "hitl_filter",
 		}
 		approved, err = dispatcher.RequestApproval(waitCtx, hitlReq)
+		var deferredErr *hitltypes.DeferredApprovalError
+		if errors.As(err, &deferredErr) {
+			types.SetHITLResolution(ctx, false, "", hitltypes.ChannelWebRestDeferred)
+			return nil, mcp.NewError(mcp.ErrHITLApprovalRequired, deferredErr.Error(), deferredErr.RPCData())
+		}
 		if errors.Is(err, hitltypes.ErrHITLDenied) {
 			err = nil
 			approved = false
 		}
 		types.SetHITLResolution(ctx, approved, hitlReq.ApprovedBy, hitlReq.ApprovalChannel)
 	} else {
-		// Standalone CLI console fallback
-		approved, err = h.promptCLI(ctx, callParams.Name, string(callParams.Arguments))
-		approvedBy := "local-operator"
-		outcome := "denied"
-		if err != nil {
-			if errors.Is(err, hitltypes.ErrHITLTimeout) || errors.Is(err, context.DeadlineExceeded) {
-				approvedBy = "system:timeout"
-				outcome = "timeout"
-			} else if errors.Is(err, hitltypes.ErrHeadlessFailClosed) {
-				approvedBy = "system:fail_closed"
-			}
-		} else if approved {
-			outcome = "allowed"
-		}
-		types.SetHITLResolution(ctx, approved, approvedBy, "cli_tty")
+		// Fail closed when no HITL dispatcher is attached (zero OS/TTY fallback).
+		err = hitltypes.ErrHeadlessFailClosed
+		types.SetHITLResolution(ctx, false, "system:fail_closed", hitltypes.ChannelHeadless)
 		h.emitResolved(hitltypes.HITLResolutionInfo{
 			SessionID:       types.GetSessionID(ctx),
 			ClientName:      types.GetClientName(ctx),
 			ToolName:        callParams.Name,
-			Approved:        approved,
-			ApprovedBy:      approvedBy,
-			ApprovalChannel: "cli_tty",
-			Outcome:         outcome,
+			Approved:        false,
+			ApprovedBy:      "system:fail_closed",
+			ApprovalChannel: hitltypes.ChannelHeadless,
+			Outcome:         "denied",
 			DecisionEngine:  "hitl_filter",
 		})
 	}
@@ -326,35 +315,6 @@ func (h *HITLFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*m
 	return resp, nil
 }
 
-func (h *HITLFilter) promptCLI(ctx context.Context, toolName string, args string) (bool, error) {
-	h.mu.RLock()
-	customIn := h.cliIn
-	customOut := h.cliOut
-	h.mu.RUnlock()
-
-	if customIn != nil {
-		out := customOut
-		if out == nil {
-			out = io.Discard
-		}
-		return h.awaitCLIApproval(ctx, out, toolName, args, func(waitCtx context.Context) (string, error) {
-			return console.ReadLineFromReader(waitCtx, customIn)
-		})
-	}
-
-	c, err := console.OpenInteractiveConsole()
-	if err != nil {
-		slog.WarnContext(ctx, "Cannot open interactive console, direct CLI confirmation is unavailable",
-			slog.String("tool", toolName),
-			slog.String("error", err.Error()),
-		)
-		return false, hitltypes.ErrHeadlessFailClosed
-	}
-	defer func() { _ = c.Close() }()
-
-	return h.awaitCLIApproval(ctx, c, toolName, args, c.ReadLine)
-}
-
 func (h *HITLFilter) isDestructiveTool(name string) bool {
 	norm := strings.ToLower(strings.TrimSpace(name))
 	if norm == "" {
@@ -367,42 +327,6 @@ func (h *HITLFilter) isDestructiveTool(name string) bool {
 		return h.destructiveTools[tool]
 	}
 	return false
-}
-
-func (h *HITLFilter) awaitCLIApproval(
-	ctx context.Context,
-	out io.Writer,
-	toolName string,
-	args string,
-	readLine func(context.Context) (string, error),
-) (bool, error) {
-	safeTool := console.SanitizeTerminalText(toolName)
-	safeArgs := console.SanitizeTerminalText(args)
-
-	fmt.Fprintf(out, "\n🚨 [Farad Ai HITL] CRITICAL ACTION APPROVAL REQUESTED\n")
-	fmt.Fprintf(out, "Tool Call: %s\n", safeTool)
-	fmt.Fprintf(out, "Arguments: %s\n", safeArgs)
-	fmt.Fprintf(out, "Approve execution? (y/N): ")
-
-	timeout := h.getTimeout()
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	line, readErr := readLine(waitCtx)
-	if readErr != nil {
-		if errors.Is(readErr, context.DeadlineExceeded) && ctx.Err() == nil {
-			fmt.Fprintf(out, "⏱️ Approval timed out (%v expired).\n\n", timeout)
-			return false, hitltypes.ErrHITLTimeout
-		}
-		return false, readErr
-	}
-
-	if console.ParseYesNoAnswer(line) {
-		fmt.Fprintf(out, "✅ Action approved.\n\n")
-		return true, nil
-	}
-	fmt.Fprintf(out, "❌ Action rejected.\n\n")
-	return false, nil
 }
 
 type webhookPayload struct {

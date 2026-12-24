@@ -213,7 +213,7 @@ func ApplyFilterToggleToConfig(cfg *config.Config, filterName string, enabled bo
 				cfg.Filters.HITL.DestructiveTools = []string{"write_to_db", "delete_record", "send_email"}
 			}
 			if strings.TrimSpace(cfg.Filters.HITL.ApprovalMode) == "" {
-				cfg.Filters.HITL.ApprovalMode = "cli"
+				cfg.Filters.HITL.ApprovalMode = "tiered"
 			}
 			if cfg.Filters.HITL.TimeoutSeconds <= 0 {
 				cfg.Filters.HITL.TimeoutSeconds = 60

@@ -49,6 +49,7 @@ type Forwarder struct {
 	correlationStore   CorrelationStore
 	settingsCache      *settings.Cache
 	clientInfoResolver func(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) (string, string, bool)
+	clientRequester    *ClientRequester
 	mu                 sync.RWMutex
 	backendPath        string
 	sessionBindings    map[string]directBackendBinding
@@ -480,6 +481,16 @@ func (f *Forwarder) ForwardMessage(
 	_, _ = w.Write(respBody)
 }
 
+var errDirectSSEBackpressure = errors.New("direct SSE stream backpressured")
+
+// SetClientRequester binds the shared server->client requester so Direct SSE streams can carry
+// gateway-initiated MCP requests (e.g. elicitation/create).
+func (f *Forwarder) SetClientRequester(reqr *ClientRequester) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientRequester = reqr
+}
+
 // ForwardDirectSSE streams Server-Sent Events from an upstream backend directly to the client ResponseWriter.
 func (f *Forwarder) ForwardDirectSSE(
 	w http.ResponseWriter,
@@ -518,7 +529,10 @@ func (f *Forwarder) ForwardDirectSSE(
 	}
 	backendURL.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, backendURL.String(), nil)
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, backendURL.String(), nil)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -558,6 +572,77 @@ func (f *Forwarder) ForwardDirectSSE(
 	reader := bufio.NewReader(resp.Body)
 	flusher, _ := w.(http.Flusher)
 
+	// Single writer goroutine exclusively owns w/flusher so upstream frames and gateway-initiated
+	// requests (elicitation/create) can never interleave mid-frame.
+	outCh := make(chan string, 64)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-streamCtx.Done():
+				// Flush frames already queued (e.g. upstream EOF right after the last event).
+				for {
+					select {
+					case frame := <-outCh:
+						if _, wErr := io.WriteString(w, frame); wErr != nil {
+							return
+						}
+						if flusher != nil {
+							flusher.Flush()
+						}
+					default:
+						return
+					}
+				}
+			case frame := <-outCh:
+				if _, wErr := io.WriteString(w, frame); wErr != nil {
+					streamCancel()
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
+	}()
+	defer func() {
+		streamCancel()
+		<-writerDone
+	}()
+	emit := func(frame string) bool {
+		select {
+		case <-streamCtx.Done():
+			return false
+		case outCh <- frame:
+			return true
+		}
+	}
+
+	f.mu.RLock()
+	reqr := f.clientRequester
+	f.mu.RUnlock()
+	if reqr != nil {
+		reqr.RegisterSender(gatewaySessionID, func(sendCtx context.Context, payload []byte) error {
+			if streamCtx.Err() != nil {
+				return ErrClientSessionClosed
+			}
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-streamCtx.Done():
+				return ErrClientSessionClosed
+			case <-sendCtx.Done():
+				return sendCtx.Err()
+			case <-timer.C:
+				return errDirectSSEBackpressure
+			case outCh <- FormatSSEFrame("message", string(payload)):
+				return nil
+			}
+		})
+		defer reqr.UnregisterSession(gatewaySessionID)
+	}
+
 	var eventName string
 	var eventDataBuilder strings.Builder
 
@@ -571,7 +656,9 @@ func (f *Forwarder) ForwardDirectSSE(
 		line = strings.TrimSuffix(line, "\r")
 
 		if line == "" {
-			f.flushEvent(w, flusher, r.Context(), eventName, eventDataBuilder.String(), gatewaySessionID, r, targetURLStr, onEndpoint)
+			if !f.flushEvent(emit, streamCtx, eventName, eventDataBuilder.String(), gatewaySessionID, r, targetURLStr, onEndpoint) {
+				return
+			}
 			eventName = ""
 			eventDataBuilder.Reset()
 			continue
@@ -585,25 +672,21 @@ func (f *Forwarder) ForwardDirectSSE(
 				eventDataBuilder.WriteString("\n")
 			}
 			eventDataBuilder.WriteString(strings.TrimSpace(dataVal))
-		} else {
-			_, _ = w.Write([]byte(line + "\n"))
-			if flusher != nil {
-				flusher.Flush()
-			}
+		} else if !emit(line + "\n") {
+			return
 		}
 	}
 }
 
 func (f *Forwarder) flushEvent(
-	w io.Writer,
-	flusher http.Flusher,
+	emit func(string) bool,
 	ctx context.Context,
 	eventName, data string,
 	gatewaySessionID string,
 	r *http.Request,
 	targetURL string,
 	onEndpoint func(sessionID, path string),
-) {
+) bool {
 	if eventName == "endpoint" {
 		cleanData := data
 		rawQuery := ""
@@ -647,17 +730,12 @@ func (f *Forwarder) flushEvent(
 			routePrefix = ""
 		}
 		rewrittenData := fmt.Sprintf("%s/message?%s", routePrefix, rewrittenParams.Encode())
-		_, _ = io.WriteString(w, FormatSSEFrame(eventName, rewrittenData))
+		return emit(FormatSSEFrame(eventName, rewrittenData))
 	} else if eventName == "message" {
 		sanitizedData := f.ProcessOutgoingMessage(data, gatewaySessionID, targetURL)
-		_, _ = io.WriteString(w, FormatSSEFrame(eventName, sanitizedData))
-	} else {
-		_, _ = io.WriteString(w, FormatSSEFrame(eventName, data))
+		return emit(FormatSSEFrame(eventName, sanitizedData))
 	}
-
-	if flusher != nil {
-		flusher.Flush()
-	}
+	return emit(FormatSSEFrame(eventName, data))
 }
 
 // ProcessOutgoingMessage runs an outbound SSE message frame through the response filter pipeline

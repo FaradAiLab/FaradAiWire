@@ -84,6 +84,23 @@ func (l authFailLabels) format() string {
 	return fmt.Sprintf(`port=%q,reason=%q`, l.port, l.reason)
 }
 
+type hitlDecisionLabels struct {
+	channel string
+	outcome string
+}
+
+func (l hitlDecisionLabels) format() string {
+	return fmt.Sprintf(`channel=%q,outcome=%q`, l.channel, l.outcome)
+}
+
+type outcomeLabels struct {
+	outcome string
+}
+
+func (l outcomeLabels) format() string {
+	return fmt.Sprintf(`outcome=%q`, l.outcome)
+}
+
 type counterMap[K comparable] struct {
 	mu     sync.RWMutex
 	series map[K]*atomic.Uint64
@@ -243,6 +260,9 @@ type Registry struct {
 	httpResponses  *counterMap[httpRespLabels]
 	rateLimitRej   *counterMap[portLabels]
 	authFailures   *counterMap[authFailLabels]
+	hitlDecisions  *counterMap[hitlDecisionLabels]
+	elicitationReq *counterMap[outcomeLabels]
+	wsDropped      atomic.Uint64
 
 	droppedManualMu sync.RWMutex
 	droppedManual   map[string]*atomic.Uint64
@@ -251,6 +271,7 @@ type Registry struct {
 	droppedProviders    map[string]func() uint64
 	activeSessionsFn    func() int
 	correlationEntryFn  func() int
+	hitlPendingFn       func() (live int, deferred int)
 	guardLatencyMSRatio func() float64
 }
 
@@ -267,6 +288,8 @@ func NewRegistry() *Registry {
 		httpResponses:    newCounterMap[httpRespLabels](),
 		rateLimitRej:     newCounterMap[portLabels](),
 		authFailures:     newCounterMap[authFailLabels](),
+		hitlDecisions:    newCounterMap[hitlDecisionLabels](),
+		elicitationReq:   newCounterMap[outcomeLabels](),
 		droppedManual:    make(map[string]*atomic.Uint64),
 		droppedProviders: make(map[string]func() uint64),
 	}
@@ -360,6 +383,85 @@ func (r *Registry) IncAuthFailure(port, reason string) {
 		port:   normalizePort(port),
 		reason: normalizeAuthReason(reason),
 	}, 1)
+}
+
+func normalizeHITLChannel(ch string) string {
+	switch strings.ToLower(strings.TrimSpace(ch)) {
+	case "mcp_elicitation":
+		return "mcp_elicitation"
+	case "web_ws":
+		return "web_ws"
+	case "web_rest", "web_rest_deferred":
+		return "web_rest_deferred"
+	case "webhook":
+		return "webhook"
+	case "headless":
+		return "headless"
+	default:
+		return "other"
+	}
+}
+
+func normalizeHITLOutcome(outcome string) string {
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case "approved", "allowed":
+		return "approved"
+	case "denied":
+		return "denied"
+	case "deferred", "pending":
+		return "deferred"
+	case "timeout":
+		return "timeout"
+	case "cancelled":
+		return "cancelled"
+	case "consumed":
+		return "consumed"
+	case "error", "fail_closed":
+		return "error"
+	case "fallthrough":
+		return "fallthrough"
+	default:
+		return "other"
+	}
+}
+
+// IncHITLDecision records a HITL decision using strictly bounded channel and outcome labels.
+func (r *Registry) IncHITLDecision(channel, outcome string) {
+	if r == nil {
+		return
+	}
+	r.hitlDecisions.add(hitlDecisionLabels{
+		channel: normalizeHITLChannel(channel),
+		outcome: normalizeHITLOutcome(outcome),
+	}, 1)
+}
+
+// IncElicitationRequest records a Tier 1 MCP elicitation/create attempt outcome.
+func (r *Registry) IncElicitationRequest(outcome string) {
+	if r == nil {
+		return
+	}
+	r.elicitationReq.add(outcomeLabels{
+		outcome: normalizeHITLOutcome(outcome),
+	}, 1)
+}
+
+// IncWSDroppedFrames records WebSocket broadcast frames dropped due to slow/full client buffers.
+func (r *Registry) IncWSDroppedFrames(n uint64) {
+	if r == nil || n == 0 {
+		return
+	}
+	r.wsDropped.Add(n)
+}
+
+// SetHITLPendingProvider binds a dynamic callback returning live and deferred pending HITL counts.
+func (r *Registry) SetHITLPendingProvider(fn func() (live int, deferred int)) {
+	if r == nil {
+		return
+	}
+	r.providerMu.Lock()
+	r.hitlPendingFn = fn
+	r.providerMu.Unlock()
 }
 
 // AddDroppedEvents manually increments the dropped-event total for a sink ("duckdb", "broker", "jsonl").
@@ -516,6 +618,39 @@ func (r *Registry) RenderPrometheus() string {
 		"Total authentication or authorization failures by listener port role and reason.",
 		r.authFailures.snapshot(authFailLabels.format),
 	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_hitl_decisions_total",
+		"Total HITL decisions by channel and outcome.",
+		r.hitlDecisions.snapshot(hitlDecisionLabels.format),
+	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_elicitation_requests_total",
+		"Total Tier 1 MCP elicitation/create attempts by outcome.",
+		r.elicitationReq.snapshot(outcomeLabels.format),
+	)
+
+	b.WriteString("# HELP faradaiwire_ws_dropped_frames_total Total WebSocket frames dropped due to full client send buffers.\n")
+	b.WriteString("# TYPE faradaiwire_ws_dropped_frames_total counter\n")
+	b.WriteString("faradaiwire_ws_dropped_frames_total ")
+	b.WriteString(strconv.FormatUint(r.wsDropped.Load(), 10))
+	b.WriteByte('\n')
+
+	r.providerMu.RLock()
+	pendingFn := r.hitlPendingFn
+	r.providerMu.RUnlock()
+	if pendingFn != nil {
+		live, deferred := pendingFn()
+		b.WriteString("# HELP faradaiwire_hitl_pending_approvals Current pending HITL approval count by kind.\n")
+		b.WriteString("# TYPE faradaiwire_hitl_pending_approvals gauge\n")
+		b.WriteString(`faradaiwire_hitl_pending_approvals{kind="live"} `)
+		b.WriteString(strconv.Itoa(live))
+		b.WriteByte('\n')
+		b.WriteString(`faradaiwire_hitl_pending_approvals{kind="deferred"} `)
+		b.WriteString(strconv.Itoa(deferred))
+		b.WriteByte('\n')
+	}
 
 	b.WriteString("# HELP faradaiwire_process_uptime_seconds Process uptime in seconds.\n")
 	b.WriteString("# TYPE faradaiwire_process_uptime_seconds gauge\n")

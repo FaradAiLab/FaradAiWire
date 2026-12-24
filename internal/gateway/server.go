@@ -22,7 +22,6 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/gateway/bootstrap"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 	"github.com/FaradAiLab/FaradAiWire/internal/logger"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/proxy"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
@@ -41,33 +40,32 @@ type maintenanceConfig struct {
 // Server coordinates the entire FaradAiWire runtime lifecycle:
 // proxies (SSE / Stdio), administrative console, dynamic filter pipelines, and graceful ingress draining.
 type Server struct {
-	cfg             *config.Config
-	provider        config.Provider
-	pipeline        *filter.Pipeline
-	router          *adaptive.Router
-	auditLog        *logger.FileAuditLogger
-	telemetryEngine *duckdb.Engine
-	eventBroker     *broker.EventBroker
+	cfg                 *config.Config
+	provider            config.Provider
+	pipeline            *filter.Pipeline
+	router              *adaptive.Router
+	auditLog            *logger.FileAuditLogger
+	telemetryEngine     *duckdb.Engine
+	eventBroker         *broker.EventBroker
 	combinedLogger      filter.AuditLogger
 	securityAuditLogger filter.SecurityAuditLogger
 	sseProxy            *proxy.SSEProxy
-	stdioProxy      *proxy.StdioProxy
-	adminServer     *admin.AdminServer
-	watcher         *config.ConfigWatcher
-	sessionMgr      *session.Manager
-	maintenanceCfg  maintenanceConfig
-	keyStore        auth.KeyStore
-	guardCatalog    guard.CatalogStore
-	guardManager    guard.Manager
-	guardInstaller  guard.ModelInstaller
-	guardHITL       *guard.HITLDispatcher
-	agentRepo       agent.Repository
-	dbManager       *dbduckdb.Manager
-	schemaStore     schema.Store
-	policyStore     policy.Store
-	settingsCache   *settings.Cache
-	settingsStore   settings.Store
-	desktopNotifier notify.DesktopNotifier
+	stdioProxy          *proxy.StdioProxy
+	adminServer         *admin.AdminServer
+	watcher             *config.ConfigWatcher
+	sessionMgr          *session.Manager
+	maintenanceCfg      maintenanceConfig
+	keyStore            auth.KeyStore
+	guardCatalog        guard.CatalogStore
+	guardManager        guard.Manager
+	guardInstaller      guard.ModelInstaller
+	guardHITL           *guard.HITLDispatcher
+	agentRepo           agent.Repository
+	dbManager           *dbduckdb.Manager
+	schemaStore         schema.Store
+	policyStore         policy.Store
+	settingsCache       *settings.Cache
+	settingsStore       settings.Store
 
 	mu                  sync.RWMutex
 	reloadMu            sync.Mutex
@@ -211,7 +209,6 @@ func (s *Server) applyDependencies(deps *bootstrap.Dependencies) {
 	s.policyStore = deps.PolicyStore
 	s.settingsCache = deps.SettingsCache
 	s.settingsStore = deps.SettingsStore
-	s.desktopNotifier = deps.DesktopNotifier
 	if s.adminServer != nil {
 		s.adminServer.SetIsDrainingFn(s.IsDraining)
 	}
@@ -597,11 +594,6 @@ func (s *Server) doShutdown(ctx context.Context) error {
 		}
 	}
 
-	// Cancel and drain any in-flight workstation notification subprocesses
-	if closer, ok := s.desktopNotifier.(interface{ Close() }); ok {
-		closer.Close()
-	}
-
 	// =========================================================================
 	// Phase 4: Storage & Telemetry Flush
 	// =========================================================================
@@ -725,6 +717,9 @@ func (s *Server) ReloadWithConfig(newCfg *config.Config) error {
 	defer s.reloadMu.Unlock()
 
 	if newCfg != nil {
+		if err := newCfg.Validate(); err != nil {
+			return fmt.Errorf("invalid reload configuration: %w", err)
+		}
 		s.mu.RLock()
 		sStore := s.settingsStore
 		sCache := s.settingsCache
@@ -772,20 +767,20 @@ func (s *Server) reloadWithConfigLocked(newCfg *config.Config) error {
 	}
 	s.cfg = newCfg
 	s.router = newRouter
-	hasAdmin := s.adminServer != nil
 	wiringDeps := bootstrap.FilterWiringDependencies{
 		SchemaStore:         s.schemaStore,
 		SettingsCache:       s.settingsCache,
 		GuardCatalog:        s.guardCatalog,
 		GuardManager:        s.guardManager,
 		GuardHITL:           s.guardHITL,
-		DesktopNotifier:     s.desktopNotifier,
 		AgentRepo:           s.agentRepo,
 		SecurityAuditLogger: s.securityAuditLogger,
 	}
+	if s.adminServer != nil && s.adminServer.WSHub() != nil {
+		wiringDeps.GuardAlertBroadcaster = s.adminServer.WSHub()
+	}
 	guardMgr := s.guardManager
 	guardInst := s.guardInstaller
-	desktopNotifier := s.desktopNotifier
 	adminSrv := s.adminServer
 	agentRepo := s.agentRepo
 	s.mu.Unlock()
@@ -804,10 +799,6 @@ func (s *Server) reloadWithConfigLocked(newCfg *config.Config) error {
 	}
 
 	bootstrap.WireFilterDependencies(newPipeline, newCfg, wiringDeps)
-
-	if desktopNotifier != nil && !newCfg.AdminDisabled && hasAdmin {
-		desktopNotifier.SetAdminBaseURL(notify.BuildAdminBaseURL(newCfg.GetAdminHost(), newCfg.GetAdminPort(), newCfg.AdminTLS.Enabled))
-	}
 
 	s.pipeline.Swap(newPipeline.GetFilters(), newRouter)
 	s.pipeline.SetDebugRetainUnmaskedDiff(newCfg.Filters.DLP.DebugRetainUnmaskedDiff)
@@ -894,11 +885,4 @@ func (s *Server) GuardInstaller() guard.ModelInstaller {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.guardInstaller
-}
-
-// DesktopNotifier returns the active workstation desktop notifier instance.
-func (s *Server) DesktopNotifier() notify.DesktopNotifier {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.desktopNotifier
 }

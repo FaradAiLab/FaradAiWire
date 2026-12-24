@@ -1,7 +1,6 @@
 package guard
 
 import (
-	"bytes"
 	"context"
 	"strings"
 	"sync"
@@ -20,7 +19,6 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 
 		d := NewHITLDispatcher(HITLDispatcherConfig{
 			Timeout:       2 * time.Second,
-			DisableTTY:    true,
 			AllowRESTOnly: true,
 			OnResolved: func(info hitltypes.HITLResolutionInfo) {
 				mu.Lock()
@@ -62,50 +60,12 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 		}
 	})
 
-	t.Run("cli_tty denial sets local-operator and cli_tty", func(t *testing.T) {
-		var mu sync.Mutex
-		var resolved []hitltypes.HITLResolutionInfo
-
-		in := bytes.NewBufferString("n\n")
-		out := &bytes.Buffer{}
-		d := NewHITLDispatcher(HITLDispatcherConfig{
-			Timeout: 2 * time.Second,
-			TTYIn:   in,
-			TTYOut:  out,
-			OnResolved: func(info hitltypes.HITLResolutionInfo) {
-				mu.Lock()
-				defer mu.Unlock()
-				resolved = append(resolved, info)
-			},
-		})
-
-		req := &HITLRequest{
-			CallID:         "prov-tty-1",
-			ToolName:       "drop_table",
-			DecisionEngine: "STRICT_HITL_GATE",
-		}
-		approved, err := d.RequestApproval(context.Background(), req)
-		if approved || err != ErrHITLDenied {
-			t.Fatalf("RequestApproval = (%v, %v), want (false, ErrHITLDenied)", approved, err)
-		}
-		if req.ApprovalChannel != "cli_tty" || req.ApprovedBy != "local-operator" || req.ResolutionState != "denied" {
-			t.Fatalf("unexpected TTY HITLRequest provenance: %+v", req)
-		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		if len(resolved) != 1 || resolved[0].ApprovalChannel != "cli_tty" || resolved[0].Outcome != "denied" {
-			t.Fatalf("unexpected TTY resolution info: %+v", resolved)
-		}
-	})
-
 	t.Run("timeout sets system:timeout and emits timeout outcome", func(t *testing.T) {
 		var mu sync.Mutex
 		var resolved []hitltypes.HITLResolutionInfo
 
 		d := NewHITLDispatcher(HITLDispatcherConfig{
 			Timeout:       40 * time.Millisecond,
-			DisableTTY:    true,
 			AllowRESTOnly: true,
 			OnResolved: func(info hitltypes.HITLResolutionInfo) {
 				mu.Lock()
@@ -143,7 +103,6 @@ func TestHITLDispatcher_FourChannelAndOutcomeProvenance(t *testing.T) {
 
 		d := NewHITLDispatcher(HITLDispatcherConfig{
 			Timeout:       5 * time.Second,
-			DisableTTY:    true,
 			AllowRESTOnly: true,
 			OnResolved: func(info hitltypes.HITLResolutionInfo) {
 				mu.Lock()

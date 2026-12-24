@@ -1,16 +1,27 @@
-import React, { useState, useEffect, useCallback, memo } from 'react'
+import React, { useState, useEffect, useCallback, useRef, memo } from 'react'
 import { ShieldAlert, AlertTriangle, CheckCircle2, XCircle, Clock, Terminal, Cpu } from 'lucide-react'
-import { HITLApprovalRequest } from '../types'
+import { HITLApprovalRequest, SecurityAlertEvent } from '../types'
 import { getAdminConsoleHost } from '../constants'
 import { api } from '../api'
+import { normalizeSecurityAlert, shouldConnectAdminWebSocket } from './securityAlertLogic'
 
 // Isolated CountdownTimer component to prevent unnecessary re-rendering of the entire modal
 interface CountdownTimerProps {
   expiresAt: string
+  isDeferred?: boolean
   onExpire: () => void
 }
 
-const CountdownTimer = memo<CountdownTimerProps>(({ expiresAt, onExpire }) => {
+function formatTTL(seconds: number): string {
+  if (seconds >= 60) {
+    const mins = Math.floor(seconds / 60)
+    const secs = seconds % 60
+    return `${mins}m ${secs}s`
+  }
+  return `${seconds}s`
+}
+
+const CountdownTimer = memo<CountdownTimerProps>(({ expiresAt, isDeferred = false, onExpire }) => {
   const calculateRemaining = useCallback(() => {
     const expireTime = new Date(expiresAt).getTime()
     const now = Date.now()
@@ -33,19 +44,22 @@ const CountdownTimer = memo<CountdownTimerProps>(({ expiresAt, onExpire }) => {
     return () => clearInterval(interval)
   }, [calculateRemaining, onExpire])
 
-  const isUrgent = remaining <= 15
+  const isUrgent = !isDeferred && remaining <= 15
 
   return (
     <div
       className={`flex items-center gap-2 px-3 py-1.5 rounded-lg font-mono text-xs font-semibold transition-colors ${
-        isUrgent
-          ? 'bg-rose-50 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-500/40 animate-pulse'
-          : 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30'
+        isDeferred
+          ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-500/30'
+          : isUrgent
+            ? 'bg-rose-50 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-500/40 animate-pulse'
+            : 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30'
       }`}
     >
       <Clock className="w-3.5 h-3.5" />
       <span>
-        Auto-Denies in <span className="font-bold text-sm text-primary">{remaining}s</span>
+        {isDeferred ? 'Expires in ' : 'Auto-Denies in '}
+        <span className="font-bold text-sm text-primary">{formatTTL(remaining)}</span>
       </span>
     </div>
   )
@@ -53,13 +67,26 @@ const CountdownTimer = memo<CountdownTimerProps>(({ expiresAt, onExpire }) => {
 
 CountdownTimer.displayName = 'CountdownTimer'
 
-export const HITLModal: React.FC = () => {
+export interface HITLModalProps {
+  enabled?: boolean
+  onSecurityAlert?: (alert: SecurityAlertEvent) => void
+}
+
+export const HITLModal: React.FC<HITLModalProps> = ({ enabled = true, onSecurityAlert }) => {
   const [activeRequest, setActiveRequest] = useState<HITLApprovalRequest | null>(null)
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const onSecurityAlertRef = useRef(onSecurityAlert)
+
+  useEffect(() => {
+    onSecurityAlertRef.current = onSecurityAlert
+  }, [onSecurityAlert])
+
+  const canConnect = shouldConnectAdminWebSocket(!enabled)
 
   // Initial fetch for any pending approvals
   const checkPending = useCallback(async () => {
+    if (!canConnect) return
     try {
       const res = await api.getPendingHITL()
       if (res && res.pending && res.pending.length > 0) {
@@ -68,16 +95,25 @@ export const HITLModal: React.FC = () => {
     } catch {
       // Backend may be starting or offline
     }
-  }, [])
+  }, [canConnect])
 
   useEffect(() => {
+    if (!canConnect) {
+      setActiveRequest(null)
+      setActionError(null)
+      return
+    }
     checkPending()
-  }, [checkPending])
+  }, [canConnect, checkPending])
 
-  // Real-time WebSocket connection to /ws for instantaneous approval broadcasting
+  // Real-time WebSocket connection to /ws for instantaneous approval and security alert broadcasting
   useEffect(() => {
+    if (!canConnect) {
+      return
+    }
+
     let ws: WebSocket | null = null
-    let reconnectTimer: NodeJS.Timeout | null = null
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let isDisposed = false
 
     const connectWS = () => {
@@ -108,8 +144,25 @@ export const HITLModal: React.FC = () => {
               })
               setActionError(null)
             } else if (data.type === 'HITL_RESOLVED') {
-              setActiveRequest((prev) => (prev?.call_id === data.call_id ? null : prev))
+              const resolvedCallId = data.call_id
+              const resolvedApprovalId = data.approval_id
+              setActiveRequest((prev) => {
+                if (!prev) return null
+                if (
+                  (resolvedCallId && (prev.call_id === resolvedCallId || prev.approval_id === resolvedCallId)) ||
+                  (resolvedApprovalId && (prev.approval_id === resolvedApprovalId || prev.call_id === resolvedApprovalId))
+                ) {
+                  return null
+                }
+                return prev
+              })
               setActionError(null)
+              void checkPending()
+            } else if (data.type === 'SECURITY_ALERT') {
+              const normalized = normalizeSecurityAlert(data)
+              if (normalized && onSecurityAlertRef.current) {
+                onSecurityAlertRef.current(normalized)
+              }
             }
           } catch {
             // Ignore non-JSON heartbeat
@@ -143,16 +196,22 @@ export const HITLModal: React.FC = () => {
         ws.close()
       }
     }
-  }, [])
+  }, [canConnect, checkPending])
 
   const handleRespond = async (approved: boolean) => {
     if (!activeRequest || isSubmitting) return
 
+    const isDeferred = activeRequest.kind === 'deferred' || Boolean(activeRequest.approval_id)
+    const target = isDeferred
+      ? { approval_id: activeRequest.approval_id || activeRequest.call_id }
+      : { call_id: activeRequest.call_id }
+
     try {
       setIsSubmitting(true)
       setActionError(null)
-      await api.respondHITL(activeRequest.call_id, approved)
+      await api.respondHITL(target, approved)
       setActiveRequest(null)
+      void checkPending()
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       setActionError(msg)
@@ -163,12 +222,15 @@ export const HITLModal: React.FC = () => {
 
   const handleExpire = useCallback(() => {
     setActiveRequest(null)
-  }, [])
+    void checkPending()
+  }, [checkPending])
 
   if (!activeRequest) {
     return null
   }
 
+  const isDeferred = activeRequest.kind === 'deferred' || Boolean(activeRequest.approval_id)
+  const displayId = activeRequest.approval_id || activeRequest.call_id
   const riskPct = Math.round(
     activeRequest.risk_score <= 1.0 ? activeRequest.risk_score * 100 : activeRequest.risk_score
   )
@@ -192,10 +254,16 @@ export const HITLModal: React.FC = () => {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30 tracking-wider uppercase">
-                  HITL Escalation
+                <span
+                  className={`text-xs font-semibold px-2 py-0.5 rounded-full border tracking-wider uppercase ${
+                    isDeferred
+                      ? 'bg-sky-50 dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/30'
+                      : 'bg-rose-50 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30'
+                  }`}
+                >
+                  {isDeferred ? 'Deferred Approval' : 'HITL Escalation'}
                 </span>
-                <span className="text-xs font-mono text-muted">{activeRequest.call_id}</span>
+                <span className="text-xs font-mono text-muted">{displayId}</span>
               </div>
               <h2 id="hitl-title" className="text-lg font-bold text-primary mt-1">
                 Suspicious Tool Execution Intercepted
@@ -203,7 +271,7 @@ export const HITLModal: React.FC = () => {
             </div>
           </div>
 
-          <CountdownTimer expiresAt={activeRequest.expires_at} onExpire={handleExpire} />
+          <CountdownTimer expiresAt={activeRequest.expires_at} isDeferred={isDeferred} onExpire={handleExpire} />
         </div>
 
         {/* Threat Metric Badges */}

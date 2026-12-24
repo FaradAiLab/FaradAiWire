@@ -970,3 +970,72 @@ func TestAdminClientNameFilteringAndCSVExport(t *testing.T) {
 		t.Fatalf("unexpected JSONL fallback client_name filtering: code=%d body=%s", recFB.Code, recFB.Body.String())
 	}
 }
+
+func TestAdminAnalyticsSummary_IncludesPendingCount(t *testing.T) {
+	// 1. Disabled telemetry includes pending_count: 0
+	disabledSrv := newTestAdminServer(func(d *AdminDependencies) {
+		disabled := false
+		d.Config = &config.Config{
+			AdminHost: "127.0.0.1",
+			Telemetry: config.TelemetryConfig{Enabled: &disabled},
+		}
+	})
+	defer func() { _ = disabledSrv.Shutdown(context.Background()) }()
+
+	recDis := httptest.NewRecorder()
+	disabledSrv.Handler().ServeHTTP(recDis, httptest.NewRequest(http.MethodGet, "/admin/analytics/summary?window=24h", nil))
+	if recDis.Code != http.StatusOK {
+		t.Fatalf("disabled analytics summary = %d: %s", recDis.Code, recDis.Body.String())
+	}
+	var disPayload map[string]any
+	if err := json.Unmarshal(recDis.Body.Bytes(), &disPayload); err != nil {
+		t.Fatalf("decode disabled summary: %v", err)
+	}
+	if got, exists := disPayload["pending_count"]; !exists || got != float64(0) {
+		t.Fatalf("expected pending_count=0 when disabled, got exists=%v val=%v", exists, got)
+	}
+
+	// 2. Enabled telemetry returns live pending_count including response-path PENDING
+	eng, err := duckdb.New(duckdb.Config{
+		DBPath:       filepath.Join(t.TempDir(), "summary_pending.duckdb"),
+		BufferSize:   32,
+		BatchFlushMs: 10,
+	})
+	if err != nil {
+		t.Fatalf("duckdb.New: %v", err)
+	}
+	defer eng.Close()
+
+	now := time.Now().UTC()
+	eng.LogEvent(&filter.AuditEvent{
+		ID:        "sum-pend-1",
+		SessionID: "sess-sum",
+		Timestamp: now,
+		AgentName: "default",
+		ToolName:  "delete_record",
+		Decision:  filter.DecisionPending,
+		LatencyMs: 2,
+	})
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	enabledSrv := newTestAdminServer(func(d *AdminDependencies) {
+		d.Config = &config.Config{AdminHost: "127.0.0.1"}
+		d.TelemetryEngine = eng
+	})
+	defer func() { _ = enabledSrv.Shutdown(context.Background()) }()
+
+	recEn := httptest.NewRecorder()
+	enabledSrv.Handler().ServeHTTP(recEn, httptest.NewRequest(http.MethodGet, "/admin/analytics/summary?window=24h", nil))
+	if recEn.Code != http.StatusOK {
+		t.Fatalf("enabled analytics summary = %d: %s", recEn.Code, recEn.Body.String())
+	}
+	var enPayload map[string]any
+	if err := json.Unmarshal(recEn.Body.Bytes(), &enPayload); err != nil {
+		t.Fatalf("decode enabled summary: %v", err)
+	}
+	if got := enPayload["pending_count"]; got != float64(1) {
+		t.Fatalf("expected pending_count=1 when enabled, got %v (body=%s)", got, recEn.Body.String())
+	}
+}

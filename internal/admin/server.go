@@ -23,7 +23,6 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/mcpprobe"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/middleware"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -85,7 +84,6 @@ type AdminDependencies struct {
 	SchemaStore          schema.Store
 	SettingsStore        settings.Store
 	SettingsCache        *settings.Cache
-	DesktopNotifier      notify.DesktopNotifier
 	TelemetryEngine      TelemetryReader
 	EventBroker          EventBroadcaster
 	AuditLoggers         []AuditEventLogger
@@ -99,6 +97,7 @@ type AdminDependencies struct {
 	Metrics              *metrics.Registry
 	AuditLogDroppedFn    func() uint64
 	IsDrainingFn         func() bool
+	ApprovalStoreErr     string
 }
 
 // AdminServer manages gateway configuration, inspection, diff previews, approval, and live telemetry.
@@ -122,6 +121,7 @@ type AdminServer struct {
 	safeHTTPClientOpts   transport.SafeTransportOptions
 	configMutMu          sync.Mutex
 	agentMutMu           sync.Mutex
+	guardLifecycleMu     sync.Mutex
 	keyStore             auth.KeyStore
 	protocolStore        protocol.Store
 	guardCatalog         guard.CatalogStore
@@ -133,12 +133,12 @@ type AdminServer struct {
 	schemaStore          schema.Store
 	settingsStore        settings.Store
 	settingsCache        *settings.Cache
-	desktopNotifier      notify.DesktopNotifier
 	wsHub                *WSHub
 	loginLimiter         *adminLoginLimiter
 	activeSessionChecker func(agentName string) bool
 	metrics              *metrics.Registry
 	auditLogDroppedFn    func() uint64
+	approvalStoreErr     string
 	drainingMu           sync.RWMutex
 	isDrainingFn         func() bool
 	dbPingMu             sync.Mutex
@@ -171,7 +171,6 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		schemaStore:          deps.SchemaStore,
 		settingsStore:        deps.SettingsStore,
 		settingsCache:        deps.SettingsCache,
-		desktopNotifier:      deps.DesktopNotifier,
 		telemetryEngine:      deps.TelemetryEngine,
 		eventBroker:          deps.EventBroker,
 		auditLoggers:         slices.Clone(deps.AuditLoggers),
@@ -182,6 +181,7 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		activeSessionChecker: deps.ActiveSessionChecker,
 		metrics:              deps.Metrics,
 		auditLogDroppedFn:    deps.AuditLogDroppedFn,
+		approvalStoreErr:     deps.ApprovalStoreErr,
 		isDrainingFn:         deps.IsDrainingFn,
 		wsHub:                hub,
 		loginLimiter:         newAdminLoginLimiter(),
@@ -269,10 +269,6 @@ func (a *AdminServer) getGuardHITL() *guard.HITLDispatcher {
 
 func (a *AdminServer) getSettingsCache() *settings.Cache {
 	return a.settingsCache
-}
-
-func (a *AdminServer) getDesktopNotifier() notify.DesktopNotifier {
-	return a.desktopNotifier
 }
 
 func (a *AdminServer) getAuditLoggers() []AuditEventLogger {

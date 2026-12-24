@@ -11,6 +11,11 @@ import (
 
 // Standard JSON-RPC 2.0 and MCP Error Codes
 const (
+	// ProtocolVersion20241105 is the legacy baseline MCP protocol version.
+	ProtocolVersion20241105 = "2024-11-05"
+	// ProtocolVersion20250618 is the MCP protocol version supporting Form-Mode elicitation.
+	ProtocolVersion20250618 = "2025-06-18"
+
 	// ErrParseError indicates invalid JSON was received by the server (-32700).
 	ErrParseError = -32700
 	// ErrInvalidRequest indicates the JSON sent is not a valid Request object (-32600).
@@ -32,6 +37,8 @@ const (
 	ErrDLPViolation = -32004
 	// ErrHITLDenied indicates human-in-the-loop approval denied or timed out (-32000).
 	ErrHITLDenied = -32000
+	// ErrHITLApprovalRequired indicates execution is paused pending deferred human approval (-32005).
+	ErrHITLApprovalRequired = -32005
 	// ErrIndirectInjection indicates indirect prompt injection detected in tool response (-32006).
 	ErrIndirectInjection = -32006
 	// ErrToolSchemaDrift indicates tool schema dynamic modification/poisoning detected (-32007).
@@ -116,6 +123,61 @@ func (r *Request) ExtractClientInfo() (name, version string) {
 	}
 	version = sanitizeClientField(decodeJSONString(params.ClientInfo.Version), 32)
 	return name, version
+}
+
+// ExtractClientCapabilities extracts protocolVersion and whether params.capabilities.elicitation
+// is declared as a JSON object on a non-notification initialize request that negotiates 2025-06-18+.
+// It never inspects clientInfo.name (ADR-0066 non-enforcement invariant).
+func (r *Request) ExtractClientCapabilities() (protocolVersion string, elicitationCapable bool) {
+	if r == nil || r.Method != "initialize" || r.IsNotification() || len(r.Params) == 0 {
+		return "", false
+	}
+	var params struct {
+		ProtocolVersion json.RawMessage `json:"protocolVersion"`
+		Capabilities    struct {
+			Elicitation json.RawMessage `json:"elicitation"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(r.Params, &params); err != nil {
+		return "", false
+	}
+	protocolVersion = strings.TrimSpace(decodeJSONString(params.ProtocolVersion))
+	if NegotiateProtocolVersion(protocolVersion) != ProtocolVersion20250618 {
+		return protocolVersion, false
+	}
+	trimmed := strings.TrimSpace(string(params.Capabilities.Elicitation))
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(params.Capabilities.Elicitation, &obj); err == nil {
+			elicitationCapable = true
+		}
+	}
+	return protocolVersion, elicitationCapable
+}
+
+// NegotiateProtocolVersion echoes "2025-06-18" when the client requests 2025-06-18 or a newer
+// YYYY-MM-DD revision, otherwise falls back to "2024-11-05".
+func NegotiateProtocolVersion(requested string) string {
+	trimmed := strings.TrimSpace(requested)
+	if trimmed == ProtocolVersion20250618 {
+		return ProtocolVersion20250618
+	}
+	if len(trimmed) == len("2006-01-02") && trimmed[4] == '-' && trimmed[7] == '-' {
+		isDigits := true
+		for i, ch := range trimmed {
+			if i == 4 || i == 7 {
+				continue
+			}
+			if ch < '0' || ch > '9' {
+				isDigits = false
+				break
+			}
+		}
+		if isDigits && trimmed >= ProtocolVersion20250618 {
+			return ProtocolVersion20250618
+		}
+	}
+	return ProtocolVersion20241105
 }
 
 func decodeJSONString(raw json.RawMessage) string {

@@ -19,7 +19,7 @@ func (e *Engine) SaveSessionClientInfo(rec SessionClientRecord) {
 	}
 	rec.SessionID = strings.TrimSpace(rec.SessionID)
 	rec.ClientName = strings.TrimSpace(rec.ClientName)
-	if rec.SessionID == "" || rec.ClientName == "" {
+	if rec.SessionID == "" || (rec.ClientName == "" && !rec.ElicitationCapable) {
 		return
 	}
 	if len(e.eventChan) >= (cap(e.eventChan)*3)/4 {
@@ -62,8 +62,8 @@ func (e *Engine) flushSessionClientsBatch(batch []*SessionClientRecord) error {
 	defer tx.Rollback()
 
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO mcp_session_clients (session_id, agent_name, api_key_id, client_name, client_version, last_seen)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO mcp_session_clients (session_id, agent_name, api_key_id, client_name, client_version, elicitation_capable, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (session_id) DO UPDATE SET
 			last_seen = CASE
 				WHEN excluded.last_seen > mcp_session_clients.last_seen THEN excluded.last_seen
@@ -76,7 +76,7 @@ func (e *Engine) flushSessionClientsBatch(batch []*SessionClientRecord) error {
 	defer stmt.Close()
 
 	for _, rec := range batch {
-		if rec == nil || rec.SessionID == "" || rec.ClientName == "" {
+		if rec == nil || rec.SessionID == "" || (rec.ClientName == "" && !rec.ElicitationCapable) {
 			continue
 		}
 		lastSeen := rec.LastSeen
@@ -90,6 +90,7 @@ func (e *Engine) flushSessionClientsBatch(batch []*SessionClientRecord) error {
 			nullableText(rec.APIKeyID),
 			rec.ClientName,
 			nullableText(rec.ClientVersion),
+			rec.ElicitationCapable,
 			lastSeen,
 		); execErr != nil {
 			slog.WarnContext(ctx, "Failed to upsert mcp_session_clients row", slog.String("error", execErr.Error()))
@@ -120,7 +121,7 @@ func (e *Engine) LookupSessionClientInfo(ctx context.Context, sessionID string) 
 		clientVersion sql.NullString
 	)
 	err := e.db.QueryRowContext(ctx, `
-		SELECT session_id, agent_name, api_key_id, client_name, client_version, last_seen
+		SELECT session_id, agent_name, api_key_id, client_name, client_version, COALESCE(elicitation_capable, FALSE), last_seen
 		FROM mcp_session_clients
 		WHERE session_id = ?
 	`, cleanID).Scan(
@@ -129,6 +130,7 @@ func (e *Engine) LookupSessionClientInfo(ctx context.Context, sessionID string) 
 		&apiKeyID,
 		&rec.ClientName,
 		&clientVersion,
+		&rec.ElicitationCapable,
 		&rec.LastSeen,
 	)
 	if err != nil {

@@ -21,6 +21,7 @@ type AgentPayload struct {
 	LoopProtection           *agent.LoopProtectionOverride                  `json:"loop_protection,omitempty"`
 	SchemaValidation         *agent.SchemaValidationOverride                `json:"schema_validation,omitempty"`
 	Guard                    *agent.GuardOverride                           `json:"guard,omitempty"`
+	RequireOutOfBandApproval *bool                                          `json:"require_out_of_band_approval,omitempty"`
 }
 
 // ToUpdateSpec converts the HTTP payload into a domain agent.UpdateSpec.
@@ -39,5 +40,6 @@ func (p AgentPayload) ToUpdateSpec(protocols []agent.ProtocolConfig, protocolsUp
 		LoopProtection:           p.LoopProtection,
 		SchemaValidation:         p.SchemaValidation,
 		Guard:                    p.Guard,
+		RequireOutOfBandApproval: p.RequireOutOfBandApproval,
 	}
 }

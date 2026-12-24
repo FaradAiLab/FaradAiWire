@@ -229,6 +229,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuditLogsResponse'
+        '400':
+          description: INVALID_TIME_RANGE
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
 
   /admin/audit-sessions:
     get:
@@ -746,18 +752,50 @@ paths:
   /admin/guards/hitl/pending:
     get:
       summary: List Pending HITL Approvals
-      description: Lists all in-flight human approval requests awaiting operator decision.
+      description: Lists all unresolved live WebSocket and deferred HITL approval requests awaiting operator decision.
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
       responses:
         '200':
           description: Pending approvals list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending]
+                properties:
+                  pending:
+                    type: array
+                    items:
+                      type: object
+                      required: [kind, call_id, tool_name, arguments, risk_score, threat_domain, cwe, decision_engine, created_at, expires_at]
+                      properties:
+                        kind: { type: string, enum: [live, deferred] }
+                        call_id: { type: string }
+                        approval_id: { type: string }
+                        session_id: { type: string }
+                        agent_name: { type: string }
+                        client_name: { type: string }
+                        tool_name: { type: string }
+                        arguments: { type: object }
+                        risk_score: { type: number }
+                        threat_domain: { type: string }
+                        cwe: { type: string }
+                        decision_engine: { type: string }
+                        created_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+        '401':
+          description: Unauthorized
+        '403':
+          description: ADMIN_ROLE_REQUIRED
+        '500':
+          description: INTERNAL_ERROR
 
   /admin/guards/hitl/respond:
     post:
       summary: Submit HITL Approval Decision
-      description: Resolves a pending HITL request, approving or blocking the tool execution.
+      description: Resolves a live (`call_id` or same `apr_*` ID) or deferred (`approval_id`) HITL request, approving (minting a single-use Approval Grant for deferred requests) or denying the tool execution.
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
@@ -767,15 +805,42 @@ paths:
           application/json:
             schema:
               type: object
-              required: [call_id, approved]
+              required: [approved]
+              anyOf:
+                - required: [call_id]
+                - required: [approval_id]
               properties:
                 call_id: { type: string }
+                approval_id: { type: string }
                 approved: { type: boolean }
       responses:
         '200':
           description: Decision resolved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, kind, call_id, approved]
+                properties:
+                  status: { type: string, enum: [resolved] }
+                  kind: { type: string, enum: [live, deferred] }
+                  call_id: { type: string }
+                  approval_id: { type: string }
+                  approved: { type: boolean }
+        '400':
+          description: INVALID_REQUEST
+        '401':
+          description: Unauthorized
+        '403':
+          description: ADMIN_ROLE_REQUIRED
         '404':
-          description: Call ID not found or already resolved
+          description: Request ID not found (or live request already resolved)
+        '409':
+          description: Deferred approval request already resolved or expired (ALREADY_RESOLVED or EXPIRED)
+        '500':
+          description: INTERNAL_ERROR
+        '503':
+          description: SERVICE_UNAVAILABLE (HITL safety dispatcher not initialized)
 
   # ============================================================================
   # Policy Packs & DLP Governance Endpoints (Port 19415)
@@ -1074,6 +1139,14 @@ paths:
       responses:
         '200':
           description: Aggregated decision counts, block rate, latency percentiles, and dropped event counters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsSummaryResponse'
+        '401':
+          description: Unauthorized
+        '500':
+          description: ANALYTICS_QUERY_FAILED
 
   /admin/audit/verify:
     get:
@@ -1521,11 +1594,13 @@ paths:
               $ref: '#/components/schemas/JSONRPCRequest'
       responses:
         '200':
-          description: Filtered JSON-RPC response
+          description: Filtered JSON-RPC response (including JSON-RPC -32005 with data {approval_id, status, expires_at, approval_url?} when deferred HITL approval is required)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/JSONRPCResponse'
+        '202':
+          description: Accepted (notifications and client responses to server-initiated srv_* elicitation requests)
         '400':
           description: PROFILE_REQUIRED or INVALID_ROUTING_PARAMETER
         '401':
@@ -1534,6 +1609,25 @@ paths:
           description: Forbidden
 
   /mcp:
+    get:
+      summary: Scoped Streamable HTTP SSE Stream (Server-Initiated Requests)
+      description: Opens a gateway-local SSE stream bound to an existing `Mcp-Session-Id` to receive server-initiated JSON-RPC requests (e.g. MCP `2025-06-18` `elicitation/create`) and 25s keepalive comments.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSE stream established (`text/event-stream`)
+        '400':
+          description: MISSING_SESSION_ID, PROFILE_REQUIRED, or INVALID_ROUTING_PARAMETER
+        '401':
+          description: Unauthorized
+        '403':
+          description: AGENT_ACCESS_DENIED or SESSION_ACCESS_DENIED
     post:
       summary: Scoped Streamable HTTP MCP JSON-RPC Ingress
       description: Direct POST transport for profile-scoped API keys. Wildcard (*) keys must use `/mcp/{profile}` or `/mcp/{profile}/{tool_source}`.
@@ -1547,11 +1641,13 @@ paths:
               $ref: '#/components/schemas/JSONRPCRequest'
       responses:
         '200':
-          description: Filtered JSON-RPC response
+          description: Filtered JSON-RPC response (including JSON-RPC -32005 with data {approval_id, status, expires_at, approval_url?} when deferred HITL approval is required)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/JSONRPCResponse'
+        '202':
+          description: Accepted (notifications and client responses to server-initiated srv_* elicitation requests)
         '400':
           description: PROFILE_REQUIRED or INVALID_ROUTING_PARAMETER
         '401':
@@ -1560,6 +1656,31 @@ paths:
           description: Forbidden
 
   /mcp/{profile}:
+    get:
+      summary: Aggregated Profile Streamable HTTP SSE Stream
+      description: Opens a gateway-local SSE stream bound to an existing `Mcp-Session-Id` for an Aggregated-mode Security Profile (e.g. `elicitation/create`). Reconnecting with the same `Mcp-Session-Id` cleanly replaces the previous stream.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          schema: { type: string }
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSE stream established (`text/event-stream`)
+        '400':
+          description: MISSING_SESSION_ID, ROUTING_VIOLATION_DIRECT, or INVALID_ROUTING_PARAMETER
+        '401':
+          description: Unauthorized
+        '403':
+          description: AGENT_ACCESS_DENIED or SESSION_ACCESS_DENIED
+        '404':
+          description: Security Profile not found
     post:
       summary: Aggregated Security Profile Streamable HTTP MCP Ingress
       description: Executes JSON-RPC 2.0 MCP calls against an Aggregated-mode Security Profile.
@@ -1578,11 +1699,13 @@ paths:
               $ref: '#/components/schemas/JSONRPCRequest'
       responses:
         '200':
-          description: Filtered JSON-RPC response
+          description: Filtered JSON-RPC response (including JSON-RPC -32005 with data {approval_id, status, expires_at, approval_url?} when deferred HITL approval is required)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/JSONRPCResponse'
+        '202':
+          description: Accepted (notifications and client responses to server-initiated srv_* elicitation requests)
         '400':
           description: ROUTING_VIOLATION_DIRECT or INVALID_ROUTING_PARAMETER
         '401':
@@ -1593,6 +1716,35 @@ paths:
           description: Security Profile not found
 
   /mcp/{profile}/{tool_source}:
+    get:
+      summary: Direct-Mode Tool Source Streamable HTTP SSE Stream
+      description: Opens a gateway-local SSE stream bound to an existing `Mcp-Session-Id` for a Direct-mode Tool Source without opening a GET stream to the upstream server.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          schema: { type: string }
+        - name: tool_source
+          in: path
+          required: true
+          schema: { type: string }
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSE stream established (`text/event-stream`)
+        '400':
+          description: MISSING_SESSION_ID, ROUTING_VIOLATION_AGGREGATED, or INVALID_ROUTING_PARAMETER
+        '401':
+          description: Unauthorized
+        '403':
+          description: AGENT_ACCESS_DENIED or SESSION_ACCESS_DENIED
+        '404':
+          description: Security Profile or Tool Source not found
     post:
       summary: Direct-Mode Tool Source Streamable HTTP MCP Ingress
       description: Executes JSON-RPC 2.0 MCP calls targeting a specific Tool Source inside a Direct-mode Security Profile.
@@ -1681,6 +1833,39 @@ components:
             loop_protection: { type: boolean }
             rate_limiting: { type: boolean }
 
+    AuditQuerySummary:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        allowed: { type: integer, format: int64 }
+        masked: { type: integer, format: int64 }
+        audit: { type: integer, format: int64 }
+        blocked: { type: integer, format: int64 }
+        pending: { type: integer, format: int64 }
+        avg_latency_ms: { type: number }
+
+    AnalyticsSummaryResponse:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        window: { type: string, enum: [1h, 24h, 7d] }
+        generated_at: { type: string, format: date-time }
+        total_calls: { type: integer, format: int64 }
+        allowed_count: { type: integer, format: int64 }
+        blocked_count: { type: integer, format: int64 }
+        masked_count: { type: integer, format: int64 }
+        audit_count: { type: integer, format: int64 }
+        pending_count: { type: integer, format: int64 }
+        error_count: { type: integer, format: int64 }
+        block_rate: { type: number }
+        p50_latency_ms: { type: number }
+        p95_latency_ms: { type: number }
+        p99_latency_ms: { type: number }
+        top_rules: { type: array, items: { type: object } }
+        top_tools: { type: array, items: { type: object } }
+        dropped_events: { type: object }
+        guard_latency_ms: { type: number }
+
     AuditLogsResponse:
       type: object
       properties:
@@ -1688,6 +1873,8 @@ components:
         total: { type: integer, example: 1 }
         limit: { type: integer, example: 50 }
         offset: { type: integer, example: 0 }
+        summary:
+          $ref: '#/components/schemas/AuditQuerySummary'
         logs:
           type: array
           items:
@@ -1725,7 +1912,7 @@ components:
           items: { type: string }
         human_approved: { type: boolean }
         approved_by: { type: string }
-        approval_channel: { type: string, enum: [cli, web_console, desktop_notification, webhook] }
+        approval_channel: { type: string, enum: [mcp_elicitation, web_ws, web_rest_deferred, webhook, headless] }
         error_message: { type: string }
         latency_ms: { type: number, example: 4.2 }
         input_size_bytes: { type: integer }
@@ -1736,6 +1923,7 @@ components:
         request: { type: string }
         original_response: { type: string }
         response: { type: string }
+        hash_version: { type: string }
         integrity_hash: { type: string }
 
     AuditEvent:
@@ -1755,6 +1943,7 @@ components:
         masked_count: { type: integer, format: int64, example: 2 }
         audit_count: { type: integer, format: int64, example: 0 }
         blocked_count: { type: integer, format: int64, example: 1 }
+        pending_count: { type: integer, format: int64, example: 0 }
         avg_latency_ms: { type: number, example: 3.45 }
 
     AuditSessionsResponse:
@@ -1788,6 +1977,7 @@ components:
           type: array
           items: { type: string }
         clear_all_protocols: { type: boolean }
+        require_out_of_band_approval: { type: boolean }
         enabled_tools:
           type: array
           items: { type: string }

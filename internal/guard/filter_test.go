@@ -14,7 +14,6 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -471,9 +470,8 @@ func TestGuardFilter_HITL_CriticalTools_AutoBlocked_NoPrompt(t *testing.T) {
 
 	hub := &mockWSHub{clientCount: 1}
 	hitl := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    5 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 5 * time.Second,
+		WSHub:   hub,
 	})
 
 	gf := NewFilter(FilterConfig{}, mgr)
@@ -518,9 +516,8 @@ func TestGuardFilter_HITL_NonCritical_Approved(t *testing.T) {
 
 	hub := &mockWSHub{clientCount: 1}
 	hitl := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    5 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 5 * time.Second,
+		WSHub:   hub,
 	})
 
 	gf := NewFilter(FilterConfig{}, mgr)
@@ -565,9 +562,8 @@ func TestGuardFilter_HITL_NonCritical_Denied(t *testing.T) {
 
 	hub := &mockWSHub{clientCount: 1}
 	hitl := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    5 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 5 * time.Second,
+		WSHub:   hub,
 	})
 
 	gf := NewFilter(FilterConfig{}, mgr)
@@ -616,9 +612,8 @@ func TestGuardFilter_HITL_Headless_FailClosed(t *testing.T) {
 	// Zero WS clients and TTY disabled -> Headless environment
 	hub := &mockWSHub{clientCount: 0}
 	hitl := NewHITLDispatcher(HITLDispatcherConfig{
-		Timeout:    1 * time.Second,
-		DisableTTY: true,
-		WSHub:      hub,
+		Timeout: 1 * time.Second,
+		WSHub:   hub,
 	})
 
 	gf := NewFilter(FilterConfig{}, mgr)
@@ -772,7 +767,6 @@ func TestGuardFilter_AgentToolGovernance_Modes(t *testing.T) {
 
 		hitl := NewHITLDispatcher(HITLDispatcherConfig{
 			Timeout:       2 * time.Second,
-			DisableTTY:    true,
 			AllowRESTOnly: true,
 		})
 		gf := NewFilter(FilterConfig{}, mgr)
@@ -872,7 +866,6 @@ func TestGuardFilter_AgentToolGovernance_Modes(t *testing.T) {
 
 		hitl := NewHITLDispatcher(HITLDispatcherConfig{
 			Timeout:       2 * time.Second,
-			DisableTTY:    true,
 			AllowRESTOnly: true,
 		})
 		gf := NewFilter(FilterConfig{}, mgr)
@@ -1610,155 +1603,6 @@ func TestGuardFilter_FilterRequest_FailClosedOnMalformedParams(t *testing.T) {
 	}
 }
 
-type mockDesktopNotifier struct {
-	mu     sync.Mutex
-	events []notify.AlertEvent
-}
-
-func (m *mockDesktopNotifier) Notify(event notify.AlertEvent) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.events = append(m.events, event)
-	return true
-}
-
-func (m *mockDesktopNotifier) SetAdminBaseURL(_ string) {}
-
-func (m *mockDesktopNotifier) AdminBaseURL() string { return "" }
-
-func (m *mockDesktopNotifier) Events() []notify.AlertEvent {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]notify.AlertEvent, len(m.events))
-	copy(out, m.events)
-	return out
-}
-
-func TestGuardFilter_DesktopAlert_OfflineAndCancellation(t *testing.T) {
-	cases := []struct {
-		name      string
-		isRequest bool
-		running   bool
-		inspectFn func(ctx context.Context, req *InspectionRequest) (*InspectionResult, error)
-		wantCount int
-	}{
-		{
-			name:      "response_stopped_manager",
-			isRequest: false,
-			running:   false,
-			wantCount: 1,
-		},
-		{
-			name:      "response_connection_error",
-			isRequest: false,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, errors.New("dial unix /tmp/guard.sock: connection refused")
-			},
-			wantCount: 1,
-		},
-		{
-			name:      "response_context_canceled_suppressed",
-			isRequest: false,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, fmt.Errorf("aborted: %w", context.Canceled)
-			},
-			wantCount: 0,
-		},
-		{
-			name:      "response_queue_full_suppressed",
-			isRequest: false,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, ErrQueueFull
-			},
-			wantCount: 0,
-		},
-		{
-			name:      "request_stopped_manager",
-			isRequest: true,
-			running:   false,
-			wantCount: 1,
-		},
-		{
-			name:      "request_connection_error",
-			isRequest: true,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, errors.New("broken pipe")
-			},
-			wantCount: 1,
-		},
-		{
-			name:      "request_context_canceled_suppressed",
-			isRequest: true,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, context.Canceled
-			},
-			wantCount: 0,
-		},
-		{
-			name:      "request_queue_full_suppressed",
-			isRequest: true,
-			running:   true,
-			inspectFn: func(context.Context, *InspectionRequest) (*InspectionResult, error) {
-				return nil, ErrQueueFull
-			},
-			wantCount: 0,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			mgr := &mockGuardManager{callInspectFn: tc.inspectFn}
-			mgr.running.Store(tc.running)
-
-			gf := NewFilter(FilterConfig{
-				CriticalBlocks: []string{"exec_cmd"},
-			}, mgr)
-			desktop := &mockDesktopNotifier{}
-			gf.SetDesktopNotifier(desktop)
-
-			ctx := context.WithValue(context.Background(), types.ToolNameContextKey, "exec_cmd")
-			if tc.isRequest {
-				req := &mcp.Request{
-					JSONRPC: "2.0",
-					ID:      1,
-					Method:  "tools/call",
-					Params:  json.RawMessage(`{"name":"exec_cmd","arguments":{"cmd":"ls"}}`),
-				}
-				if _, err := gf.FilterRequest(ctx, req); err != nil {
-					t.Fatalf("FilterRequest unexpected error: %v", err)
-				}
-			} else {
-				resp := &mcp.Response{
-					JSONRPC: "2.0",
-					ID:      1,
-					Result:  json.RawMessage(`{"content":[{"type":"text","text":"safe tool output"}]}`),
-				}
-				if _, err := gf.FilterResponse(ctx, resp); err != nil {
-					t.Fatalf("FilterResponse unexpected error: %v", err)
-				}
-			}
-
-			events := desktop.Events()
-			if len(events) != tc.wantCount {
-				t.Fatalf("got %d desktop alerts, want %d (%+v)", len(events), tc.wantCount, events)
-			}
-			if tc.wantCount > 0 {
-				if events[0].Category != notify.CategoryGuardOffline {
-					t.Errorf("got category %q, want %q", events[0].Category, notify.CategoryGuardOffline)
-				}
-				if events[0].TargetFragment != "guards" {
-					t.Errorf("got fragment %q, want %q", events[0].TargetFragment, "guards")
-				}
-			}
-		})
-	}
-}
-
 func TestGuardFilter_ThresholdScoreOverride_BlocksLowCalibratedBenign(t *testing.T) {
 	mgr := &mockGuardManager{}
 	mgr.running.Store(true)
@@ -1805,5 +1649,90 @@ func TestGuardFilter_FilterResponse_DoesNotBypassIndirectInjectionOnHumanApprove
 	_, mcpErr := gf.FilterResponse(ctx, resp)
 	if mcpErr == nil || mcpErr.Code != mcp.ErrIndirectInjection {
 		t.Fatalf("expected GuardFilter.FilterResponse to still block indirect prompt injection, got %+v", mcpErr)
+	}
+}
+
+type recordingGuardAlertBroadcaster struct {
+	mu     sync.Mutex
+	events []interface{}
+}
+
+func (r *recordingGuardAlertBroadcaster) Broadcast(event interface{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+func (r *recordingGuardAlertBroadcaster) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
+func (r *recordingGuardAlertBroadcaster) get(i int) interface{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.events[i]
+}
+
+func TestGuardFilter_NotifyDisconnection_BroadcastAndRateLimit(t *testing.T) {
+	gf := NewFilter(FilterConfig{})
+	// Nil broadcaster must be a safe no-op.
+	gf.notifyDisconnection(context.Background(), "query_db")
+
+	broadcaster := &recordingGuardAlertBroadcaster{}
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	gf.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	gf.offlineAlertCooldownSec.Store(60)
+	gf.SetAlertBroadcaster(broadcaster)
+
+	// First call emits guard_offline alert.
+	gf.notifyDisconnection(context.Background(), "query_db")
+	if broadcaster.count() != 1 {
+		t.Fatalf("expected 1 broadcast, got %d", broadcaster.count())
+	}
+
+	payload, ok := broadcaster.get(0).(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map payload, got %T", broadcaster.get(0))
+	}
+	if payload["type"] != "SECURITY_ALERT" {
+		t.Errorf("type = %v, want SECURITY_ALERT", payload["type"])
+	}
+	if payload["category"] != "guard_offline" {
+		t.Errorf("category = %v, want guard_offline", payload["category"])
+	}
+	if payload["target_fragment"] != "guards" {
+		t.Errorf("target_fragment = %v, want guards", payload["target_fragment"])
+	}
+	if payload["tool_name"] != "query_db" {
+		t.Errorf("tool_name = %v, want query_db", payload["tool_name"])
+	}
+
+	// Second call within cooldown window is suppressed.
+	clockMu.Lock()
+	now = now.Add(30 * time.Second)
+	clockMu.Unlock()
+	gf.notifyDisconnection(context.Background(), "query_db")
+	if broadcaster.count() != 1 {
+		t.Fatalf("expected second alert inside cooldown to be suppressed, got %d", broadcaster.count())
+	}
+
+	// Call after cooldown window emits again.
+	clockMu.Lock()
+	now = now.Add(31 * time.Second)
+	clockMu.Unlock()
+	gf.notifyDisconnection(context.Background(), strings.Repeat("a", 80))
+	if broadcaster.count() != 2 {
+		t.Fatalf("expected alert after cooldown to emit, got %d", broadcaster.count())
+	}
+	second, _ := broadcaster.get(1).(map[string]interface{})
+	if tn, _ := second["tool_name"].(string); len(tn) != 64 {
+		t.Errorf("expected long tool_name to be capped at 64 chars, got len=%d", len(tn))
 	}
 }

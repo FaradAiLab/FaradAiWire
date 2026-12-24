@@ -156,8 +156,18 @@ Open the Web Console in your browser:
 👉 **[http://localhost:19415/admin/dashboard](http://localhost:19415/admin/dashboard)**
 
 You can view:
-- **Verdict breakdown:** Allowed, Masked, Blocked, and HITL counts.
+- **Verdict breakdown:** Allowed, Masked, Audit, Pending, and Blocked counts.
 - **Audit stream:** Tamper-evident log entries recording the exact rule triggered (`sensitive_files`), timestamp, client agent, and target tool.
+
+---
+
+## Approvals (Zero OS Setup Required)
+
+FaradAiWire requires **no OS notification permissions or terminal prompts** on macOS, Windows, Linux, or Docker. When a tool call requires human approval, FaradAiWire automatically chooses the best available channel:
+
+1. **Inline IDE Elicitation (Tier 1):** Prompts directly inside MCP `2025-06-18` clients that advertise `capabilities.elicitation`.
+2. **Web Console Modal (Tier 2):** Opens the live approval modal when the Admin Console (`http://127.0.0.1:19415/admin/dashboard`) is open in a browser.
+3. **Deferred Approval (Tier 3):** Returns JSON-RPC `-32005` (`PENDING`) with an `approval_id` valid for 5 minutes. Approve it in the Web Console or via `POST /admin/guards/hitl/respond`, then let the agent retry the exact same tool call to consume its single-use grant.
 - **Underlying log file:** Inspect entries directly in `~/.faradaiwire/logs/faradai_audit.jsonl`:
   ```bash
   tail -f ~/.faradaiwire/logs/faradai_audit.jsonl | jq .

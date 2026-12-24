@@ -30,7 +30,6 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/logger"
 	"github.com/FaradAiLab/FaradAiWire/internal/mcpconfig"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
-	"github.com/FaradAiLab/FaradAiWire/internal/notify"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/proxy"
@@ -39,50 +38,52 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/telemetry/broker"
 	duckdbTelemetry "github.com/FaradAiLab/FaradAiWire/internal/telemetry/duckdb"
 	"github.com/FaradAiLab/FaradAiWire/internal/transport"
+	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
 // Dependencies contains the fully wired, immutable runtime components of FaradAiWire.
 type Dependencies struct {
-	Config          *config.Config
-	Provider        config.Provider
-	DBManager       *duckdb.Manager
-	AuditLog        *logger.FileAuditLogger
-	TelemetryEngine *duckdbTelemetry.Engine
-	EventBroker     *broker.EventBroker
+	Config              *config.Config
+	Provider            config.Provider
+	DBManager           *duckdb.Manager
+	AuditLog            *logger.FileAuditLogger
+	TelemetryEngine     *duckdbTelemetry.Engine
+	EventBroker         *broker.EventBroker
+	WSAlertObserver     *filter.WSAlertObserver
 	CombinedLogger      filter.AuditLogger
 	SecurityAuditLogger filter.SecurityAuditLogger
 	GuardCatalog        guard.CatalogStore
-	PolicyStore     policy.Store
-	SchemaStore     schema.Store
-	SettingsStore   settings.Store
-	SettingsCache   *settings.Cache
-	DesktopNotifier notify.DesktopNotifier
-	Pipeline        *filter.Pipeline
-	Router          *adaptive.Router
-	AgentRepo       agent.Repository
-	ProtocolStore   protocol.Store
-	SessionMgr      *session.Manager
-	KeyStore        auth.KeyStore
-	GuardManager    guard.Manager
-	GuardInstaller  guard.ModelInstaller
-	GuardHITL       *guard.HITLDispatcher
-	SSEProxy        *proxy.SSEProxy
-	StdioProxy      *proxy.StdioProxy
-	AdminServer     *admin.AdminServer
-	ToolDispatcher  session.ToolDispatcher
-	Coordinator     *session.InboundCoordinator
+	PolicyStore         policy.Store
+	SchemaStore         schema.Store
+	SettingsStore       settings.Store
+	SettingsCache       *settings.Cache
+	Pipeline            *filter.Pipeline
+	Router              *adaptive.Router
+	AgentRepo           agent.Repository
+	ProtocolStore       protocol.Store
+	SessionMgr          *session.Manager
+	KeyStore            auth.KeyStore
+	GuardManager        guard.Manager
+	GuardInstaller      guard.ModelInstaller
+	GuardHITL           *guard.HITLDispatcher
+	ApprovalStore       hitltypes.ApprovalStore
+	SSEProxy            *proxy.SSEProxy
+	StdioProxy          *proxy.StdioProxy
+	AdminServer         *admin.AdminServer
+	ToolDispatcher      session.ToolDispatcher
+	Coordinator         *session.InboundCoordinator
 }
 
 // FilterWiringDependencies holds all shared stores and services needed to wire runtime filter instances.
 type FilterWiringDependencies struct {
-	SchemaStore         schema.Store
-	SettingsCache       *settings.Cache
-	GuardCatalog        guard.CatalogStore
-	GuardManager        guard.Manager
-	GuardHITL           *guard.HITLDispatcher
-	DesktopNotifier     notify.DesktopNotifier
-	AgentRepo           agent.Resolver
-	SecurityAuditLogger filter.SecurityAuditLogger
+	SchemaStore           schema.Store
+	SettingsCache         *settings.Cache
+	GuardCatalog          guard.CatalogStore
+	GuardManager          guard.Manager
+	GuardHITL             *guard.HITLDispatcher
+	GuardAlertBroadcaster guard.AlertBroadcaster
+	AgentRepo             agent.Resolver
+	SecurityAuditLogger   filter.SecurityAuditLogger
 }
 
 func hitlResolutionSecurityCallback(secLogger filter.SecurityAuditLogger) func(hitltypes.HITLResolutionInfo) {
@@ -152,6 +153,13 @@ func WireFilterDependencies(pipe *filter.Pipeline, cfg *config.Config, deps Filt
 			hitlFilter.SetOnResolved(cb)
 		}
 	}
+	if deps.GuardHITL != nil {
+		if dlpFilter, ok := pipe.GetFilter("dlp").(*dlp.DLPFilter); ok && dlpFilter != nil {
+			deps.GuardHITL.SetPreviewMasker(dlpFilter)
+		} else {
+			deps.GuardHITL.SetPreviewMasker(nil)
+		}
+	}
 	if dlpFilter, ok := pipe.GetFilter("dlp").(*dlp.DLPFilter); ok && dlpFilter != nil {
 		if deps.GuardHITL != nil {
 			dlpFilter.SetHITLDispatcher(deps.GuardHITL)
@@ -194,8 +202,8 @@ func WireFilterDependencies(pipe *filter.Pipeline, cfg *config.Config, deps Filt
 		if deps.GuardHITL != nil {
 			gf.SetHITLDispatcher(deps.GuardHITL)
 		}
-		if deps.DesktopNotifier != nil {
-			gf.SetDesktopNotifier(deps.DesktopNotifier)
+		if deps.GuardAlertBroadcaster != nil {
+			gf.SetAlertBroadcaster(deps.GuardAlertBroadcaster)
 		}
 		if deps.SettingsCache != nil {
 			gf.SetSettingsCache(deps.SettingsCache)
@@ -222,6 +230,9 @@ type Callbacks struct {
 func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Dependencies, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("configuration cannot be nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("configuration error: %w", err)
 	}
 
 	listenPort := cfg.GetListenPort()
@@ -294,15 +305,6 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	deps.SettingsStore = settingsStore
 	deps.SettingsCache = settingsCache
 
-	adminBaseURL := ""
-	if !cfg.AdminDisabled {
-		adminBaseURL = notify.BuildAdminBaseURL(cfg.GetAdminHost(), cfg.GetAdminPort(), cfg.AdminTLS.Enabled)
-	}
-	desktopNotifier := notify.NewDesktopNotifier(
-		adminBaseURL,
-		deps.SettingsCache,
-	)
-	deps.DesktopNotifier = desktopNotifier
 	if deps.AuditLog != nil && settingsCache != nil {
 		deps.AuditLog.SetSettingsCache(settingsCache)
 	}
@@ -391,9 +393,10 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	eventBroker := broker.NewEventBroker(150 * time.Millisecond)
 	deps.EventBroker = eventBroker
 	loggers = append(loggers, eventBroker)
-	if desktopNotifier != nil {
-		loggers = append(loggers, filter.NewAlertAuditLogger(desktopNotifier))
-	}
+
+	wsAlertObserver := filter.NewWSAlertObserver(nil)
+	deps.WSAlertObserver = wsAlertObserver
+	loggers = append(loggers, wsAlertObserver)
 
 	if len(loggers) == 1 {
 		deps.CombinedLogger = loggers[0]
@@ -545,10 +548,32 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	}
 	deps.SecurityAuditLogger = combinedSecLogger
 
-	// 11. Dual-Channel HITL Safety Dispatcher (GUARD-005)
+	// 11. Web Console HITL Safety Dispatcher (GUARD-005, ADR-0067)
 	hitlCfg := guard.DefaultHITLDispatcherConfig()
-	hitlCfg.DesktopNotifier = desktopNotifier
 	hitlCfg.SettingsCache = deps.SettingsCache
+	hitlCfg.AdminDisabled = cfg.AdminDisabled
+	hitlCfg.AdminHost = cfg.GetAdminHost()
+	hitlCfg.AdminPort = adminPort
+	hitlCfg.AdminTLSEnabled = cfg.AdminTLS.Enabled && cfg.GetAdminTLSCertFile() != "" && cfg.GetAdminTLSKeyFile() != ""
+	hitlCfg.AdminPublicURL = cfg.GetAdminPublicURL()
+	var approvalStoreErr string
+	if dbMgr != nil && dbMgr.DB() != nil {
+		approvalStore, aErr := duckdbTelemetry.NewApprovalStore(dbMgr.DB())
+		if aErr != nil {
+			approvalStoreErr = aErr.Error()
+			slog.Warn("Failed to initialize DuckDB HITL approval store", slog.String("error", aErr.Error()))
+		} else {
+			deps.ApprovalStore = approvalStore
+			hitlCfg.ApprovalStore = approvalStore
+			if deps.TelemetryEngine != nil {
+				if rc := deps.TelemetryEngine.RetentionCleaner(); rc != nil {
+					rc.SetOnRetentionPrune(func(ctx context.Context) {
+						approvalStore.PruneExpired(ctx)
+					})
+				}
+			}
+		}
+	}
 	if combinedSecLogger != nil {
 		hitlCfg.OnResolved = hitlResolutionSecurityCallback(combinedSecLogger)
 	}
@@ -579,7 +604,6 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		GuardCatalog:        deps.GuardCatalog,
 		GuardManager:        guardManager,
 		GuardHITL:           hitlDispatcher,
-		DesktopNotifier:     desktopNotifier,
 		AgentRepo:           agentRepo,
 		SecurityAuditLogger: combinedSecLogger,
 	})
@@ -622,6 +646,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 			stdioP.SetSettingsCache(deps.SettingsCache)
 		}
 		deps.StdioProxy = stdioP
+		hitlDispatcher.SetElicitationRequester(&stdioElicitationAdapter{stdio: stdioP})
 	} else {
 		listenHost := cfg.GetListenHost()
 		secCfg := cfg.Security
@@ -636,7 +661,9 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 			sseP.SetSecurityAuditLogger(combinedSecLogger)
 		}
 		deps.SSEProxy = sseP
+		hitlDispatcher.SetElicitationRequester(&coordinatorElicitationAdapter{coord: coordinator})
 	}
+	hitlDispatcher.SetAgentRepository(agentRepo)
 
 	// 15. Admin HTTP Server
 	var reloadHook func() error
@@ -661,6 +688,14 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 	metricsReg := metrics.Default()
 	metricsReg.SetActiveSessionsProvider(sessionMgr.ActiveBridgesCount)
 	metricsReg.SetCorrelationEntriesProvider(cStore.Count)
+	metricsReg.SetHITLPendingProvider(func() (int, int) {
+		live := hitlDispatcher.PendingCount()
+		deferred := 0
+		if as, ok := deps.ApprovalStore.(*duckdbTelemetry.DuckDBApprovalStore); ok && as != nil {
+			deferred = as.PendingCount()
+		}
+		return live, deferred
+	})
 	if deps.TelemetryEngine != nil {
 		eng := deps.TelemetryEngine
 		metricsReg.SetDroppedEventsProvider("duckdb", eng.DroppedEvents)
@@ -732,7 +767,7 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 			SchemaStore:          deps.SchemaStore,
 			SettingsStore:        deps.SettingsStore,
 			SettingsCache:        deps.SettingsCache,
-			DesktopNotifier:      deps.DesktopNotifier,
+			ApprovalStoreErr:     approvalStoreErr,
 			AuditLoggers:         auditLoggers,
 			SecurityAuditLoggers: securityAuditLoggers,
 			Pipeline:             pipe,
@@ -754,8 +789,12 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		}
 
 		adminSrv = admin.NewAdminServer(adminDeps)
-		if adminSrv.WSHub() != nil {
-			hitlDispatcher.SetWSHub(adminSrv.WSHub())
+		if hub := adminSrv.WSHub(); hub != nil {
+			hitlDispatcher.SetWSHub(hub)
+			wsAlertObserver.SetBroadcaster(hub)
+			if gf, ok := pipe.GetFilter("guard").(*guard.GuardFilter); ok && gf != nil {
+				gf.SetAlertBroadcaster(hub)
+			}
 		}
 		deps.AdminServer = adminSrv
 	}
@@ -765,6 +804,9 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 
 // Cleanup releases all held resources if bootstrap fails midway.
 func (d *Dependencies) Cleanup() {
+	if d.ApprovalStore != nil {
+		_ = d.ApprovalStore.Close()
+	}
 	if d.AuditLog != nil {
 		_ = d.AuditLog.Close()
 	}
@@ -800,12 +842,13 @@ func (a *duckdbClientBackingAdapter) SaveSessionClientInfo(rec session.SessionCl
 		return
 	}
 	a.engine.SaveSessionClientInfo(duckdbTelemetry.SessionClientRecord{
-		SessionID:     rec.SessionID,
-		AgentName:     rec.AgentName,
-		APIKeyID:      rec.OwnerAPIKeyID,
-		ClientName:    rec.ClientName,
-		ClientVersion: rec.ClientVersion,
-		LastSeen:      rec.LastSeen,
+		SessionID:          rec.SessionID,
+		AgentName:          rec.AgentName,
+		APIKeyID:           rec.OwnerAPIKeyID,
+		ClientName:         rec.ClientName,
+		ClientVersion:      rec.ClientVersion,
+		ElicitationCapable: rec.ElicitationCapable,
+		LastSeen:           rec.LastSeen,
 	})
 }
 
@@ -818,11 +861,62 @@ func (a *duckdbClientBackingAdapter) LookupSessionClientInfo(ctx context.Context
 		return session.SessionClientRecord{}, found, err
 	}
 	return session.SessionClientRecord{
-		SessionID:     rec.SessionID,
-		AgentName:     rec.AgentName,
-		OwnerAPIKeyID: rec.APIKeyID,
-		ClientName:    rec.ClientName,
-		ClientVersion: rec.ClientVersion,
-		LastSeen:      rec.LastSeen,
+		SessionID:          rec.SessionID,
+		AgentName:          rec.AgentName,
+		OwnerAPIKeyID:      rec.APIKeyID,
+		ClientName:         rec.ClientName,
+		ClientVersion:      rec.ClientVersion,
+		ElicitationCapable: rec.ElicitationCapable,
+		LastSeen:           rec.LastSeen,
 	}, true, nil
+}
+
+type coordinatorElicitationAdapter struct {
+	coord *session.InboundCoordinator
+}
+
+func (a *coordinatorElicitationAdapter) IsElicitationCapable(ctx context.Context, sessionID, agentName, ownerAPIKeyID string) bool {
+	if a == nil || a.coord == nil || a.coord.ClientStore() == nil {
+		return false
+	}
+	return a.coord.ClientStore().IsElicitationCapable(ctx, sessionID, agentName, ownerAPIKeyID)
+}
+
+func (a *coordinatorElicitationAdapter) HasClientChannel(sessionID string) bool {
+	if a == nil || a.coord == nil || a.coord.ClientRequester() == nil {
+		return false
+	}
+	return a.coord.ClientRequester().HasSender(sessionID)
+}
+
+func (a *coordinatorElicitationAdapter) RequestClient(ctx context.Context, sessionID, method string, params interface{}) (*mcp.Response, error) {
+	if a == nil || a.coord == nil || a.coord.ClientRequester() == nil {
+		return nil, session.ErrNoClientChannel
+	}
+	return a.coord.ClientRequester().Request(ctx, sessionID, method, params)
+}
+
+type stdioElicitationAdapter struct {
+	stdio *proxy.StdioProxy
+}
+
+func (a *stdioElicitationAdapter) IsElicitationCapable(_ context.Context, sessionID, _, _ string) bool {
+	if a == nil || a.stdio == nil {
+		return false
+	}
+	return a.stdio.IsElicitationCapable(sessionID)
+}
+
+func (a *stdioElicitationAdapter) HasClientChannel(sessionID string) bool {
+	if a == nil || a.stdio == nil || a.stdio.ClientRequester() == nil {
+		return false
+	}
+	return a.stdio.ClientRequester().HasSender(sessionID)
+}
+
+func (a *stdioElicitationAdapter) RequestClient(ctx context.Context, sessionID, method string, params interface{}) (*mcp.Response, error) {
+	if a == nil || a.stdio == nil || a.stdio.ClientRequester() == nil {
+		return nil, session.ErrNoClientChannel
+	}
+	return a.stdio.ClientRequester().Request(ctx, sessionID, method, params)
 }
