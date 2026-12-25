@@ -50,6 +50,7 @@ test_temp/
 /GLOSSARY.md
 
 # --- Runtime Caches, Locks & Databases ---
+/.faradaiwire-local/
 /schemas/
 /logs/
 *.log
