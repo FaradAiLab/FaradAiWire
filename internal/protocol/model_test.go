@@ -3,6 +3,7 @@ package protocol
 import (
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -302,4 +303,74 @@ func TestLineRedactor_ThreeLayerRedaction(t *testing.T) {
 	if !strings.Contains(out[len(out)-1], "normal log line after PEM block with TZ=UTC") {
 		t.Errorf("expected post-PEM normal line to be preserved, got %q", out[len(out)-1])
 	}
+}
+
+func TestLineRedactor_PEMCapMultiLineAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unterminated PEM block recovers after maxPEMRedactedLines", func(t *testing.T) {
+		t.Parallel()
+		r := NewLineRedactor(nil)
+		if got := r.RedactLine("-----BEGIN RSA PRIVATE KEY-----"); got != "[REDACTED_PEM_KEY]" {
+			t.Fatalf("expected [REDACTED_PEM_KEY], got %q", got)
+		}
+		for i := 0; i < maxPEMRedactedLines; i++ {
+			got := r.RedactLine("SECRET_PEM_BODY_LINE")
+			if got != "[REDACTED_PEM_BODY]" {
+				t.Fatalf("line %d expected [REDACTED_PEM_BODY], got %q", i, got)
+			}
+		}
+		for i := 0; i < 5; i++ {
+			_ = r.RedactLine("post-cap-filler")
+		}
+		if got := r.RedactLine("recovered-normal-log"); got != "recovered-normal-log" {
+			t.Fatalf("expected post-cap recovery to preserve normal log line, got %q", got)
+		}
+	})
+
+	t.Run("RedactText scrubs multi-line Bearer, DB URL, and PEM block", func(t *testing.T) {
+		t.Parallel()
+		raw := strings.Join([]string{
+			"Authorization: Bearer abcdefghijklmnop1234",
+			"db=postgres://svc:superdbpw99@db.internal:5432/core",
+			"-----BEGIN EC PRIVATE KEY-----",
+			"MHcCAQEEIPEMBODYSECRET987654",
+			"-----END EC PRIVATE KEY-----",
+			"startup complete",
+		}, "\n")
+		got := RedactText(raw, []string{"CUSTOM_TOKEN=litsecret7788"})
+		for _, leak := range []string{"abcdefghijklmnop1234", "superdbpw99", "MHcCAQEEIPEMBODYSECRET987654"} {
+			if strings.Contains(got, leak) {
+				t.Fatalf("RedactText leaked %q:\n%s", leak, got)
+			}
+		}
+		if !strings.Contains(got, "startup complete") {
+			t.Fatalf("expected benign tail text preserved, got:\n%s", got)
+		}
+	})
+
+	t.Run("concurrent RedactLine calls are race-free and scrub literals", func(t *testing.T) {
+		t.Parallel()
+		r := NewLineRedactor([]string{"API_TOKEN=concurrsecret9988"})
+		var wg sync.WaitGroup
+		errCh := make(chan string, 8)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 100; i++ {
+					out := r.RedactLine("leak concurrsecret9988 Bearer tokenval12345678")
+					if strings.Contains(out, "concurrsecret9988") || strings.Contains(out, "tokenval12345678") {
+						errCh <- out
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		if leaked, ok := <-errCh; ok {
+			t.Fatalf("concurrent RedactLine leaked secret: %q", leaked)
+		}
+	})
 }

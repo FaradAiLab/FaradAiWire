@@ -260,3 +260,50 @@ func TestManager_GetOrDialUpstream_SingleflightAndCancelIsolation(t *testing.T) 
 		t.Fatalf("expected initialized redialed session CallTool success, got resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestManager_GetOrDialUpstream_FailedInitClosesAndNeverStoresReady(t *testing.T) {
+	t.Setenv("GO_WANT_ARCH108_HELPER", "1")
+	t.Setenv("ARCH108_MODE", "fail_init")
+
+	repo := &stubAgentResolver{cfg: &agent.RouteConfig{AgentName: "test-agent"}}
+	mgr := NewManager(repo, nil)
+	spy := &strictInitDialer{inner: NewStdioDialer()}
+	mgr.SetDialer(spy)
+
+	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
+	defer bridgeCancel()
+	bridge := &AgentSessionBridge{
+		ClientSessionID: "sess-fail-init-1",
+		AgentName:       "test-agent",
+		Upstreams:       make(map[string]*UpstreamSession),
+		NameToID:        make(map[string]string),
+		EventCh:         make(chan SSEEvent, 16),
+		Cancel:          bridgeCancel,
+		BridgeCtx:       bridgeCtx,
+	}
+	defer bridge.Close()
+
+	proto := agent.ProtocolConfig{
+		ID:           "bad_sf_mcp",
+		Name:         "bad_sf",
+		Type:         "stdio",
+		Command:      os.Args[0],
+		URLOrCommand: os.Args[0],
+		Args:         []string{"-test.run=TestARCH108HelperProcess", "--"},
+		Env:          []string{"GO_WANT_ARCH108_HELPER=1", "ARCH108_MODE=fail_init"},
+	}
+
+	upSess, err := mgr.GetOrDialUpstream(context.Background(), bridge, proto, nil)
+	if err == nil {
+		t.Fatal("expected GetOrDialUpstream to return error when initialize handshake fails")
+	}
+	if got := spy.dialCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 Dial attempt, got %d", got)
+	}
+	if upSess != nil && upSess.IsHealthy() {
+		t.Fatalf("expected failed session not to remain healthy, got status=%s", upSess.GetStatus())
+	}
+	if stored := bridge.GetUpstream(proto.ID); stored != nil && stored.IsHealthy() {
+		t.Fatalf("expected bridge never to store failed session as READY, got status=%s", stored.GetStatus())
+	}
+}

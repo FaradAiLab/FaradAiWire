@@ -121,4 +121,50 @@ func TestAdminLoopbackAuth_OptInToggleAndFailFast(t *testing.T) {
 			t.Fatal("expected faw_admin_session cookie to be set on magic link redirect")
 		}
 	})
+
+	t.Run("env override enables loopback auth even when YAML is nil", func(t *testing.T) {
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "true")
+		cfg := &config.Config{
+			AdminHost: "127.0.0.1",
+			AdminPort: 19415,
+		}
+		srv := NewAdminServer(AdminDependencies{Config: cfg, KeyStore: ks})
+
+		unauthReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+		unauthRR := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(unauthRR, unauthReq)
+		if unauthRR.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 when env enables loopback auth without creds, got %d", unauthRR.Code)
+		}
+
+		bearerReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+		bearerReq.Header.Set("Authorization", "Bearer "+adminToken)
+		bearerRR := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(bearerRR, bearerReq)
+		if bearerRR.Code != http.StatusOK {
+			t.Fatalf("expected 200 with Admin Bearer when env enables loopback auth, got %d", bearerRR.Code)
+		}
+	})
+
+	t.Run("non-admin agent key is rejected on loopback when auth enabled", func(t *testing.T) {
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "")
+		agentToken, _, err := ks.GenerateKey("agent-client", "agent", "default")
+		if err != nil {
+			t.Fatalf("GenerateKey(agent): %v", err)
+		}
+		cfg := &config.Config{
+			AdminHost: "127.0.0.1",
+			AdminPort: 19415,
+			Security:  config.SecurityConfig{RequireAdminAuthOnLoopback: boolPtr(true)},
+		}
+		srv := NewAdminServer(AdminDependencies{Config: cfg, KeyStore: ks})
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+		req.Header.Set("Authorization", "Bearer "+agentToken)
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized && rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 401 or 403 for non-admin agent key on loopback Admin API, got %d", rr.Code)
+		}
+	})
 }
