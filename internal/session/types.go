@@ -77,7 +77,8 @@ type UpstreamSession struct {
 	lastDialErr        error
 	settingsCache      *settings.Cache
 	mu                 sync.RWMutex
-	writeMu            sync.Mutex // serializes stdin writes without blocking Close() on mu
+	writeSemOnce       sync.Once
+	writeSem           chan struct{} // cap-1 cancelable mutex for stdin writes without blocking Close() on mu
 	closeOnce          sync.Once
 
 	// Local stdio subprocess fields
@@ -284,12 +285,74 @@ func (u *UpstreamSession) IsCorporate() bool {
 // ErrSubprocessTerminated indicates the child MCP subprocess exited or crashed.
 var ErrSubprocessTerminated = fmt.Errorf("mcp subprocess terminated unexpectedly")
 
+func (u *UpstreamSession) getToolExecutionTimeout() time.Duration {
+	u.mu.RLock()
+	c := u.settingsCache
+	u.mu.RUnlock()
+	if c != nil {
+		if s := c.Get(); s != nil && s.Timeouts.ToolExecutionTimeoutSec > 0 {
+			return time.Duration(s.Timeouts.ToolExecutionTimeoutSec) * time.Second
+		}
+	}
+	return 60 * time.Second
+}
+
+func (u *UpstreamSession) getWriteSem() chan struct{} {
+	u.writeSemOnce.Do(func() {
+		u.writeSem = make(chan struct{}, 1)
+	})
+	return u.writeSem
+}
+
+func (u *UpstreamSession) hasStdioPipe() bool {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.stdin != nil
+}
+
+func (u *UpstreamSession) sendCancelledNotification(reqID any, cause error) {
+	if reqID == nil {
+		return
+	}
+	reason := "cancelled"
+	if errors.Is(cause, context.DeadlineExceeded) {
+		reason = "timeout"
+	}
+	params, err := json.Marshal(struct {
+		RequestID any    `json:"requestId"`
+		Reason    string `json:"reason"`
+	}{
+		RequestID: reqID,
+		Reason:    reason,
+	})
+	if err != nil {
+		return
+	}
+	notif, err := json.Marshal(&mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "notifications/cancelled",
+		Params:  params,
+	})
+	if err != nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	_, _ = u.writeStdinLineCtx(cancelCtx, notif)
+}
+
 // CallTool executes a tool call against a local stdio subprocess synchronously via stdin/stdout.
 func (u *UpstreamSession) CallTool(ctx context.Context, req *mcp.Request) (*mcp.Response, error) {
 	if !u.beginInFlight() {
 		return nil, ErrSessionDraining
 	}
 	defer u.endInFlight()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, u.getToolExecutionTimeout())
+	defer cancel()
 
 	// Reject calls immediately if process has already terminated
 	if u.procExitCh != nil {
@@ -342,13 +405,16 @@ func (u *UpstreamSession) CallTool(ctx context.Context, req *mcp.Request) (*mcp.
 		}
 	}
 
-	if err := u.writeStdinLine(reqBytes); err != nil {
+	if _, err := u.writeStdinLineCtx(callCtx, reqBytes); err != nil {
 		return nil, err
 	}
 
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-callCtx.Done():
+		if req.Method != "initialize" && req.ID != nil {
+			u.sendCancelledNotification(req.ID, callCtx.Err())
+		}
+		return nil, callCtx.Err()
 	case <-u.procExitCh:
 		return nil, ErrSubprocessTerminated
 	case resp, ok := <-respCh:
@@ -533,24 +599,61 @@ func (u *UpstreamSession) SendNotification(data []byte) error {
 }
 
 func (u *UpstreamSession) writeStdinLine(payload []byte) error {
-	u.writeMu.Lock()
-	defer u.writeMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := u.writeStdinLineCtx(ctx, payload)
+	return err
+}
+
+// writeStdinLineCtx writes a newline-delimited JSON-RPC frame to child stdin while honoring ctx.
+// If the OS pipe buffer is full and ctx expires while Write is blocked, it marks the pipe wedged
+// and calls u.Close() to unblock the stuck write and recycle the unresponsive subprocess.
+func (u *UpstreamSession) writeStdinLineCtx(ctx context.Context, payload []byte) (wedged bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sem := u.getWriteSem()
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-u.procExitCh:
+		return false, ErrSubprocessTerminated
+	}
 
 	u.mu.RLock()
 	stdin := u.stdin
 	status := u.Status
 	u.mu.RUnlock()
 	if stdin == nil || status == "CLOSED" {
-		return ErrSubprocessTerminated
+		<-sem
+		return false, ErrSubprocessTerminated
 	}
 
 	line := make([]byte, len(payload)+1)
 	copy(line, payload)
 	line[len(payload)] = '\n'
-	if _, err := stdin.Write(line); err != nil {
-		return fmt.Errorf("%w: failed to write to stdio subprocess: %w", ErrSubprocessTerminated, err)
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { <-sem }()
+		_, wErr := stdin.Write(line)
+		errCh <- wErr
+	}()
+
+	select {
+	case wErr := <-errCh:
+		if wErr != nil {
+			return false, fmt.Errorf("%w: failed to write to stdio subprocess: %w", ErrSubprocessTerminated, wErr)
+		}
+		return false, nil
+	case <-u.procExitCh:
+		return false, ErrSubprocessTerminated
+	case <-ctx.Done():
+		// Close stdin and reap the wedged subprocess so the blocked Write exits cleanly.
+		u.Close()
+		return true, ctx.Err()
 	}
-	return nil
 }
 
 // GetBackendSessionID safely gets the backend session identifier.

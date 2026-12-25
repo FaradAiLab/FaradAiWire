@@ -120,11 +120,21 @@ func (s *StdioProxy) TargetID() string {
 	return s.targetID
 }
 
-// SetSettingsCache binds the dynamic atomic operational settings cache to StdioProxy.
+// SetSettingsCache binds the dynamic atomic operational settings cache to StdioProxy,
+// propagating it to the underlying dialer and any active session.
 func (s *StdioProxy) SetSettingsCache(c *settings.Cache) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.settingsCache = c
+	dialer := s.dialer
+	sess := s.currSession
+	s.mu.Unlock()
+
+	if sc, ok := dialer.(interface{ SetSettingsCache(*settings.Cache) }); ok && sc != nil {
+		sc.SetSettingsCache(c)
+	}
+	if sess != nil {
+		sess.SetSettingsCache(c)
+	}
 }
 
 func (s *StdioProxy) getMaxScannerBufferBytes() int {
@@ -296,10 +306,14 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 	}
 
 	s.mu.Lock()
+	sCache := s.settingsCache
 	if s.isStopped {
 		s.mu.Unlock()
 		upSess.Close()
 		return nil
+	}
+	if sCache != nil {
+		upSess.SetSettingsCache(sCache)
 	}
 	s.currSession = upSess
 	s.sessionID = sessionID

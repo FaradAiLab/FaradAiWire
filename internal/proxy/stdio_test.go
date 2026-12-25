@@ -17,6 +17,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
+	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
 )
 
@@ -744,4 +745,49 @@ func (l *stdioRecordingAuditLogger) LogEvent(ev *filter.AuditEvent) {
 	if l.onLog != nil {
 		l.onLog(ev)
 	}
+}
+
+func TestStdioProxy_SettingsCacheTimeoutPropagation(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outW.Close()
+	})
+
+	p := NewStdioProxyWithIO("/bin/sh", []string{"-c", "cat >/dev/null"}, false, nil, inR, outW, nil)
+	sc := settings.NewCache(nil)
+	s := settings.DefaultOperationalSettings()
+	s.Timeouts.ToolExecutionTimeoutSec = 1
+	sc.Update(s)
+	p.SetSettingsCache(sc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- p.Start(ctx)
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":"slow-1","method":"tools/call","params":{"name":"hang"}}`+"\n")
+
+	lineCh := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(outR)
+		if scanner.Scan() {
+			lineCh <- scanner.Text()
+		}
+	}()
+
+	select {
+	case line := <-lineCh:
+		if !strings.Contains(line, "deadline exceeded") {
+			t.Fatalf("expected deadline exceeded error response, got: %s", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StdioProxy failed to propagate ToolExecutionTimeoutSec to UpstreamSession")
+	}
+
+	_ = inW.Close()
+	<-doneCh
 }
