@@ -338,7 +338,7 @@ func (u *UpstreamSession) sendCancelledNotification(reqID any, cause error) {
 	}
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	_, _ = u.writeStdinLineCtx(cancelCtx, notif)
+	_, _ = u.writeStdinLineCtx(cancelCtx, notif, false)
 }
 
 // CallTool executes a tool call against a local stdio subprocess synchronously via stdin/stdout.
@@ -405,7 +405,7 @@ func (u *UpstreamSession) CallTool(ctx context.Context, req *mcp.Request) (*mcp.
 		}
 	}
 
-	if _, err := u.writeStdinLineCtx(callCtx, reqBytes); err != nil {
+	if _, err := u.writeStdinLineCtx(callCtx, reqBytes, true); err != nil {
 		return nil, err
 	}
 
@@ -601,14 +601,15 @@ func (u *UpstreamSession) SendNotification(data []byte) error {
 func (u *UpstreamSession) writeStdinLine(payload []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := u.writeStdinLineCtx(ctx, payload)
+	_, err := u.writeStdinLineCtx(ctx, payload, true)
 	return err
 }
 
 // writeStdinLineCtx writes a newline-delimited JSON-RPC frame to child stdin while honoring ctx.
-// If the OS pipe buffer is full and ctx expires while Write is blocked, it marks the pipe wedged
-// and calls u.Close() to unblock the stuck write and recycle the unresponsive subprocess.
-func (u *UpstreamSession) writeStdinLineCtx(ctx context.Context, payload []byte) (wedged bool, err error) {
+// If the OS pipe buffer is full and ctx expires while Write is blocked, it closes the session
+// to unblock the stuck write ONLY when closeOnTimeout is true (so best-effort notifications/cancelled
+// frames never kill a healthy shared subprocess on transient backpressure).
+func (u *UpstreamSession) writeStdinLineCtx(ctx context.Context, payload []byte, closeOnTimeout bool) (wedged bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -650,9 +651,11 @@ func (u *UpstreamSession) writeStdinLineCtx(ctx context.Context, payload []byte)
 	case <-u.procExitCh:
 		return false, ErrSubprocessTerminated
 	case <-ctx.Done():
-		// Close stdin and reap the wedged subprocess so the blocked Write exits cleanly.
-		u.Close()
-		return true, ctx.Err()
+		if closeOnTimeout {
+			// Close stdin and reap the wedged subprocess so the blocked Write exits cleanly.
+			u.Close()
+		}
+		return closeOnTimeout, ctx.Err()
 	}
 }
 
@@ -750,6 +753,22 @@ type AgentSessionBridge struct {
 	CreatedAt       time.Time                   `json:"created_at"`
 	LastActive      time.Time                   `json:"last_active"`
 	mu              sync.RWMutex
+	redialLocksMu   sync.Mutex
+	redialLocks     map[string]*sync.Mutex
+}
+
+func (b *AgentSessionBridge) getRedialLock(protocolKey string) *sync.Mutex {
+	b.redialLocksMu.Lock()
+	defer b.redialLocksMu.Unlock()
+	if b.redialLocks == nil {
+		b.redialLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := b.redialLocks[protocolKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		b.redialLocks[protocolKey] = mu
+	}
+	return mu
 }
 
 // Touch updates the last active timestamp to prevent idle eviction.

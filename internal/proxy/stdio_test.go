@@ -926,3 +926,58 @@ func TestStdioProxy_AutoRestartReplaysInitialize(t *testing.T) {
 		}
 	}
 }
+
+func TestStdioProxy_FailedInitializeIsNotCached(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outW.Close()
+	})
+
+	// Child always rejects initialize with a JSON-RPC error frame.
+	p := NewStdioProxyWithIO(
+		"/bin/sh",
+		[]string{"-c", `while IFS= read -r line; do echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"bad init"}}'; done`},
+		false,
+		nil,
+		inR,
+		outW,
+		nil,
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- p.Start(ctx)
+	}()
+
+	lineCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		if sc.Scan() {
+			lineCh <- sc.Text()
+		}
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	select {
+	case l := <-lineCh:
+		if !strings.Contains(l, `"bad init"`) {
+			t.Fatalf("expected initialize error frame, got: %s", l)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for failed initialize response")
+	}
+
+	p.mu.Lock()
+	cached := p.cachedInitReq
+	p.mu.Unlock()
+	if cached != nil {
+		t.Fatalf("expected failed initialize NOT to be cached, got: %+v", cached)
+	}
+
+	_ = inW.Close()
+	<-doneCh
+}

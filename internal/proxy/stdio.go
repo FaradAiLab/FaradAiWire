@@ -552,19 +552,6 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 			}
 		}
 
-		// Cache the client's first initialize request for auto_restart handshake replay.
-		if req.Method == "initialize" {
-			reqCopy := *req
-			if len(req.Params) > 0 {
-				reqCopy.Params = append(json.RawMessage(nil), req.Params...)
-			}
-			s.mu.Lock()
-			if s.cachedInitReq == nil {
-				s.cachedInitReq = &reqCopy
-			}
-			s.mu.Unlock()
-		}
-
 		// Execute against stdio subprocess
 		resp, callErr := upSess.CallTool(reqCtx, filteredReq)
 		if callErr != nil {
@@ -578,6 +565,20 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 			}
 			_ = s.writeJSON(errResp)
 			return
+		}
+
+		// Cache the filtered initialize request only after the child accepts it, so
+		// auto_restart never replays a rejected or unfiltered initialize frame.
+		if filteredReq.Method == "initialize" && resp != nil && resp.Error == nil {
+			reqCopy := *filteredReq
+			if len(filteredReq.Params) > 0 {
+				reqCopy.Params = append(json.RawMessage(nil), filteredReq.Params...)
+			}
+			s.mu.Lock()
+			if s.cachedInitReq == nil {
+				s.cachedInitReq = &reqCopy
+			}
+			s.mu.Unlock()
 		}
 
 		// Scan-Before-Pin & Drift Quarantine for tools/list BEFORE SchemaFilter pins anything.

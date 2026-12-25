@@ -76,8 +76,27 @@ func (s *safeBuffer) Write(p []byte) (n int, err error) {
 	s.mu.Lock()
 	redactor := s.ensureRedactorLocked()
 	n = len(p)
-	for _, b := range p {
-		if b == '\n' || b == '\r' {
+	rest := p
+	for len(rest) > 0 {
+		idx := bytes.IndexAny(rest, "\r\n")
+		var chunk []byte
+		hitNewline := false
+		var delim byte
+		if idx >= 0 {
+			chunk = rest[:idx]
+			delim = rest[idx]
+			rest = rest[idx+1:]
+			hitNewline = true
+		} else {
+			chunk = rest
+			rest = nil
+		}
+
+		if len(chunk) > 0 {
+			s.tailAcc.Write(chunk)
+			s.compactTailAccLocked()
+		}
+		if hitNewline {
 			if rawLine := s.tailAcc.String(); rawLine != "" {
 				redacted := redactor.RedactLine(rawLine)
 				s.buf.WriteString(redacted)
@@ -90,12 +109,9 @@ func (s *safeBuffer) Write(p []byte) (n int, err error) {
 					}
 				}
 			}
-			s.buf.WriteByte(b)
+			s.buf.WriteByte(delim)
 			s.tailAcc.Reset()
 			s.compactBufLocked()
-		} else {
-			s.tailAcc.WriteByte(b)
-			s.compactTailAccLocked()
 		}
 	}
 	cb := s.onLine

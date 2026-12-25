@@ -36,8 +36,6 @@ type Manager struct {
 	bridgeSeq           atomic.Uint64
 	settingsCache       *settings.Cache
 	mu                  sync.RWMutex
-	redialLocksMu       sync.Mutex
-	redialLocks         map[string]*sync.Mutex
 	cutoverLocksMu      sync.Mutex
 	cutoverLocks        map[string]*sync.Mutex
 	activeRevisions     map[string]string
@@ -59,7 +57,6 @@ func NewManager(repo agent.Resolver, client *http.Client, dialTimeout ...time.Du
 		dialer:      NewCompositeDialer(NewHTTPDialer(client, timeout), NewStdioDialer()),
 		bridges:     make(map[string]*AgentSessionBridge),
 		dialTimeout: timeout,
-		redialLocks: make(map[string]*sync.Mutex),
 		drainCtx:    drainCtx,
 		drainCancel: drainCancel,
 	}
@@ -236,36 +233,6 @@ func validateBridgeOwnership(existing *AgentSessionBridge, sessionID, agentName,
 	return nil
 }
 
-func (m *Manager) redialLockKey(clientSessionID, protocolKey string) string {
-	return clientSessionID + "\x00" + protocolKey
-}
-
-func (m *Manager) getRedialLock(clientSessionID, protocolKey string) *sync.Mutex {
-	key := m.redialLockKey(clientSessionID, protocolKey)
-	m.redialLocksMu.Lock()
-	defer m.redialLocksMu.Unlock()
-	if m.redialLocks == nil {
-		m.redialLocks = make(map[string]*sync.Mutex)
-	}
-	mu, ok := m.redialLocks[key]
-	if !ok {
-		mu = &sync.Mutex{}
-		m.redialLocks[key] = mu
-	}
-	return mu
-}
-
-func (m *Manager) deleteBridgeRedialLocks(clientSessionID string) {
-	prefix := clientSessionID + "\x00"
-	m.redialLocksMu.Lock()
-	for k := range m.redialLocks {
-		if strings.HasPrefix(k, prefix) {
-			delete(m.redialLocks, k)
-		}
-	}
-	m.redialLocksMu.Unlock()
-}
-
 func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSessionID, ownerAPIKeyID string, headers http.Header) (*AgentSessionBridge, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -369,7 +336,7 @@ func (m *Manager) GetOrDialUpstream(ctx context.Context, bridge *AgentSessionBri
 	if canonicalKey == "" {
 		canonicalKey = proto.Name
 	}
-	lock := m.getRedialLock(bridge.ClientSessionID, canonicalKey)
+	lock := bridge.getRedialLock(canonicalKey)
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -443,7 +410,6 @@ func (m *Manager) RemoveBridge(clientSessionID string) {
 	m.bridgesMu.Unlock()
 
 	if ok && bridge != nil {
-		m.deleteBridgeRedialLocks(clientSessionID)
 		bridge.Close()
 	}
 }

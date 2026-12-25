@@ -233,4 +233,36 @@ func TestUpstreamSession_CallTool_TimeoutAndCancellation(t *testing.T) {
 			t.Fatal("expected wedged subprocess session to be closed")
 		}
 	})
+
+	t.Run("sendCancelledNotification timeout does not close healthy subprocess", func(t *testing.T) {
+		up, stdinReader, cleanup := newMockStdioUpstream(t, 5)
+		defer cleanup()
+		_ = stdinReader // intentionally never read so OS pipe buffer fills up
+
+		// Fill the pipe buffer using a direct write on a separate pipe write end via non-blocking check,
+		// or simply hold writeSem so sendCancelledNotification hits its 250ms timeout.
+		sem := up.getWriteSem()
+		sem <- struct{}{}
+		up.sendCancelledNotification(json.Number("77"), context.DeadlineExceeded)
+		<-sem
+
+		if !up.IsHealthy() {
+			t.Fatal("expected sendCancelledNotification timeout under contention NOT to close healthy session")
+		}
+
+		// Also verify closeOnTimeout=false on writeStdinLineCtx keeps session healthy when Write itself blocks.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer shortCancel()
+		large := make([]byte, 256*1024)
+		for i := range large {
+			large[i] = 'b'
+		}
+		wedged, err := up.writeStdinLineCtx(shortCtx, large, false)
+		if !errors.Is(err, context.DeadlineExceeded) || wedged {
+			t.Fatalf("expected (false, DeadlineExceeded) with closeOnTimeout=false, got (%v, %v)", wedged, err)
+		}
+		if !up.IsHealthy() {
+			t.Fatal("expected session to stay healthy when closeOnTimeout=false expires during Write")
+		}
+	})
 }

@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"strings"
 	"sync"
@@ -22,6 +23,11 @@ type ringEntry struct {
 	raw        string
 	truncated  bool
 	redactedIn bool // true if already known to be inside a multi-line PEM block at write time
+}
+
+type stderrLogRecord struct {
+	suppressed uint64
+	line       string
 }
 
 // boundedStderrWriter is a thread-safe, non-blocking io.Writer for stdio MCP subprocess stderr.
@@ -64,6 +70,9 @@ func (w *boundedStderrWriter) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 
+	debugEnabled := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	var records []*stderrLogRecord
+
 	w.mu.Lock()
 	rest := p
 	for len(rest) > 0 {
@@ -93,24 +102,54 @@ func (w *boundedStderrWriter) Write(p []byte) (int, error) {
 		}
 
 		if hitNewline && (w.lineAcc.Len() > 0 || w.lineTrunc) {
-			w.processLineLocked(w.lineAcc.String(), w.lineTrunc)
+			if rec := w.processLineLocked(w.lineAcc.String(), w.lineTrunc, debugEnabled); rec != nil {
+				records = append(records, rec)
+			}
 			w.lineAcc.Reset()
 			w.lineTrunc = false
 		}
 	}
 	w.mu.Unlock()
 
+	w.emitRecords(records)
 	return len(p), nil
 }
 
 // Flush processes any partial trailing line remaining without a newline.
 func (w *boundedStderrWriter) Flush() {
+	debugEnabled := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	var rec *stderrLogRecord
+
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.lineAcc.Len() > 0 || w.lineTrunc {
-		w.processLineLocked(w.lineAcc.String(), w.lineTrunc)
+		rec = w.processLineLocked(w.lineAcc.String(), w.lineTrunc, debugEnabled)
 		w.lineAcc.Reset()
 		w.lineTrunc = false
+	}
+	w.mu.Unlock()
+
+	if rec != nil {
+		w.emitRecords([]*stderrLogRecord{rec})
+	}
+}
+
+func (w *boundedStderrWriter) emitRecords(records []*stderrLogRecord) {
+	if len(records) == 0 {
+		return
+	}
+	logger := slog.Default()
+	ctx := context.Background()
+	for _, rec := range records {
+		if rec.suppressed > 0 {
+			logger.LogAttrs(ctx, slog.LevelDebug, "Stdio subprocess stderr (suppressed burst)",
+				slog.String("protocol", w.protocolName),
+				slog.Uint64("suppressed_lines", rec.suppressed),
+			)
+		}
+		logger.LogAttrs(ctx, slog.LevelDebug, "Stdio subprocess stderr",
+			slog.String("protocol", w.protocolName),
+			slog.String("line", rec.line),
+		)
 	}
 }
 
@@ -149,7 +188,7 @@ func (w *boundedStderrWriter) Tail() []string {
 	return out
 }
 
-func (w *boundedStderrWriter) processLineLocked(raw string, truncated bool) {
+func (w *boundedStderrWriter) processLineLocked(raw string, truncated bool, debugEnabled bool) *stderrLogRecord {
 	// Lightweight O(1) PEM block tracking so dropped flood lines never break Tail() redaction.
 	insidePEM := false
 	if w.inPEMTrack {
@@ -177,6 +216,11 @@ func (w *boundedStderrWriter) processLineLocked(raw string, truncated bool) {
 		w.ringCount++
 	}
 
+	// Skip token-bucket accounting, regex redaction, and slog emission when Debug is disabled.
+	if !debugEnabled {
+		return nil
+	}
+
 	now := time.Now()
 	elapsed := now.Sub(w.lastRefill).Seconds()
 	if elapsed > 0 {
@@ -189,7 +233,7 @@ func (w *boundedStderrWriter) processLineLocked(raw string, truncated bool) {
 
 	if w.tokens < 1.0 {
 		w.suppressed++
-		return
+		return nil
 	}
 	w.tokens -= 1.0
 	suppressed := w.suppressed
@@ -205,16 +249,10 @@ func (w *boundedStderrWriter) processLineLocked(raw string, truncated bool) {
 		redacted += " [TRUNCATED]"
 	}
 
-	if suppressed > 0 {
-		slog.Debug("Stdio subprocess stderr (suppressed burst)",
-			slog.String("protocol", w.protocolName),
-			slog.Uint64("suppressed_lines", suppressed),
-		)
+	return &stderrLogRecord{
+		suppressed: suppressed,
+		line:       redacted,
 	}
-	slog.Debug("Stdio subprocess stderr",
-		slog.String("protocol", w.protocolName),
-		slog.String("line", redacted),
-	)
 }
 
 func redactAndTruncateLogLine(r *protocol.LineRedactor, raw []byte) string {

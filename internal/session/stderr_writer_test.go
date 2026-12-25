@@ -115,3 +115,30 @@ func TestBoundedStderrWriter_RedactsPEMAndDBURLs(t *testing.T) {
 		t.Fatalf("expected benign line preserved in tail: %v", w.Tail())
 	}
 }
+
+func TestBoundedStderrWriter_DebugDisabledStillPopulatesRedactedTail(t *testing.T) {
+	var logBuf lockedLogBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	w := newBoundedStderrWriter("info-mcp", []string{"CUSTOM_API_TOKEN=hiddeninfosecret99"})
+	if _, err := w.Write([]byte("line1 Bearer bearersecret123456\nline2 hiddeninfosecret99 ok\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	w.Flush()
+
+	if logBuf.String() != "" {
+		t.Fatalf("expected zero slog records when LevelDebug is disabled, got:\n%s", logBuf.String())
+	}
+
+	tail := strings.Join(w.Tail(), "\n")
+	for _, leak := range []string{"bearersecret123456", "hiddeninfosecret99"} {
+		if strings.Contains(tail, leak) {
+			t.Fatalf("Tail() leaked secret %q when Debug disabled:\n%s", leak, tail)
+		}
+	}
+	if !strings.Contains(tail, "line2") {
+		t.Fatalf("expected benign content preserved in Tail(), got:\n%s", tail)
+	}
+}

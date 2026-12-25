@@ -202,3 +202,41 @@ func TestAdminSessionSigning_NonFileKeyStoreFallbackWithoutRawKey(t *testing.T) 
 		t.Fatalf("expected 200 for valid fallback cookie without RawKey, got %d", rr.Code)
 	}
 }
+
+func TestAdminSessionSigning_RejectsCrossActorIDSubstitution(t *testing.T) {
+	home := t.TempDir()
+	keysPath := filepath.Join(home, "keys", "api_keys.json")
+	ks, err := auth.NewFileKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("NewFileKeyStore: %v", err)
+	}
+	_, recA, err := ks.GenerateKey("admin-a", auth.DefaultAdminRole, "*")
+	if err != nil {
+		t.Fatalf("GenerateKey(admin-a): %v", err)
+	}
+	_, recB, err := ks.GenerateKey("admin-b", auth.DefaultAdminRole, "*")
+	if err != nil {
+		t.Fatalf("GenerateKey(admin-b): %v", err)
+	}
+
+	srv := newNonLoopbackAdminServer(t, ks)
+	secretA, ok := srv.deriveAdminSessionSecretForActor(recA.ID)
+	if !ok {
+		t.Fatal("expected secret for admin-a")
+	}
+
+	// Sign a 3-part cookie claiming actorID=recB.ID using admin-a's derived secret.
+	expHex := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 16)
+	payload := expHex + "." + recB.ID
+	mac := hmac.New(sha256.New, secretA)
+	_, _ = mac.Write([]byte(payload))
+	spoofedCookie := payload + "." + hex.EncodeToString(mac.Sum(nil))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	req.AddCookie(&http.Cookie{Name: adminSessionCookieName, Value: spoofedCookie})
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for cross-actor cookie substitution, got %d", rr.Code)
+	}
+}

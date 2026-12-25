@@ -256,22 +256,42 @@ func (a *AdminServer) deriveAdminSessionSecretForMeta(meta *auth.KeyMetadata) []
 	return h.Sum(nil)
 }
 
-func (a *AdminServer) deriveAdminSessionSecrets() [][]byte {
-	var secrets [][]byte
+type adminSessionSecret struct {
+	actorID string
+	secret  []byte
+}
+
+func (a *AdminServer) deriveAdminSessionSecretEntries() []adminSessionSecret {
+	var entries []adminSessionSecret
 	if a.keyStore != nil {
 		if provider, ok := a.keyStore.(interface{ ActiveAdminCredentials() []*auth.StoredAPIKey }); ok {
 			for _, rec := range provider.ActiveAdminCredentials() {
 				if rec != nil && !rec.Revoked && auth.IsAdminRole(rec.Role) {
-					secrets = append(secrets, a.deriveAdminSessionSecretForRecord(rec))
+					entries = append(entries, adminSessionSecret{
+						actorID: rec.ID,
+						secret:  a.deriveAdminSessionSecretForRecord(rec),
+					})
 				}
 			}
 		} else {
 			for _, meta := range a.keyStore.ListKeys() {
 				if meta != nil && !meta.Revoked && auth.IsAdminRole(meta.Role) {
-					secrets = append(secrets, a.deriveAdminSessionSecretForMeta(meta))
+					entries = append(entries, adminSessionSecret{
+						actorID: meta.ID,
+						secret:  a.deriveAdminSessionSecretForMeta(meta),
+					})
 				}
 			}
 		}
+	}
+	return entries
+}
+
+func (a *AdminServer) deriveAdminSessionSecrets() [][]byte {
+	entries := a.deriveAdminSessionSecretEntries()
+	secrets := make([][]byte, len(entries))
+	for i, e := range entries {
+		secrets[i] = e.secret
 	}
 	return secrets
 }
@@ -379,8 +399,11 @@ func (a *AdminServer) extractValidAdminSessionCookie(r *http.Request) (string, b
 		payload = raw[:lastDot]
 	}
 
-	for _, secret := range a.deriveAdminSessionSecrets() {
-		mac := hmac.New(sha256.New, secret)
+	for _, entry := range a.deriveAdminSessionSecretEntries() {
+		if firstDot != lastDot && entry.actorID != actorID && !(entry.actorID == "" && actorID == "admin") {
+			continue
+		}
+		mac := hmac.New(sha256.New, entry.secret)
 		_, _ = mac.Write([]byte(payload))
 		if hmac.Equal(sigBytes, mac.Sum(nil)) {
 			return actorID, true
