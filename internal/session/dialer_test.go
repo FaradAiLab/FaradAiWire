@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -552,5 +553,58 @@ func TestExtractJSONFromSSEOrDirect_HandlesPayloadsAbove64KB(t *testing.T) {
 	extracted := extractJSONFromSSEOrDirectWithMaxBytes(ssePayload, up.getMaxScannerBufferBytes())
 	if !strings.Contains(string(extracted), largeText) {
 		t.Fatalf("expected SSE extraction >64KB to succeed, got len=%d", len(extracted))
+	}
+}
+
+func TestDialer_ScrubsStderrCrashTailStdoutAndStreamableURL(t *testing.T) {
+	var logBuf lockedLogBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	// 1. StreamableHTTPDialer must redact URL query credentials in logs.
+	httpDialer := NewStreamableHTTPDialer()
+	httpSess := httpDialer.Dial(context.Background(), agent.ProtocolConfig{
+		ID:           "http-secret-test",
+		Name:         "http-secret-test",
+		Type:         "http",
+		URLOrCommand: "https://mcp.example.com/mcp?api_key=superquerysecret99&mode=1",
+	}, nil, "sess-1", nil)
+	if httpSess.Cancel != nil {
+		httpSess.Cancel()
+	}
+
+	// 2. StdioDialer must capture redacted stderr tail on unexpected exit and redact non-JSON stdout.
+	stdioDialer := NewStdioDialer()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sess := stdioDialer.Dial(ctx, agent.ProtocolConfig{
+		ID:           "stdio-leak-test",
+		Name:         "stdio-leak-test",
+		Type:         "stdio",
+		Command:      "/bin/sh",
+		URLOrCommand: "/bin/sh",
+		Args: []string{"-c",
+			`echo "bad-stdout Bearer stdoutsecret777"; echo "stderr-crash postgres://u:stderrpgpass66@host/db" >&2; exit 2`,
+		},
+		Env: []string{"CUSTOM_TOKEN=customenv555"},
+	}, nil, "sess-2", nil)
+	if ch := sess.ProcExitCh(); ch != nil {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for crashing stdio test subprocess")
+		}
+	}
+	sess.Close()
+
+	logged := logBuf.String()
+	for _, leak := range []string{"superquerysecret99", "stdoutsecret777", "stderrpgpass66", "customenv555"} {
+		if strings.Contains(logged, leak) {
+			t.Fatalf("dialer logs leaked %q:\n%s", leak, logged)
+		}
+	}
+	if !strings.Contains(logged, "stderr-crash") {
+		t.Fatalf("expected redacted stderr crash diagnostics in logs, got:\n%s", logged)
 	}
 }

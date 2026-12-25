@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -510,18 +511,26 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 		return upSess
 	}
 
-	cmd.Stderr = os.Stderr
+	stderrWriter := newBoundedStderrWriter(proto.Name, proto.Env)
+	stdoutRedactor := protocol.NewLineRedactor(proto.Env)
+	cmd.Stderr = stderrWriter
+	cmd.WaitDelay = 2 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		procCancel()
 		_ = stdinPipe.Close()
+		stderrWriter.Flush()
 		upSess.SetStatus("DEGRADED")
 		upSess.procExitOnce.Do(func() { close(upSess.procExitCh) })
-		slog.Error("Failed to start stdio subprocess",
+		attrs := []any{
 			slog.String("protocol", proto.Name),
 			slog.String("command", command),
 			slog.String("error", err.Error()),
-		)
+		}
+		if tail := stderrWriter.Tail(); len(tail) > 0 {
+			attrs = append(attrs, slog.String("stderr_tail", strings.Join(tail, "\n")))
+		}
+		slog.Error("Failed to start stdio subprocess", attrs...)
 		return upSess
 	}
 
@@ -539,7 +548,17 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 	go func() {
 		defer func() {
 			_ = stdinPipe.Close()
-			_ = cmd.Wait()
+			waitErr := cmd.Wait()
+			stderrWriter.Flush()
+			if waitErr != nil && procCtx.Err() == nil {
+				if tail := stderrWriter.Tail(); len(tail) > 0 {
+					slog.Warn("Stdio subprocess exited with stderr diagnostics",
+						slog.String("protocol", proto.Name),
+						slog.Int("lines", len(tail)),
+						slog.String("stderr_tail", strings.Join(tail, "\n")),
+					)
+				}
+			}
 			if upSess.procExitCh != nil {
 				upSess.procExitOnce.Do(func() {
 					close(upSess.procExitCh)
@@ -577,7 +596,7 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 			if err != nil {
 				slog.Debug("Failed to parse line from stdio subprocess",
 					slog.String("protocol", proto.Name),
-					slog.String("line", string(lineBytes)),
+					slog.String("line", redactAndTruncateLogLine(stdoutRedactor, lineBytes)),
 					slog.String("error", err.Error()),
 				)
 				continue
@@ -677,7 +696,7 @@ func (d *StreamableHTTPDialer) Dial(parentCtx context.Context, proto agent.Proto
 	upSess.SetStatus("READY")
 	slog.Info("Streamable HTTP session established (stateless)",
 		slog.String("protocol", proto.Name),
-		slog.String("url", proto.URLOrCommand),
+		slog.String("url", redactURLQueryForLog(proto.URLOrCommand)),
 	)
 
 	// Background context watcher to mark session closed when parent context is done
