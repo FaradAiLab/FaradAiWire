@@ -36,6 +36,8 @@ type Manager struct {
 	bridgeSeq           atomic.Uint64
 	settingsCache       *settings.Cache
 	mu                  sync.RWMutex
+	redialLocksMu       sync.Mutex
+	redialLocks         map[string]*sync.Mutex
 	cutoverLocksMu      sync.Mutex
 	cutoverLocks        map[string]*sync.Mutex
 	activeRevisions     map[string]string
@@ -57,6 +59,7 @@ func NewManager(repo agent.Resolver, client *http.Client, dialTimeout ...time.Du
 		dialer:      NewCompositeDialer(NewHTTPDialer(client, timeout), NewStdioDialer()),
 		bridges:     make(map[string]*AgentSessionBridge),
 		dialTimeout: timeout,
+		redialLocks: make(map[string]*sync.Mutex),
 		drainCtx:    drainCtx,
 		drainCancel: drainCancel,
 	}
@@ -233,6 +236,36 @@ func validateBridgeOwnership(existing *AgentSessionBridge, sessionID, agentName,
 	return nil
 }
 
+func (m *Manager) redialLockKey(clientSessionID, protocolKey string) string {
+	return clientSessionID + "\x00" + protocolKey
+}
+
+func (m *Manager) getRedialLock(clientSessionID, protocolKey string) *sync.Mutex {
+	key := m.redialLockKey(clientSessionID, protocolKey)
+	m.redialLocksMu.Lock()
+	defer m.redialLocksMu.Unlock()
+	if m.redialLocks == nil {
+		m.redialLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.redialLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.redialLocks[key] = mu
+	}
+	return mu
+}
+
+func (m *Manager) deleteBridgeRedialLocks(clientSessionID string) {
+	prefix := clientSessionID + "\x00"
+	m.redialLocksMu.Lock()
+	for k := range m.redialLocks {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.redialLocks, k)
+		}
+	}
+	m.redialLocksMu.Unlock()
+}
+
 func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSessionID, ownerAPIKeyID string, headers http.Header) (*AgentSessionBridge, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -277,6 +310,17 @@ func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSession
 			if upSess != nil && sCache != nil {
 				upSess.SetSettingsCache(sCache)
 			}
+			if upSess != nil && upSess.IsStdio() && upSess.IsHealthy() && upSess.hasStdioPipe() {
+				if initErr := InitializeStdioSession(bridgeCtx, upSess, 5*time.Second); initErr != nil {
+					upSess.Close()
+					upSess.SetLastDialError(initErr)
+					upSess.SetStatus("DEGRADED")
+					slog.Warn("Stdio MCP initialize handshake failed during dialBridge; marking DEGRADED",
+						slog.String("protocol", p.Name),
+						slog.String("error", initErr.Error()),
+					)
+				}
+			}
 			dialMu.Lock()
 			canonicalKey := p.ID
 			if canonicalKey == "" {
@@ -297,25 +341,68 @@ func (m *Manager) dialBridge(parentCtx context.Context, agentName, clientSession
 }
 
 // GetOrDialUpstream provides Just-In-Time (JIT) connection acquisition or lazy reconnection.
+// Concurrent redials for the same (bridge, protocol) are serialized via per-protocol singleflight
+// so duplicate child subprocesses are never leaked.
 func (m *Manager) GetOrDialUpstream(ctx context.Context, bridge *AgentSessionBridge, proto agent.ProtocolConfig, headers http.Header) (*UpstreamSession, error) {
 	if bridge == nil {
 		return nil, fmt.Errorf("bridge cannot be nil")
 	}
 	bridge.Touch()
 
-	// Check existing upstream in bridge
-	if existing := bridge.GetUpstream(proto.Name); existing != nil && existing.IsHealthy() {
+	lookupExisting := func() *UpstreamSession {
+		if existing := bridge.GetUpstream(proto.Name); existing != nil && existing.IsHealthy() {
+			return existing
+		}
+		if proto.ID != "" {
+			if existing := bridge.GetUpstream(proto.ID); existing != nil && existing.IsHealthy() {
+				return existing
+			}
+		}
+		return nil
+	}
+
+	if existing := lookupExisting(); existing != nil {
 		return existing, nil
 	}
-	if proto.ID != "" {
-		if existing := bridge.GetUpstream(proto.ID); existing != nil && existing.IsHealthy() {
-			return existing, nil
+
+	canonicalKey := proto.ID
+	if canonicalKey == "" {
+		canonicalKey = proto.Name
+	}
+	lock := m.getRedialLock(bridge.ClientSessionID, canonicalKey)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Double-check after acquiring per-protocol lock.
+	if existing := lookupExisting(); existing != nil {
+		return existing, nil
+	}
+
+	dialCtx := bridge.BridgeCtx
+	if dialCtx == nil {
+		dialCtx = context.Background()
+	}
+
+	// Redial JIT using bridge context so a single caller cancellation never aborts init for siblings.
+	upSess := m.dialer.Dial(dialCtx, proto, bridge.EventCh, bridge.ClientSessionID, headers)
+	m.mu.RLock()
+	sCache := m.settingsCache
+	m.mu.RUnlock()
+	if upSess != nil && sCache != nil {
+		upSess.SetSettingsCache(sCache)
+	}
+	if upSess != nil && upSess.IsStdio() && upSess.IsHealthy() && upSess.hasStdioPipe() {
+		if initErr := InitializeStdioSession(dialCtx, upSess, 5*time.Second); initErr != nil {
+			upSess.Close()
+			upSess.SetLastDialError(initErr)
+			upSess.SetStatus("DEGRADED")
+			return upSess, initErr
 		}
 	}
 
-	// Redial JIT
-	upSess := m.dialer.Dial(bridge.BridgeCtx, proto, bridge.EventCh, bridge.ClientSessionID, headers)
-	bridge.SetUpstreamWithAlias(proto.ID, proto.Name, upSess)
+	if displaced := bridge.SwapUpstreamWithAlias(proto.ID, proto.Name, upSess); displaced != nil && displaced != upSess {
+		displaced.Close()
+	}
 
 	return upSess, nil
 }
@@ -356,6 +443,7 @@ func (m *Manager) RemoveBridge(clientSessionID string) {
 	m.bridgesMu.Unlock()
 
 	if ok && bridge != nil {
+		m.deleteBridgeRedialLocks(clientSessionID)
 		bridge.Close()
 	}
 }

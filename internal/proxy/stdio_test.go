@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -790,4 +791,138 @@ func TestStdioProxy_SettingsCacheTimeoutPropagation(t *testing.T) {
 
 	_ = inW.Close()
 	<-doneCh
+}
+
+// TestStrictRestartHelperProcess requires initialize + notifications/initialized before tools/call
+// and crashes on the first tools/call to verify StdioProxy auto_restart handshake replay.
+func TestStrictRestartHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" || os.Getenv("MOCK_MODE") != "strict_restart" {
+		return
+	}
+	defer os.Exit(0)
+
+	markerPath := ""
+	for i, a := range os.Args {
+		if a == "--" && i+1 < len(os.Args) {
+			markerPath = os.Args[i+1]
+			break
+		}
+	}
+	initialized := false
+	gotNotif := false
+	dec := json.NewDecoder(os.Stdin)
+	for {
+		var req mcp.Request
+		if err := dec.Decode(&req); err != nil {
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			initialized = true
+			idBytes, _ := json.Marshal(req.ID)
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}`+"\n", idBytes)
+		case "notifications/initialized":
+			if initialized {
+				gotNotif = true
+			}
+		case "tools/call":
+			if markerPath != "" {
+				if _, err := os.Stat(markerPath); os.IsNotExist(err) {
+					_ = os.WriteFile(markerPath, []byte("crashed"), 0o600)
+					os.Exit(1)
+				}
+			}
+			idBytes, _ := json.Marshal(req.ID)
+			if !initialized || !gotNotif {
+				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"not initialized"}}`+"\n", idBytes)
+				continue
+			}
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}`+"\n", idBytes)
+		}
+	}
+}
+
+func TestStdioProxy_AutoRestartReplaysInitialize(t *testing.T) {
+	marker := t.TempDir() + "/crashed.marker"
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "strict_restart")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = outW.Close()
+	})
+
+	p := NewStdioProxyWithIO(
+		os.Args[0],
+		[]string{"-test.run=TestStrictRestartHelperProcess", "--", marker},
+		true,
+		nil,
+		inR,
+		outW,
+		nil,
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- p.Start(ctx)
+	}()
+
+	lines := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+
+	// 1. Client sends initialize + notifications/initialized once.
+	_, _ = io.WriteString(inW,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n",
+	)
+	select {
+	case l := <-lines:
+		if !strings.Contains(l, `"protocolVersion"`) {
+			t.Fatalf("expected initialize response, got: %s", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initialize response")
+	}
+
+	// 2. First tools/call triggers crash on child #1. Wait for crash marker deterministically.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}`+"\n")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("timed out waiting for child #1 crash marker")
+	}
+
+	// 3. Wait for auto_restart (1s backoff) and send second tools/call WITHOUT client re-sending initialize.
+	time.Sleep(1300 * time.Millisecond)
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo"}}`+"\n")
+	respDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case l := <-lines:
+			if strings.Contains(l, `"id":3`) || strings.Contains(l, `"ok":true`) {
+				if !strings.Contains(l, `"ok":true`) {
+					t.Fatalf("expected restarted strict child to succeed after replayed initialize, got: %s", l)
+				}
+				_ = inW.Close()
+				<-doneCh
+				return
+			}
+		case <-respDeadline:
+			t.Fatal("timed out waiting for response from restarted child #2")
+		}
+	}
 }

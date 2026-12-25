@@ -42,6 +42,7 @@ type StdioProxy struct {
 	isStopped          bool
 	currSession        *session.UpstreamSession
 	settingsCache      *settings.Cache
+	cachedInitReq      *mcp.Request
 	clientName         string
 	clientVersion      string
 	elicitationCapable bool
@@ -307,6 +308,7 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 
 	s.mu.Lock()
 	sCache := s.settingsCache
+	cachedInit := s.cachedInitReq
 	if s.isStopped {
 		s.mu.Unlock()
 		upSess.Close()
@@ -314,6 +316,37 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 	}
 	if sCache != nil {
 		upSess.SetSettingsCache(sCache)
+	}
+	s.mu.Unlock()
+
+	// On auto_restart, replay the cached client initialize handshake + notifications/initialized
+	// before exposing the respawned session to queued/new calls so strict MCP servers stay usable.
+	if myGen > 1 && cachedInit != nil && upSess.IsStdio() && upSess.IsHealthy() {
+		initCtx, initCancel := context.WithTimeout(sessionCtx, 5*time.Second)
+		resp, initErr := upSess.CallTool(initCtx, cachedInit)
+		initCancel()
+		if initErr != nil || (resp != nil && resp.Error != nil) {
+			upSess.Close()
+			if initErr != nil {
+				return fmt.Errorf("failed to replay initialize on restarted stdio subprocess: %w", initErr)
+			}
+			return fmt.Errorf("restarted stdio subprocess rejected replayed initialize: %s", resp.Error.Message)
+		}
+		notifBytes, _ := json.Marshal(&mcp.Request{
+			JSONRPC: "2.0",
+			Method:  "notifications/initialized",
+		})
+		if notifErr := upSess.SendNotification(notifBytes); notifErr != nil {
+			upSess.Close()
+			return fmt.Errorf("failed to replay notifications/initialized on restarted stdio subprocess: %w", notifErr)
+		}
+	}
+
+	s.mu.Lock()
+	if s.isStopped {
+		s.mu.Unlock()
+		upSess.Close()
+		return nil
 	}
 	s.currSession = upSess
 	s.sessionID = sessionID
@@ -517,6 +550,19 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 				_ = s.writeJSON(resp)
 				return
 			}
+		}
+
+		// Cache the client's first initialize request for auto_restart handshake replay.
+		if req.Method == "initialize" {
+			reqCopy := *req
+			if len(req.Params) > 0 {
+				reqCopy.Params = append(json.RawMessage(nil), req.Params...)
+			}
+			s.mu.Lock()
+			if s.cachedInitReq == nil {
+				s.cachedInitReq = &reqCopy
+			}
+			s.mu.Unlock()
 		}
 
 		// Execute against stdio subprocess
