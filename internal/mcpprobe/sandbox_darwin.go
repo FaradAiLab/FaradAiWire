@@ -44,6 +44,16 @@ func resolveRealPath(p string) string {
 	return p
 }
 
+func isSharedTempDir(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	switch cleaned {
+	case "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildDarwinSBPLProfile(versionDir, probeTmpDir, cmdPath string) string {
 	vReal := resolveRealPath(versionDir)
 	tReal := resolveRealPath(probeTmpDir)
@@ -62,6 +72,17 @@ func buildDarwinSBPLProfile(versionDir, probeTmpDir, cmdPath string) string {
 	b.WriteString("(deny default)\n")
 	b.WriteString("(allow process*)\n")
 	b.WriteString("(allow mach-lookup)\n")
+	// Block high-risk Mach IPC services (DNS exfiltration, clipboard, Keychain, LaunchServices)
+	// without replacing the default allow with a brittle runtime allowlist.
+	b.WriteString("(deny mach-lookup\n")
+	b.WriteString("  (global-name \"com.apple.mDNSResponder\")\n")
+	b.WriteString("  (global-name \"com.apple.dnssd.service\")\n")
+	b.WriteString("  (global-name \"com.apple.SecurityServer\")\n")
+	b.WriteString("  (global-name \"com.apple.pboard\")\n")
+	b.WriteString("  (global-name-prefix \"com.apple.pasteboard.\")\n")
+	b.WriteString("  (global-name-prefix \"com.apple.securityd\")\n")
+	b.WriteString("  (global-name-prefix \"com.apple.lsd.\")\n")
+	b.WriteString(")\n")
 	b.WriteString("(allow sysctl-read)\n")
 	b.WriteString("(allow signal (target self))\n")
 	b.WriteString("(deny network*)\n")
@@ -76,7 +97,11 @@ func buildDarwinSBPLProfile(versionDir, probeTmpDir, cmdPath string) string {
 	fmt.Fprintf(&b, "  (subpath \"%s\")\n", escapeSBPLString(vReal))
 	fmt.Fprintf(&b, "  (subpath \"%s\")\n", escapeSBPLString(tReal))
 	if cDir != "" && cDir != "/" {
-		fmt.Fprintf(&b, "  (subpath \"%s\")\n", escapeSBPLString(cDir))
+		if isSharedTempDir(cDir) {
+			fmt.Fprintf(&b, "  (literal \"%s\")\n", escapeSBPLString(cReal))
+		} else {
+			fmt.Fprintf(&b, "  (subpath \"%s\")\n", escapeSBPLString(cDir))
+		}
 	}
 	b.WriteString(")\n")
 
@@ -108,10 +133,13 @@ func (s *darwinProbeSandbox) SelfTest(ctx context.Context) error {
 
 	err := s.runSelfTest(ctx)
 
-	s.mu.Lock()
-	s.tested = true
-	s.selfTestErr = err
-	s.mu.Unlock()
+	// Do not permanently memoize transient context cancellation or timeout failures.
+	if err == nil || ctx.Err() == nil {
+		s.mu.Lock()
+		s.tested = true
+		s.selfTestErr = err
+		s.mu.Unlock()
+	}
 	return err
 }
 

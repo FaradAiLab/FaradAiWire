@@ -37,10 +37,13 @@ func (s *linuxProbeSandbox) SelfTest(ctx context.Context) error {
 
 	err := s.runSelfTest(ctx)
 
-	s.mu.Lock()
-	s.tested = true
-	s.selfTestErr = err
-	s.mu.Unlock()
+	// Do not permanently memoize transient context cancellation or timeout failures.
+	if err == nil || ctx.Err() == nil {
+		s.mu.Lock()
+		s.tested = true
+		s.selfTestErr = err
+		s.mu.Unlock()
+	}
 	return err
 }
 
