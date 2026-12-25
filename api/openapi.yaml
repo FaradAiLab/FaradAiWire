@@ -19,13 +19,36 @@ paths:
   /admin/dashboard:
     get:
       summary: Embedded Administrative Dashboard Web Console
-      description: Returns the single-page HTML/JS administrative application embedded directly inside the gateway binary.
+      description: >
+        Returns the single-page HTML/JS administrative application embedded directly inside the gateway binary.
+        When the optional Magic Link `token` query parameter is supplied and valid, mints an `HttpOnly`,
+        `SameSite=Lax` `faw_admin_session` cookie and redirects via `303 See Other` to `/admin/dashboard`
+        (no trailing `#` so browser fragments are preserved).
+      parameters:
+        - name: token
+          in: query
+          required: false
+          description: Optional Admin Bearer key (`faw_live_...`) for one-click Magic Link sign-in.
+          schema: { type: string }
       responses:
         '200':
           description: Embedded HTML dashboard
           content:
             text/html:
               schema: { type: string }
+        '303':
+          description: Valid Magic Link token exchanged for `faw_admin_session` cookie
+          headers:
+            Location:
+              schema: { type: string, example: "/admin/dashboard" }
+            Referrer-Policy:
+              schema: { type: string, example: "no-referrer" }
+            Cache-Control:
+              schema: { type: string, example: "no-store" }
+            Set-Cookie:
+              schema: { type: string, example: "faw_admin_session=...; Path=/; HttpOnly; SameSite=Lax" }
+        '401':
+          description: Invalid or non-admin Magic Link token
 
   /admin/status:
     get:
@@ -48,6 +71,9 @@ paths:
     get:
       summary: Retrieve Active Gateway Settings
       description: Returns self-describing operational settings metadata (including timeouts.probe_timeout_sec), active values, categories, and override flags.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
       responses:
         '200':
           description: Active gateway settings
@@ -62,9 +88,14 @@ paths:
                     items: { type: string }
                     example: ["guard", "limits", "maintenance", "timeouts"]
                   settings: { type: array, items: { type: object } }
+        '401':
+          description: Unauthorized
     post:
       summary: Update Operational Gateway Settings
       description: Validates and persists operational setting overrides to the DuckDB system_settings sparse overlay without modifying config.yaml.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -80,11 +111,16 @@ paths:
           description: Settings updated successfully
         '400':
           description: Validation failed or invalid payload
+        '401':
+          description: Unauthorized
         '500':
           description: Failed to persist setting to DuckDB or reload runtime config
     put:
       summary: Update Operational Gateway Settings (PUT)
       description: Equivalent to POST /admin/settings; validates and persists operational setting overrides without modifying config.yaml.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -100,6 +136,8 @@ paths:
           description: Settings updated successfully
         '400':
           description: Validation failed or invalid payload
+        '401':
+          description: Unauthorized
         '500':
           description: Failed to persist setting to DuckDB or reload runtime config
 
@@ -107,6 +145,9 @@ paths:
     post:
       summary: Reset Setting or Filter Override to Baseline Default
       description: Deletes a DuckDB system_settings override (including "filters.<name>" keys) and restores the baseline config.yaml value in memory.
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
       requestBody:
         required: true
         content:
@@ -123,6 +164,8 @@ paths:
           description: Setting reset to baseline default successfully
         '400':
           description: Unknown or missing setting key
+        '401':
+          description: Unauthorized
         '500':
           description: Failed to delete override from DuckDB
 
@@ -2218,12 +2261,17 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Bearer API Key token provided via Authorization header (`faw_live_...` Agent key for Port 19410 Ingress; `faw_admin_...` Admin key for Port 19415 Admin Console/REST).
+      description: >
+        Bearer API Key token provided via Authorization header (`faw_live_...` Agent key for Port 19410 Ingress;
+        `faw_live_...` Admin role key for Port 19415 Admin Console/REST when non-loopback or when
+        `security.require_admin_auth_on_loopback: true` / `FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK=true`).
     SessionCookieAuth:
       type: apiKey
       in: cookie
       name: faw_admin_session
-      description: HttpOnly SameSite=Lax session cookie minted by `POST /admin/auth/session` for Admin Web Console access.
+      description: >
+        HttpOnly SameSite=Lax session cookie minted by `POST /admin/auth/session` or Magic Link `/admin/dashboard?token=...`.
+        Bound to a per-boot ephemeral RAM signing key and active Admin credential record (invalidated on gateway restart or key rotation).
 
   schemas:
     DashboardStatusResponse:
