@@ -18,6 +18,7 @@ security:
     block_private_ips: false        # Allow local/Docker bridge MCPs; cloud metadata (169.254.169.254) stays blocked
     allowed_domains: []
   strict_stdio_pinning: false       # Reject unpinned runners (npx/uvx/bunx), shell/interpreter wrappers, and unpinned docker run tags
+  # require_admin_auth_on_loopback: false  # Set true (or FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK=true) to enforce Admin key auth on 127.0.0.1:19415
 
 # Versioned Tool Source Revision Defaults (Zero-Egress)
 # Per-source overrides live in protocols/<id>.json update_policy

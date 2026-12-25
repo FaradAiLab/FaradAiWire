@@ -14,7 +14,15 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [retryAfterSec, setRetryAfterSec] = useState<number>(0)
-  const [envMode, setEnvMode] = useState<'docker' | 'local'>('docker')
+  const [envMode, setEnvMode] = useState<'docker' | 'local'>(() => {
+    if (typeof window !== 'undefined') {
+      const host = window.location.hostname.toLowerCase()
+      if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
+        return 'local'
+      }
+    }
+    return 'docker'
+  })
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
 
@@ -128,7 +136,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({ isOpen, onAuthenti
               Admin Console Locked
             </h2>
             <p className="text-xs text-muted mt-0.5 leading-relaxed">
-              Non-loopback and containerized gateways require an Admin Bootstrap Master Key to establish an{' '}
+              This gateway requires an Admin Bootstrap Master Key (non-loopback, containerized, or opt-in loopback auth) to establish an{' '}
               <code className="font-mono text-[11px] text-primary">HttpOnly</code> session cookie.
             </p>
           </div>

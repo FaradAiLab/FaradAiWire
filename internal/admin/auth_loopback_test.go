@@ -88,4 +88,37 @@ func TestAdminLoopbackAuth_OptInToggleAndFailFast(t *testing.T) {
 			t.Fatalf("expected validateAdminStartCredentials to pass with active Admin key, got %v", err)
 		}
 	})
+
+	t.Run("magic link redirect preserves fragment contract", func(t *testing.T) {
+		cfg := &config.Config{
+			AdminHost: "127.0.0.1",
+			AdminPort: 19415,
+			Security:  config.SecurityConfig{RequireAdminAuthOnLoopback: boolPtr(true)},
+		}
+		srv := NewAdminServer(AdminDependencies{Config: cfg, KeyStore: ks})
+		req := httptest.NewRequest(http.MethodGet, "/admin/dashboard?token="+adminToken, nil)
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 See Other, got %d", rr.Code)
+		}
+		if loc := rr.Header().Get("Location"); loc != "/admin/dashboard" {
+			t.Fatalf("Location = %q, want /admin/dashboard (no trailing #)", loc)
+		}
+		if ref := rr.Header().Get("Referrer-Policy"); ref != "no-referrer" {
+			t.Fatalf("Referrer-Policy = %q, want no-referrer", ref)
+		}
+		if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+		foundCookie := false
+		for _, c := range rr.Result().Cookies() {
+			if c.Name == adminSessionCookieName && c.Value != "" {
+				foundCookie = true
+			}
+		}
+		if !foundCookie {
+			t.Fatal("expected faw_admin_session cookie to be set on magic link redirect")
+		}
+	})
 }

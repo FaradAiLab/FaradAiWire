@@ -43,7 +43,13 @@ func newMCPAdminClient(adminURL, token string, customClient *http.Client) (*mcpA
 
 	tok := strings.TrimSpace(token)
 	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("ADMIN_API_KEY"))
+	}
+	if tok == "" {
 		tok = strings.TrimSpace(os.Getenv("FARADAIWIRE_ADMIN_TOKEN"))
+	}
+	if tok == "" && isLoopback {
+		tok = resolveAdminBearerTokenWithKeysPath(nil, true, "")
 	}
 
 	cli := customClient
