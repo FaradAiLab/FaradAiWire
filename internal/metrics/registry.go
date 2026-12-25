@@ -119,6 +119,23 @@ func (l promotionGateLabels) format() string {
 	return fmt.Sprintf(`l2_status=%q,verdict=%q`, l.l2Status, l.verdict)
 }
 
+type skillAuditLabels struct {
+	inputType string
+	verdict   string
+}
+
+func (l skillAuditLabels) format() string {
+	return fmt.Sprintf(`input_type=%q,verdict=%q`, l.inputType, l.verdict)
+}
+
+type skillAuditInputLabels struct {
+	inputType string
+}
+
+func (l skillAuditInputLabels) format() string {
+	return fmt.Sprintf(`input_type=%q`, l.inputType)
+}
+
 type resultLabels struct {
 	result string
 }
@@ -301,6 +318,9 @@ type Registry struct {
 	contractL2Cache *counterMap[resultLabels]
 	schemaDriftBlk  *counterMap[scopeLabels]
 	cutoverDuration *histMap[outcomeLabels]
+	skillAuditTotal *counterMap[skillAuditLabels]
+	skillAuditDur   *histMap[skillAuditInputLabels]
+	skillAuditBusy  atomic.Uint64
 	wsDropped       atomic.Uint64
 
 	droppedManualMu sync.RWMutex
@@ -334,6 +354,8 @@ func NewRegistry() *Registry {
 		contractL2Cache:  newCounterMap[resultLabels](),
 		schemaDriftBlk:   newCounterMap[scopeLabels](),
 		cutoverDuration:  newHistMap[outcomeLabels](defaultDurationBuckets),
+		skillAuditTotal:  newCounterMap[skillAuditLabels](),
+		skillAuditDur:    newHistMap[skillAuditInputLabels](defaultDurationBuckets),
 		droppedManual:    make(map[string]*atomic.Uint64),
 		droppedProviders: make(map[string]func() uint64),
 	}
@@ -555,6 +577,43 @@ func (r *Registry) ObserveCutoverDuration(outcome string, d time.Duration) {
 		norm = strings.ToLower(strings.TrimSpace(outcome))
 	}
 	r.cutoverDuration.observe(outcomeLabels{outcome: norm}, d.Seconds())
+}
+
+// ObserveSkillAudit records a completed or rejected HTTP skill-audit scan using bounded labels.
+func (r *Registry) ObserveSkillAudit(inputType, verdict string, d time.Duration) {
+	if r == nil {
+		return
+	}
+	it := normalizeSkillAuditInputType(inputType)
+	v := normalizeSkillAuditVerdict(verdict)
+	r.skillAuditTotal.add(skillAuditLabels{inputType: it, verdict: v}, 1)
+	r.skillAuditDur.observe(skillAuditInputLabels{inputType: it}, d.Seconds())
+}
+
+// IncSkillAuditBusy increments the counter for HTTP 503 SKILL_AUDIT_BUSY rejections.
+func (r *Registry) IncSkillAuditBusy() {
+	if r == nil {
+		return
+	}
+	r.skillAuditBusy.Add(1)
+}
+
+func normalizeSkillAuditInputType(inputType string) string {
+	switch strings.ToLower(strings.TrimSpace(inputType)) {
+	case "url", "files", "archive":
+		return strings.ToLower(strings.TrimSpace(inputType))
+	default:
+		return "other"
+	}
+}
+
+func normalizeSkillAuditVerdict(verdict string) string {
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "PASSED", "PASSED_PARTIAL", "FAILED", "INCOMPLETE", "ERROR", "REJECTED":
+		return strings.ToUpper(strings.TrimSpace(verdict))
+	default:
+		return "OTHER"
+	}
 }
 
 func normalizeRevisionAction(action string) string {
@@ -801,6 +860,25 @@ func (r *Registry) RenderPrometheus() string {
 		defaultDurationBuckets,
 		r.cutoverDuration.snapshot(outcomeLabels.format),
 	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_skill_audit_total",
+		"Total HTTP skill audit scans by bounded input type and verdict.",
+		r.skillAuditTotal.snapshot(skillAuditLabels.format),
+	)
+
+	writeHistogramMetric(&b,
+		"faradaiwire_skill_audit_duration_seconds",
+		"Latency distribution of HTTP skill audit scans in seconds.",
+		defaultDurationBuckets,
+		r.skillAuditDur.snapshot(skillAuditInputLabels.format),
+	)
+
+	b.WriteString("# HELP faradaiwire_skill_audit_busy_total Total HTTP 503 SKILL_AUDIT_BUSY rejections.\n")
+	b.WriteString("# TYPE faradaiwire_skill_audit_busy_total counter\n")
+	b.WriteString("faradaiwire_skill_audit_busy_total ")
+	b.WriteString(strconv.FormatUint(r.skillAuditBusy.Load(), 10))
+	b.WriteByte('\n')
 
 	b.WriteString("# HELP faradaiwire_ws_dropped_frames_total Total WebSocket frames dropped due to full client send buffers.\n")
 	b.WriteString("# TYPE faradaiwire_ws_dropped_frames_total counter\n")

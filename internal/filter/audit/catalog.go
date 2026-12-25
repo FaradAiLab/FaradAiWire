@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -8,6 +9,9 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 )
+
+// ErrInvalidRuleID is returned when a caller requests disabling an unknown skill-audit rule ID.
+var ErrInvalidRuleID = errors.New("unknown skill-audit rule ID")
 
 // ThreatCategory defines the canonical high-level security category for audit findings.
 type ThreatCategory string
@@ -425,6 +429,25 @@ func ListRuleCatalog() (RuleCatalogSummary, error) {
 		ActiveRules:        active,
 		ExcludedCategories: excludedPolicyCategories(),
 	}, nil
+}
+
+// ValidateDisabledRuleIDs checks that every normalized rule ID in disabled exists in catalog.ActiveRules.
+func ValidateDisabledRuleIDs(disabled []string, catalog RuleCatalogSummary) error {
+	known := make(map[string]bool, len(catalog.ActiveRules))
+	for _, r := range catalog.ActiveRules {
+		known[r.ID] = true
+	}
+	_, normalized := normalizeDisabledRules(disabled)
+	var unknown []string
+	for _, id := range normalized {
+		if !known[id] {
+			unknown = append(unknown, id)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidRuleID, strings.Join(unknown, ", "))
+	}
+	return nil
 }
 
 func excludedPolicyCategories() []ExcludedCategoryInfo {

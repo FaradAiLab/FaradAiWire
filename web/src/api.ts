@@ -728,4 +728,179 @@ export const api = {
       `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/revoke`,
       { method: 'POST', body: JSON.stringify({ reason }) }
     ),
+
+  // HTTP Skill Security Audit & Rule Catalog (ADR-0070)
+  getSkillAuditRules: (signal?: AbortSignal) =>
+    request<SkillAuditRuleCatalogResponse>('/admin/skill-audit/rules', { signal }),
+
+  postSkillAuditJSON: (payload: SkillAuditJSONRequest, signal?: AbortSignal) =>
+    request<SkillAuditRunReport>('/admin/skill-audit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  postSkillAuditArchive: (
+    file: File,
+    opts: { failOn?: string; disableRules?: string[]; timeoutSeconds?: number } = {},
+    signal?: AbortSignal
+  ) => postSkillAuditArchiveImpl(file, opts, signal),
+}
+
+export interface SkillAuditRuleMetadata {
+  id: string
+  name: string
+  source: string
+  category: string
+  severity: string
+  description: string
+  engine: string
+}
+
+export interface SkillAuditExcludedCategory {
+  id: string
+  name: string
+  reason: string
+}
+
+export interface SkillAuditCapabilities {
+  remote_git: boolean
+  encrypted_zip: boolean
+}
+
+export interface SkillAuditRuleCatalogResponse {
+  active_rules: SkillAuditRuleMetadata[]
+  excluded_categories: SkillAuditExcludedCategory[]
+  capabilities: SkillAuditCapabilities
+}
+
+export interface SkillAuditInlineFile {
+  path: string
+  content: string
+}
+
+export interface SkillAuditJSONRequest {
+  url?: string
+  files?: SkillAuditInlineFile[]
+  fail_on?: 'info' | 'warning' | 'high' | 'critical'
+  disabled_rules?: string[]
+  timeout_seconds?: number
+}
+
+export interface SkillAuditScannedFile {
+  path: string
+  language: string
+  bytes: number
+  lines: number
+  status: 'clean' | 'warning' | 'flagged' | 'truncated'
+}
+
+export interface SkillAuditUnscannedFile {
+  file_path: string
+  reason: string
+  skill?: string
+}
+
+export interface SkillAuditIssue {
+  file_path: string
+  line_num: number
+  end_line_num?: number
+  code: string
+  severity: string
+  category: string
+  reason: string
+  rule_id?: string
+  source?: string
+}
+
+export interface SkillAuditSkillReport {
+  name: string
+  root_path: string
+  manifest?: string
+  verdict: 'PASSED' | 'PASSED_PARTIAL' | 'FAILED' | 'INCOMPLETE' | 'ERROR'
+  scanned_files_count: number
+  scanned_files: SkillAuditScannedFile[]
+  issues: SkillAuditIssue[]
+  issues_truncated?: boolean
+  unscanned_files: SkillAuditUnscannedFile[]
+}
+
+export interface SkillAuditTargetReport {
+  target: string
+  verdict: 'PASSED' | 'PASSED_PARTIAL' | 'FAILED' | 'INCOMPLETE' | 'ERROR'
+  duration_ms: number
+  scanned_files_count: number
+  files_by_language: Record<string, number>
+  skills: SkillAuditSkillReport[]
+  skipped_lockfiles?: string[]
+  issues_truncated?: boolean
+  error?: string
+}
+
+export interface SkillAuditRunSummary {
+  targets_total: number
+  targets_errored: number
+  skills_total: number
+  skills_passed: number
+  skills_failed: number
+  skills_incomplete: number
+  issues_total: number
+  unscanned_files_total: number
+}
+
+export interface SkillAuditRunReport {
+  schema_version: string
+  verdict: 'PASSED' | 'PASSED_PARTIAL' | 'FAILED' | 'INCOMPLETE' | 'ERROR'
+  fail_on: string
+  disabled_rules: string[]
+  disclaimer: string
+  duration_ms: number
+  summary: SkillAuditRunSummary
+  targets: SkillAuditTargetReport[]
+}
+
+import { sanitizeArchiveFilenameHeader } from './components/skill-audit/sanitize'
+export { sanitizeArchiveFilenameHeader }
+
+async function postSkillAuditArchiveImpl(
+  file: File,
+  opts: { failOn?: string; disableRules?: string[]; timeoutSeconds?: number },
+  signal?: AbortSignal
+): Promise<SkillAuditRunReport> {
+  const params = new URLSearchParams()
+  if (opts.failOn) params.set('fail_on', opts.failOn)
+  if (opts.timeoutSeconds) params.set('timeout_seconds', String(opts.timeoutSeconds))
+  for (const ruleId of opts.disableRules ?? []) {
+    if (ruleId.trim()) params.append('disable_rule', ruleId.trim())
+  }
+  const qs = params.toString()
+  const path = qs ? `/admin/skill-audit/archive?${qs}` : '/admin/skill-audit/archive'
+
+  // Dedicated upload call: send ONLY Content-Type: application/zip (never default application/json).
+  const res = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/zip',
+      'X-Archive-Filename': sanitizeArchiveFilenameHeader(file.name),
+    },
+    body: file,
+    signal,
+  })
+
+  if (!res.ok) {
+    dispatchUnauthorizedIfNeeded(res.status)
+    const rawRetry = res.headers.get('Retry-After')
+    const parsedRetry = rawRetry && /^\d+$/.test(rawRetry.trim()) ? Number.parseInt(rawRetry.trim(), 10) : undefined
+    let data: unknown = null
+    const text = await res.text()
+    try {
+      data = text ? JSON.parse(text) : null
+    } catch {
+      data = null
+    }
+    throw toProbeError(data, text || `HTTP ${res.status}`, res.status, parsedRetry)
+  }
+
+  return res.json() as Promise<SkillAuditRunReport>
 }

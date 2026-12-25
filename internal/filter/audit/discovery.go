@@ -33,6 +33,7 @@ type DiscoveredFile struct {
 	Language     string
 	Kind         FileKind
 	ArtifactType string
+	Size         int64
 }
 
 // DiscoveredSkill groups a Skill manifest and all files inside its boundary (or _shared).
@@ -367,6 +368,7 @@ func classifyFile(fullPath, relSlash string, info os.FileInfo) (DiscoveredFile, 
 			RelPath:      relSlash,
 			Kind:         FileKindArchive,
 			ArtifactType: archType,
+			Size:         info.Size(),
 		}, "", "", true
 	}
 
@@ -377,6 +379,7 @@ func classifyFile(fullPath, relSlash string, info os.FileInfo) (DiscoveredFile, 
 			RelPath:      relSlash,
 			Kind:         FileKindBinary,
 			ArtifactType: fmt.Sprintf("Extension %s", ext),
+			Size:         info.Size(),
 		}, "", "", true
 	}
 
@@ -402,6 +405,7 @@ func classifyFile(fullPath, relSlash string, info os.FileInfo) (DiscoveredFile, 
 			RelPath:      relSlash,
 			Kind:         FileKindArchive,
 			ArtifactType: archType,
+			Size:         info.Size(),
 		}, "", "", true
 	}
 
@@ -411,6 +415,7 @@ func classifyFile(fullPath, relSlash string, info os.FileInfo) (DiscoveredFile, 
 			RelPath:      relSlash,
 			Kind:         FileKindBinary,
 			ArtifactType: binType,
+			Size:         info.Size(),
 		}, "", "", true
 	}
 
@@ -424,6 +429,7 @@ func classifyFile(fullPath, relSlash string, info os.FileInfo) (DiscoveredFile, 
 		RelPath:  relSlash,
 		Language: lang,
 		Kind:     FileKindText,
+		Size:     info.Size(),
 	}, "", "", true
 }
 

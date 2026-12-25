@@ -1,7 +1,7 @@
 import React from 'react'
-import { LayoutDashboard, Network, Bot, ScrollText, ShieldCheck } from 'lucide-react'
+import { LayoutDashboard, Network, Bot, ScrollText, ShieldCheck, ScanSearch } from 'lucide-react'
 
-export type TabId = 'overview' | 'protocols' | 'agents' | 'guardrails' | 'audit'
+export type TabId = 'overview' | 'protocols' | 'agents' | 'guardrails' | 'skill-audit' | 'audit'
 
 interface NavigationProps {
   activeTab: TabId
@@ -25,6 +25,7 @@ export const Navigation: React.FC<NavigationProps> = ({
     { id: 'protocols' as TabId, label: 'Tool Sources', icon: Network, badge: protocolCount },
     { id: 'agents' as TabId, label: 'Profiles', icon: Bot, badge: agentCount },
     { id: 'guardrails' as TabId, label: 'Security Guardrails', icon: ShieldCheck, badge: policyPackCount },
+    { id: 'skill-audit' as TabId, label: 'Skill Audit', icon: ScanSearch },
     { id: 'audit' as TabId, label: 'Audit Logs', icon: ScrollText },
   ]
 

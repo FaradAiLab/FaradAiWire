@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -120,13 +121,20 @@ func splitNormalizedLines(content string) []string {
 	return strings.Split(content, "\n")
 }
 
-func scanTextContent(relPath, ext, content string, rules []AuditRule, disabled map[string]bool) []Issue {
+func scanTextContent(ctx context.Context, relPath, ext, content string, rules []AuditRule, disabled map[string]bool) ([]Issue, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var issues []Issue
 	lines := splitNormalizedLines(content)
 
 	// 1. Unicode steganography & Trojan Source checks (whole-file line scan with pure-ASCII fast path)
 	if !disabled["audit:unicode-invisible-bidi"] || !disabled["audit:unicode-tag-smuggling"] || !disabled["audit:unicode-homoglyph"] {
-		issues = append(issues, scanUnicodeStegoLines(relPath, ext, content, lines, disabled)...)
+		stegoIssues, err := scanUnicodeStegoLines(ctx, relPath, ext, content, lines, disabled)
+		if err != nil {
+			return nil, err
+		}
+		issues = append(issues, stegoIssues...)
 	}
 
 	// 2. Three-context segmentation + pre-partitioned rules + hoisted canonicalization
@@ -134,6 +142,9 @@ func scanTextContent(relPath, ext, content string, rules []AuditRule, disabled m
 	segments := segmentLines(ext, lines)
 
 	for _, seg := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(seg.RawLine) == "" {
 			continue
 		}
@@ -163,21 +174,41 @@ func scanTextContent(relPath, ext, content string, rules []AuditRule, disabled m
 
 		switch seg.Scope {
 		case ScopeMarkdownProse:
-			issues = append(issues, evalRulesAgainstVariants(relPath, seg, scoped.prose, rawVariants, scoped.secretPatterns)...)
+			segIssues, err := evalRulesAgainstVariants(ctx, relPath, seg, scoped.prose, rawVariants, scoped.secretPatterns)
+			if err != nil {
+				return nil, err
+			}
+			issues = append(issues, segIssues...)
 		case ScopeFencedCode:
 			if strings.TrimSpace(seg.CodeOnlyLine) != "" {
-				issues = append(issues, evalRulesAgainstVariants(relPath, seg, scoped.fencedCodeOnly, getCodeVariants(), scoped.secretPatterns)...)
+				segIssues, err := evalRulesAgainstVariants(ctx, relPath, seg, scoped.fencedCodeOnly, getCodeVariants(), scoped.secretPatterns)
+				if err != nil {
+					return nil, err
+				}
+				issues = append(issues, segIssues...)
 			}
-			issues = append(issues, evalRulesAgainstVariants(relPath, seg, scoped.fencedRaw, rawVariants, scoped.secretPatterns)...)
+			segIssues, err := evalRulesAgainstVariants(ctx, relPath, seg, scoped.fencedRaw, rawVariants, scoped.secretPatterns)
+			if err != nil {
+				return nil, err
+			}
+			issues = append(issues, segIssues...)
 		case ScopeSourceCode:
 			if strings.TrimSpace(seg.CodeOnlyLine) != "" {
-				issues = append(issues, evalRulesAgainstVariants(relPath, seg, scoped.sourceCodeOnly, getCodeVariants(), scoped.secretPatterns)...)
+				segIssues, err := evalRulesAgainstVariants(ctx, relPath, seg, scoped.sourceCodeOnly, getCodeVariants(), scoped.secretPatterns)
+				if err != nil {
+					return nil, err
+				}
+				issues = append(issues, segIssues...)
 			}
-			issues = append(issues, evalRulesAgainstVariants(relPath, seg, scoped.sourceRaw, rawVariants, scoped.secretPatterns)...)
+			segIssues, err := evalRulesAgainstVariants(ctx, relPath, seg, scoped.sourceRaw, rawVariants, scoped.secretPatterns)
+			if err != nil {
+				return nil, err
+			}
+			issues = append(issues, segIssues...)
 		}
 	}
 
-	return issues
+	return issues, nil
 }
 
 func canonicalizeCached(input string, stackBuf *[1]string) []string {
@@ -188,12 +219,17 @@ func canonicalizeCached(input string, stackBuf *[1]string) []string {
 	return dlp.CanonicalizePayload(input)
 }
 
-func evalRulesAgainstVariants(relPath string, seg textSegment, rules []AuditRule, variants []string, secretPatterns []*regexp.Regexp) []Issue {
+func evalRulesAgainstVariants(ctx context.Context, relPath string, seg textSegment, rules []AuditRule, variants []string, secretPatterns []*regexp.Regexp) ([]Issue, error) {
 	if len(rules) == 0 || len(variants) == 0 {
-		return nil
+		return nil, nil
 	}
 	var issues []Issue
-	for _, r := range rules {
+	for i, r := range rules {
+		if i&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		var matchedLoc []int
 		matchedVariant := ""
 		for _, v := range variants {
@@ -219,7 +255,7 @@ func evalRulesAgainstVariants(relPath string, seg textSegment, rules []AuditRule
 			Source:     r.Source,
 		})
 	}
-	return issues
+	return issues, nil
 }
 
 func buildIssueSnippet(r AuditRule, rawLine, matchedVariant string, matchedLoc []int, secretPatterns []*regexp.Regexp) string {
@@ -518,23 +554,29 @@ func stripLineComment(line string) string {
 }
 
 func scanUnicodeStego(relPath, ext, content string, disabled map[string]bool) []Issue {
-	return scanUnicodeStegoLines(relPath, ext, content, splitNormalizedLines(content), disabled)
+	issues, _ := scanUnicodeStegoLines(context.Background(), relPath, ext, content, splitNormalizedLines(content), disabled)
+	return issues
 }
 
-func scanUnicodeStegoLines(relPath, ext, content string, lines []string, disabled map[string]bool) []Issue {
+func scanUnicodeStegoLines(ctx context.Context, relPath, ext, content string, lines []string, disabled map[string]bool) ([]Issue, error) {
 	if !hasNonASCII(content) {
-		return nil
+		return nil, nil
 	}
 	var issues []Issue
 	isMarkdown := ext == ".md" || ext == ".mdc"
 
 	for i, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !hasNonASCII(line) {
 			continue
 		}
 		lineNum := i + 1
 		foundZW := false
+		zwOffset := -1
 		foundTag := false
+		tagOffset := -1
 
 		for idx, r := range line {
 			// Skip legitimate UTF-8 BOM at byte 0 of line 1
@@ -542,18 +584,28 @@ func scanUnicodeStegoLines(relPath, ext, content string, lines []string, disable
 				continue
 			}
 			if r >= 0xE0000 && r <= 0xE007F {
+				if !foundTag {
+					tagOffset = idx
+				}
 				foundTag = true
 			} else if isInvisibleOrBidiRune(r) {
+				if !foundZW {
+					zwOffset = idx
+				}
 				foundZW = true
+			}
+			if foundZW && foundTag {
+				break
 			}
 		}
 
 		if foundZW && !disabled["audit:unicode-invisible-bidi"] {
+			win := snippetAroundMatch(line, zwOffset, zwOffset+1, maxSnippetChars)
 			issues = append(issues, Issue{
 				FilePath:   relPath,
 				LineNum:    lineNum,
 				EndLineNum: lineNum,
-				Code:       truncateSnippet(escapeUnicodePreview(line), maxSnippetChars),
+				Code:       truncateSnippet(escapeUnicodePreview(win), maxSnippetChars),
 				Severity:   SeverityCritical,
 				Category:   CategoryUnicodeStego,
 				Reason:     "Invisible zero-width or bidirectional Trojan Source Unicode character detected",
@@ -563,11 +615,12 @@ func scanUnicodeStegoLines(relPath, ext, content string, lines []string, disable
 		}
 
 		if foundTag && !disabled["audit:unicode-tag-smuggling"] {
+			win := snippetAroundMatch(line, tagOffset, tagOffset+1, maxSnippetChars)
 			issues = append(issues, Issue{
 				FilePath:   relPath,
 				LineNum:    lineNum,
 				EndLineNum: lineNum,
-				Code:       truncateSnippet(escapeUnicodePreview(line), maxSnippetChars),
+				Code:       truncateSnippet(escapeUnicodePreview(win), maxSnippetChars),
 				Severity:   SeverityCritical,
 				Category:   CategoryUnicodeStego,
 				Reason:     "Hidden ASCII instruction payload encoded via Unicode Tag characters (U+E0000-U+E007F)",
@@ -577,6 +630,9 @@ func scanUnicodeStegoLines(relPath, ext, content string, lines []string, disable
 		}
 
 		if !disabled["audit:unicode-homoglyph"] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			checkLine := line
 			if isMarkdown && strings.IndexByte(line, '$') >= 0 {
 				checkLine = latexMathRe.ReplaceAllString(line, " ")
@@ -596,7 +652,7 @@ func scanUnicodeStegoLines(relPath, ext, content string, lines []string, disable
 			}
 		}
 	}
-	return issues
+	return issues, nil
 }
 
 func hasNonASCII(s string) bool {

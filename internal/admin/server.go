@@ -142,6 +142,7 @@ type AdminServer struct {
 	settingsCache        *settings.Cache
 	wsHub                *WSHub
 	loginLimiter         *adminLoginLimiter
+	skillAuditGate       *skillAuditGate
 	activeSessionChecker func(agentName string) bool
 	metrics              *metrics.Registry
 	auditLogDroppedFn    func() uint64
@@ -195,6 +196,7 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		isDrainingFn:         deps.IsDrainingFn,
 		wsHub:                hub,
 		loginLimiter:         newAdminLoginLimiter(),
+		skillAuditGate:       newSkillAuditGate(skillAuditMaxActive, skillAuditMaxWaiting),
 	}
 	s.cfgPtr.Store(deps.Config)
 	s.pipelinePtr.Store(deps.Pipeline)
@@ -539,6 +541,11 @@ func (a *AdminServer) Handler() http.Handler {
 	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/reject", a.handleRejectRevision, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/rollback", a.handleRollbackRevision, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/revoke", a.handleRevokeRevision, http.MethodPost)
+
+	// HTTP Skill Security Audit & Rule Catalog endpoints (ADR-0070)
+	registerExactMethods(apiMux, "/admin/skill-audit/rules", a.handleGetSkillAuditRules, http.MethodGet)
+	registerExactMethods(apiMux, "/admin/skill-audit", a.handlePostSkillAudit, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/skill-audit/archive", a.handlePostSkillAuditArchive, http.MethodPost)
 
 	// blockedOnAdmin lists MCP protocol paths that must never be served on the admin port.
 	// These are strictly proxy-only endpoints; serving them here would violate port segregation.

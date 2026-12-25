@@ -81,6 +81,12 @@ func AuditRemoteTarget(ctx context.Context, rawURL string) (*AuditReport, error)
 	return AuditRemoteTargetWithOptions(ctx, rawURL, DefaultAuditOptions())
 }
 
+// IsGitAvailable reports whether the git CLI binary is installed in PATH.
+func IsGitAvailable() bool {
+	_, err := exec.LookPath("git")
+	return err == nil
+}
+
 // AuditRemoteTargetWithOptions securely clones and audits a remote repository or GitHub
 // subdirectory URL inside an isolated 0700 ephemeral sandbox with active size/timeout enforcement.
 func AuditRemoteTargetWithOptions(ctx context.Context, rawURL string, opts AuditOptions) (*AuditReport, error) {
@@ -95,6 +101,15 @@ func AuditRemoteTargetWithOptions(ctx context.Context, rawURL string, opts Audit
 	}
 
 	return auditRemoteWithConfig(ctx, rawURL, "", "", opts, cfg)
+}
+
+// AuditRemoteHTTPTargetWithOptions validates strict http/https scheme rules before cloning via
+// the pinned SSRF-safe git proxy.
+func AuditRemoteHTTPTargetWithOptions(ctx context.Context, rawURL string, opts AuditOptions) (*AuditReport, error) {
+	if err := ValidateHTTPRemoteURL(rawURL); err != nil {
+		return nil, err
+	}
+	return AuditRemoteTargetWithOptions(ctx, strings.TrimSpace(rawURL), opts)
 }
 
 func auditRemoteWithConfig(
@@ -116,6 +131,12 @@ func auditRemoteWithConfig(
 		cfg.timeout = DefaultRemoteTimeout
 	}
 
+	// Check git availability BEFORE DNS/SSRF validation so minimal containers fail fast with 501.
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return nil, ErrRemoteAuditUnavailable
+	}
+
 	// Create deadline context BEFORE DNS validation so slow/tarpitted DNS honors --timeout.
 	fetchCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
@@ -134,25 +155,27 @@ func auditRemoteWithConfig(
 		}
 	}
 
-	gitBin, err := exec.LookPath("git")
-	if err != nil {
-		return nil, errors.New("git binary not found in system PATH; git is required to audit remote repositories")
-	}
-
+	var proxy *pinnedGitProxy
 	proxyURL := ""
-	if !cfg.skipURLGuardForLocalTest && (strings.HasPrefix(cleanURL, "http://") || strings.HasPrefix(cleanURL, "https://")) {
-		pURL, closeProxy, proxyErr := startPinnedGitProxy(fetchCtx, nil)
+	lowerCleanURL := strings.ToLower(cleanURL)
+	if !cfg.skipURLGuardForLocalTest && (strings.HasPrefix(lowerCleanURL, "http://") || strings.HasPrefix(lowerCleanURL, "https://")) {
+		p, proxyErr := startPinnedGitProxy(fetchCtx, nil)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}
-		defer closeProxy()
-		proxyURL = pURL
+		defer p.Close()
+		proxy = p
+		proxyURL = p.URL
+	}
+	var blockedFn func() bool
+	if proxy != nil {
+		blockedFn = proxy.BlockedSSRF
 	}
 
 	cloneURL := cleanURL
 	targetRef := overrideRef
 	targetSubdir := overrideSubdir
-	allowSSH := !cfg.allowFileProtocolInTestRepo && (strings.HasPrefix(cleanURL, "git@") || strings.HasPrefix(cleanURL, "ssh://"))
+	allowSSH := !cfg.allowFileProtocolInTestRepo && (strings.HasPrefix(cleanURL, "git@") || strings.HasPrefix(lowerCleanURL, "ssh://"))
 
 	env := buildHardenedGitEnv(cfg.allowFileProtocolInTestRepo)
 
@@ -163,7 +186,7 @@ func auditRemoteWithConfig(
 		}
 		if isTree {
 			resolvedRef, resolvedSubdir, refErr := resolveGitHubSubdirRef(fetchCtx, repoURL, treeRest, func(c context.Context, rURL string) ([]string, error) {
-				return listRemoteRefs(c, gitBin, env, rURL, cfg.allowFileProtocolInTestRepo, allowSSH, proxyURL)
+				return listRemoteRefsWithSSRF(c, gitBin, env, rURL, cfg.allowFileProtocolInTestRepo, allowSSH, proxyURL, blockedFn)
 			})
 			if refErr != nil {
 				return nil, refErr
@@ -188,21 +211,21 @@ func auditRemoteWithConfig(
 
 	isSparse := targetSubdir != "" && targetSubdir != "."
 	cloneArgs := buildCloneArgsWithProxy(cloneURL, tmpDir, targetRef, targetSubdir, cfg.allowFileProtocolInTestRepo, allowSSH, proxyURL)
-	if err := runGitCommandWithSizeGuard(fetchCtx, gitBin, env, cloneArgs, tmpDir, cfg.maxDownloadBytes); err != nil {
+	if err := runGitCommandWithSizeGuardAndSSRF(fetchCtx, gitBin, env, cloneArgs, tmpDir, cfg.maxDownloadBytes, blockedFn); err != nil {
 		return nil, err
 	}
 
 	if isSparse {
 		sparseArgs := buildHardenedConfigArgsForTarget(cfg.allowFileProtocolInTestRepo, allowSSH, proxyURL)
 		sparseArgs = append(sparseArgs, "-C", tmpDir, "sparse-checkout", "set", "--no-cone", "--", "/"+targetSubdir)
-		if err := runGitCommandWithSizeGuard(fetchCtx, gitBin, env, sparseArgs, tmpDir, cfg.maxDownloadBytes); err != nil {
+		if err := runGitCommandWithSizeGuardAndSSRF(fetchCtx, gitBin, env, sparseArgs, tmpDir, cfg.maxDownloadBytes, blockedFn); err != nil {
 			return nil, fmt.Errorf("configure sparse-checkout: %w", err)
 		}
 
 		// Clone already set HEAD to --branch=<ref>; use fixed "HEAD --" to avoid git ref option injection.
 		checkoutArgs := buildHardenedConfigArgsForTarget(cfg.allowFileProtocolInTestRepo, allowSSH, proxyURL)
 		checkoutArgs = append(checkoutArgs, "-C", tmpDir, "checkout", "HEAD", "--")
-		if err := runGitCommandWithSizeGuard(fetchCtx, gitBin, env, checkoutArgs, tmpDir, cfg.maxDownloadBytes); err != nil {
+		if err := runGitCommandWithSizeGuardAndSSRF(fetchCtx, gitBin, env, checkoutArgs, tmpDir, cfg.maxDownloadBytes, blockedFn); err != nil {
 			return nil, fmt.Errorf("sparse checkout target: %w", err)
 		}
 	}
@@ -235,8 +258,7 @@ func auditRemoteWithConfig(
 		return nil, err
 	}
 
-	report.Target = redactedURL
-	report.RootPath = redactedURL
+	scrubTempDirFromReport(report, tmpDir, redactedURL)
 	return report, nil
 }
 
@@ -313,6 +335,10 @@ func buildCloneArgsWithProxy(cloneURL, tmpDir, ref, subdir string, allowFileProt
 }
 
 func listRemoteRefs(ctx context.Context, gitBin string, env []string, repoURL string, allowFileProtocol, allowSSH bool, proxyURL string) ([]string, error) {
+	return listRemoteRefsWithSSRF(ctx, gitBin, env, repoURL, allowFileProtocol, allowSSH, proxyURL, nil)
+}
+
+func listRemoteRefsWithSSRF(ctx context.Context, gitBin string, env []string, repoURL string, allowFileProtocol, allowSSH bool, proxyURL string, blockedFn func() bool) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -350,6 +376,15 @@ func listRemoteRefs(ctx context.Context, gitBin string, env []string, repoURL st
 	reaped = true
 	procMu.Unlock()
 
+	if blockedFn != nil && blockedFn() {
+		return nil, ErrSSRFBlocked
+	}
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("remote git ls-remote timed out: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("remote git ls-remote aborted: %w", ctx.Err())
+	}
 	if waitErr != nil {
 		return nil, fmt.Errorf("git ls-remote failed (%w): %s", waitErr, redactCredentialsInText(strings.TrimSpace(errBuf.String())))
 	}
@@ -390,6 +425,18 @@ func runGitCommandWithSizeGuard(
 	args []string,
 	watchDir string,
 	maxBytes int64,
+) error {
+	return runGitCommandWithSizeGuardAndSSRF(ctx, gitBin, env, args, watchDir, maxBytes, nil)
+}
+
+func runGitCommandWithSizeGuardAndSSRF(
+	ctx context.Context,
+	gitBin string,
+	env []string,
+	args []string,
+	watchDir string,
+	maxBytes int64,
+	blockedFn func() bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -459,6 +506,9 @@ func runGitCommandWithSizeGuard(
 
 	if exceeded.Load() {
 		return ErrRemoteTooLarge
+	}
+	if blockedFn != nil && blockedFn() {
+		return ErrSSRFBlocked
 	}
 	if ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

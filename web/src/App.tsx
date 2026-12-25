@@ -32,6 +32,9 @@ const SecurityGuardrailsTab = React.lazy(() =>
 const AuditLogsTab = React.lazy(() =>
   import('./components/AuditLogsTab').then((m) => ({ default: m.AuditLogsTab }))
 )
+const SkillAuditTab = React.lazy(() =>
+  import('./components/skill-audit/SkillAuditTab').then((m) => ({ default: m.SkillAuditTab }))
+)
 
 import { SettingsModal } from './components/SettingsModal'
 
@@ -40,6 +43,7 @@ const VALID_TABS: readonly TabId[] = [
   'protocols',
   'agents',
   'guardrails',
+  'skill-audit',
   'audit',
 ]
 
@@ -361,6 +365,8 @@ export const App: React.FC = () => {
             onSubTabChange={handleGuardrailSubTabChange}
           />
         )
+      case 'skill-audit':
+        return <SkillAuditTab />
       case 'audit':
         return (
           <AuditLogsTab

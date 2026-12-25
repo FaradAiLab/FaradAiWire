@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,12 +65,32 @@ func newPinnedDialer(lookupFn ipLookupFunc) func(ctx context.Context, network, a
 	}
 }
 
+type pinnedGitProxy struct {
+	URL         string
+	ssrfBlocked atomic.Bool
+	closeFn     func()
+}
+
+func (p *pinnedGitProxy) BlockedSSRF() bool {
+	return p != nil && p.ssrfBlocked.Load()
+}
+
+func (p *pinnedGitProxy) Close() {
+	if p != nil && p.closeFn != nil {
+		p.closeFn()
+	}
+}
+
 // startPinnedGitProxy starts a loopback HTTP/CONNECT proxy that validates DNS/IP addresses immediately
 // before dialing and disables HTTP redirects, eliminating DNS-rebinding TOCTOU and redirect SSRF.
-func startPinnedGitProxy(ctx context.Context, lookupFn ipLookupFunc) (string, func(), error) {
+func startPinnedGitProxy(ctx context.Context, lookupFn ipLookupFunc) (*pinnedGitProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", nil, fmt.Errorf("listen pinned git proxy: %w", err)
+		return nil, fmt.Errorf("listen pinned git proxy: %w", err)
+	}
+
+	proxy := &pinnedGitProxy{
+		URL: "http://" + ln.Addr().String(),
 	}
 
 	pinnedDial := newPinnedDialer(lookupFn)
@@ -85,21 +106,24 @@ func startPinnedGitProxy(ctx context.Context, lookupFn ipLookupFunc) (string, fu
 		},
 	}
 
+	proxyCtx, cancelProxy := context.WithCancel(ctx)
+
 	var srv *http.Server
 	srv = &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodConnect {
-				handlePinnedConnect(r.Context(), w, r, pinnedDial)
+				handlePinnedConnect(proxyCtx, w, r, pinnedDial, &proxy.ssrfBlocked)
 				return
 			}
-			handlePinnedHTTPForward(w, r, httpClient)
+			handlePinnedHTTPForward(w, r, httpClient, &proxy.ssrfBlocked)
 		}),
 	}
 
 	var closeOnce sync.Once
-	closeFn := func() {
+	proxy.closeFn = func() {
 		closeOnce.Do(func() {
+			cancelProxy()
 			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(shutCtx)
@@ -109,14 +133,14 @@ func startPinnedGitProxy(ctx context.Context, lookupFn ipLookupFunc) (string, fu
 	}
 
 	go func() {
-		<-ctx.Done()
-		closeFn()
+		<-proxyCtx.Done()
+		proxy.Close()
 	}()
 	go func() {
 		_ = srv.Serve(ln)
 	}()
 
-	return "http://" + ln.Addr().String(), closeFn, nil
+	return proxy, nil
 }
 
 func handlePinnedConnect(
@@ -124,12 +148,21 @@ func handlePinnedConnect(
 	w http.ResponseWriter,
 	r *http.Request,
 	pinnedDial func(context.Context, string, string) (net.Conn, error),
+	ssrfBlocked *atomic.Bool,
 ) {
-	targetConn, err := pinnedDial(ctx, "tcp", r.Host)
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+	stopReqCancel := context.AfterFunc(r.Context(), cancelDial)
+	defer stopReqCancel()
+
+	targetConn, err := pinnedDial(dialCtx, "tcp", r.Host)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, ErrSSRFBlocked) {
 			status = http.StatusForbidden
+			if ssrfBlocked != nil {
+				ssrfBlocked.Store(true)
+			}
 		}
 		http.Error(w, err.Error(), status)
 		return
@@ -146,18 +179,25 @@ func handlePinnedConnect(
 		_ = targetConn.Close()
 		return
 	}
-
-	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+	defer func() {
 		_ = clientConn.Close()
 		_ = targetConn.Close()
+	}()
+
+	// http.Server.Shutdown does not close hijacked CONNECT tunnels; close both ends promptly on cancel.
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = clientConn.Close()
+		_ = targetConn.Close()
+	})
+	defer stopClose()
+
+	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
 	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
 		buffered := make([]byte, bufRW.Reader.Buffered())
 		if n, readErr := io.ReadFull(bufRW, buffered); readErr == nil && n > 0 {
 			if _, wErr := targetConn.Write(buffered[:n]); wErr != nil {
-				_ = clientConn.Close()
-				_ = targetConn.Close()
 				return
 			}
 		}
@@ -180,11 +220,9 @@ func handlePinnedConnect(
 		}
 	}()
 	wg.Wait()
-	_ = clientConn.Close()
-	_ = targetConn.Close()
 }
 
-func handlePinnedHTTPForward(w http.ResponseWriter, r *http.Request, client *http.Client) {
+func handlePinnedHTTPForward(w http.ResponseWriter, r *http.Request, client *http.Client, ssrfBlocked *atomic.Bool) {
 	req := r.Clone(r.Context())
 	req.RequestURI = ""
 	if req.URL.Scheme == "" {
@@ -200,6 +238,9 @@ func handlePinnedHTTPForward(w http.ResponseWriter, r *http.Request, client *htt
 		status := http.StatusBadGateway
 		if errors.Is(err, ErrSSRFBlocked) {
 			status = http.StatusForbidden
+			if ssrfBlocked != nil {
+				ssrfBlocked.Store(true)
+			}
 		}
 		http.Error(w, err.Error(), status)
 		return

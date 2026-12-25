@@ -12,12 +12,36 @@ import (
 	"strings"
 )
 
-// ErrSSRFBlocked is returned when a remote repository URL resolves to a restricted local/private/metadata network.
-var ErrSSRFBlocked = errors.New("remote URL blocked by SSRF protection (loopback, private, link-local, or cloud metadata address)")
+var (
+	// ErrSSRFBlocked is returned when a remote repository URL resolves to a restricted local/private/metadata network.
+	ErrSSRFBlocked = errors.New("remote URL blocked by SSRF protection (loopback, private, link-local, or cloud metadata address)")
+	// ErrRemoteAuditUnavailable is returned when git is absent from the runtime environment.
+	ErrRemoteAuditUnavailable = errors.New("git binary not found in system PATH; git is required to audit remote repositories")
+	// ErrInvalidRemoteURL is returned when a remote URL is malformed or contains illegal characters.
+	ErrInvalidRemoteURL = errors.New("invalid remote repository URL")
+	// ErrUnsupportedURLScheme is returned when an HTTP audit request uses a scheme other than http/https.
+	ErrUnsupportedURLScheme = errors.New("only http:// and https:// remote repository URLs are permitted over HTTP")
+)
 
 type ipLookupFunc func(ctx context.Context, host string) ([]net.IP, error)
 
-var remoteCredsInTextRe = regexp.MustCompile(`(?i)\b(https?|ssh)://[^\s/@]+@`)
+var (
+	remoteCredsInTextRe = regexp.MustCompile(`(?i)\b(https?|ssh)://[^\s/@]+@`)
+	sensitiveQueryRe    = regexp.MustCompile(`(?i)([?&;#](?:token|access_token|key|api_key|private_token|password|secret|sig|x-amz-signature|auth)=)[^&#;\s]*`)
+)
+
+var sensitiveQueryParamNames = map[string]bool{
+	"token":           true,
+	"access_token":    true,
+	"key":             true,
+	"api_key":         true,
+	"private_token":   true,
+	"password":        true,
+	"secret":          true,
+	"sig":             true,
+	"x-amz-signature": true,
+	"auth":            true,
+}
 
 var blockedRemotePrefixes = func() []netip.Prefix {
 	cidrs := []string{
@@ -53,21 +77,96 @@ var blockedRemotePrefixes = func() []netip.Prefix {
 	return prefixes
 }()
 
-// RedactRemoteURL strips embedded userinfo (username/password/token) from remote repository URLs
-// before logging, returning errors, or emitting CLI/JSON/SARIF reports.
+// RedactRemoteURL strips embedded userinfo (including single-token PATs) and sensitive query
+// parameters from remote repository URLs before logging, returning errors, or emitting reports.
 func RedactRemoteURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasPrefix(trimmed, "git@") {
 		return trimmed
 	}
-	if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
-		return parsed.Redacted()
+	if parsed, err := url.Parse(trimmed); err == nil {
+		if parsed.User != nil {
+			parsed.User = url.User("[REDACTED]")
+		}
+		if parsed.RawQuery != "" {
+			parsed.RawQuery = redactRawParamString(parsed.RawQuery)
+		}
+		if parsed.Fragment != "" {
+			parsed.Fragment = redactRawParamString(parsed.Fragment)
+		}
+		return parsed.String()
 	}
-	return remoteCredsInTextRe.ReplaceAllString(trimmed, "${1}://[REDACTED]@")
+	return RedactCredentialsInText(trimmed)
+}
+
+func redactRawParamString(raw string) string {
+	if q, qErr := url.ParseQuery(raw); qErr == nil {
+		changed := false
+		for k := range q {
+			if sensitiveQueryParamNames[strings.ToLower(k)] {
+				q.Set(k, "[REDACTED]")
+				changed = true
+			}
+		}
+		if changed {
+			return q.Encode()
+		}
+		return raw
+	}
+	redacted := sensitiveQueryRe.ReplaceAllString(raw, "${1}[REDACTED]")
+	// Also cover leading param without ?/&/;
+	if idx := strings.IndexByte(redacted, '='); idx > 0 {
+		firstKey := strings.ToLower(redacted[:idx])
+		if sensitiveQueryParamNames[firstKey] {
+			rest := ""
+			if sep := strings.IndexAny(redacted[idx+1:], "&;#"); sep >= 0 {
+				rest = redacted[idx+1+sep:]
+			}
+			redacted = redacted[:idx+1] + "[REDACTED]" + rest
+		}
+	}
+	return redacted
+}
+
+// RedactCredentialsInText scrubs embedded URL userinfo credentials and sensitive query or
+// fragment parameters from arbitrary multi-word text (such as git stderr or error messages).
+func RedactCredentialsInText(s string) string {
+	redacted := remoteCredsInTextRe.ReplaceAllString(s, "${1}://[REDACTED]@")
+	return sensitiveQueryRe.ReplaceAllString(redacted, "${1}[REDACTED]")
 }
 
 func redactCredentialsInText(s string) string {
-	return remoteCredsInTextRe.ReplaceAllString(s, "${1}://[REDACTED]@")
+	return RedactCredentialsInText(s)
+}
+
+// ValidateHTTPRemoteURL enforces that HTTP-initiated remote audits use strictly http:// or https://
+// (lowercase-normalized), with non-empty host, zero control chars, and no leading '-' option prefixes.
+func ValidateHTTPRemoteURL(rawURL string) error {
+	cleanURL := strings.TrimSpace(rawURL)
+	if cleanURL == "" {
+		return fmt.Errorf("%w: empty URL", ErrInvalidRemoteURL)
+	}
+	if strings.ContainsAny(cleanURL, "\r\n\x00") || strings.HasPrefix(cleanURL, "-") {
+		return fmt.Errorf("%w: illegal characters or option prefix", ErrInvalidRemoteURL)
+	}
+	parsed, err := url.Parse(cleanURL)
+	if err != nil {
+		return fmt.Errorf("%w: parse failure", ErrInvalidRemoteURL)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ErrUnsupportedURLScheme
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
+		return fmt.Errorf("%w: missing host", ErrInvalidRemoteURL)
+	}
+	if parsed.User != nil && strings.HasPrefix(parsed.User.Username(), "-") {
+		return fmt.Errorf("%w: username cannot start with '-'", ErrInvalidRemoteURL)
+	}
+	if strings.HasPrefix(parsed.Hostname(), "-") {
+		return fmt.Errorf("%w: host cannot start with '-'", ErrInvalidRemoteURL)
+	}
+	return nil
 }
 
 // IsRemoteTarget returns true if target uses an allowed remote repository scheme

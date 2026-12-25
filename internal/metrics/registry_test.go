@@ -26,6 +26,9 @@ func TestRegistry_CountersHistogramsAndGauges(t *testing.T) {
 	reg.IncHTTPResponse("admin", 401)
 	reg.IncRateLimitRejection("proxy")
 	reg.IncAuthFailure("admin", "invalid_bearer_token")
+	reg.ObserveSkillAudit("archive", "FAILED", 250*time.Millisecond)
+	reg.ObserveSkillAudit("weird_input", "custom_verdict", 10*time.Millisecond)
+	reg.IncSkillAuditBusy()
 
 	var active atomic.Int64
 	active.Store(7)
@@ -59,6 +62,10 @@ func TestRegistry_CountersHistogramsAndGauges(t *testing.T) {
 		`faradaiwire_http_responses_total{code_class="4xx",port="admin"} 1`,
 		`faradaiwire_rate_limit_rejections_total{port="proxy"} 1`,
 		`faradaiwire_auth_failures_total{port="admin",reason="invalid_bearer_token"} 1`,
+		`faradaiwire_skill_audit_total{input_type="archive",verdict="FAILED"} 1`,
+		`faradaiwire_skill_audit_total{input_type="other",verdict="OTHER"} 1`,
+		`faradaiwire_skill_audit_duration_seconds_count{input_type="archive"} 1`,
+		`faradaiwire_skill_audit_busy_total 1`,
 		"# TYPE faradaiwire_process_uptime_seconds gauge",
 		"faradaiwire_process_uptime_seconds ",
 	}

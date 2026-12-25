@@ -1992,6 +1992,227 @@ paths:
         '404':
           description: Security Profile or Tool Source not found
 
+  /admin/skill-audit/rules:
+    get:
+      summary: Get Skill Security Audit rule catalog and runtime capabilities
+      tags: [Skill Audit]
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: Active rules, excluded policy packs, and container capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillAuditRuleCatalogResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Forbidden (Admin role required)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /admin/skill-audit:
+    post:
+      summary: Run static Skill Security Audit against inline files[] or an http(s) repository URL
+      tags: [Skill Audit]
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkillAuditJSONRequest'
+      responses:
+        '200':
+          description: Completed schema_version 2.0 AuditRunReport (including remote git fetch errors as Verdict ERROR)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillAuditRunReport'
+        '400':
+          description: INVALID_JSON, INVALID_TARGET, INVALID_RULE_ID, INVALID_TIMEOUT, INVALID_URL, UNSUPPORTED_URL_SCHEME, EMPTY_ARCHIVE, or INVALID_ARCHIVE_PATH
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: ADMIN_ROLE_REQUIRED or SSRF_BLOCKED
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '408':
+          description: REQUEST_TIMEOUT (15s body read deadline exceeded)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: PAYLOAD_TOO_LARGE or FILE_TOO_LARGE
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '415':
+          description: UNSUPPORTED_MEDIA_TYPE
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '501':
+          description: REMOTE_AUDIT_UNAVAILABLE (git missing in container image)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: SKILL_AUDIT_BUSY
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 2 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '504':
+          description: AUDIT_TIMEOUT
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /admin/skill-audit/archive:
+    post:
+      summary: Run static Skill Security Audit against an unencrypted application/zip Upload Envelope
+      tags: [Skill Audit]
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: fail_on
+          in: query
+          schema: { type: string, enum: [info, warning, high, critical], default: high }
+        - name: disable_rule
+          in: query
+          style: form
+          explode: true
+          schema:
+            type: array
+            items: { type: string }
+        - name: timeout_seconds
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 60, default: 30 }
+        - name: X-Archive-Filename
+          in: header
+          description: Optional display filename sanitized to printable ASCII (max 128 chars)
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Completed schema_version 2.0 AuditRunReport
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillAuditRunReport'
+        '400':
+          description: INVALID_ARCHIVE_PATH, ARCHIVE_FILE_COUNT_LIMIT, EMPTY_ARCHIVE, INVALID_RULE_ID, or INVALID_TIMEOUT
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: ADMIN_ROLE_REQUIRED
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '408':
+          description: REQUEST_TIMEOUT
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: PAYLOAD_TOO_LARGE (10 MiB compressed) or ARCHIVE_UNCOMPRESSED_LIMIT (25 MiB streamed)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '415':
+          description: UNSUPPORTED_MEDIA_TYPE (multipart/form-data rejected)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: ENCRYPTED_ARCHIVE_UNSUPPORTED or UNSUPPORTED_ARCHIVE_COMPRESSION
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 1 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: SKILL_AUDIT_BUSY
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 2 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '504':
+          description: AUDIT_TIMEOUT
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
 components:
   securitySchemes:
     BearerAuth:
@@ -2396,3 +2617,185 @@ components:
           items:
             $ref: '#/components/schemas/PolicySimulateMatch'
         rules_evaluated: { type: integer }
+
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+
+    SkillAuditCapabilities:
+      type: object
+      required: [remote_git, encrypted_zip]
+      properties:
+        remote_git: { type: boolean }
+        encrypted_zip: { type: boolean }
+
+    SkillAuditRuleMetadata:
+      type: object
+      required: [id, name, source, category, severity, description, engine]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        source: { type: string }
+        category: { type: string }
+        severity: { type: string, enum: [INFO, WARNING, HIGH, CRITICAL] }
+        description: { type: string }
+        engine: { type: string, enum: [regex, heuristic] }
+
+    SkillAuditExcludedCategory:
+      type: object
+      required: [id, name, reason]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        reason: { type: string }
+
+    SkillAuditRuleCatalogResponse:
+      type: object
+      required: [active_rules, excluded_categories, capabilities]
+      properties:
+        active_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditRuleMetadata'
+        excluded_categories:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditExcludedCategory'
+        capabilities:
+          $ref: '#/components/schemas/SkillAuditCapabilities'
+
+    SkillAuditInlineFile:
+      type: object
+      required: [path, content]
+      properties:
+        path: { type: string }
+        content: { type: string }
+
+    SkillAuditJSONRequest:
+      type: object
+      oneOf:
+        - required: [url]
+        - required: [files]
+      properties:
+        url: { type: string, description: "http:// or https:// repository URL (mutually exclusive with files)" }
+        files:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SkillAuditInlineFile'
+        fail_on: { type: string, enum: [info, warning, high, critical], default: high }
+        disabled_rules:
+          type: array
+          items: { type: string }
+        timeout_seconds: { type: integer, minimum: 1, maximum: 60, default: 30 }
+
+    ScannedFileSummary:
+      type: object
+      required: [path, language, bytes, lines, status]
+      properties:
+        path: { type: string }
+        language: { type: string }
+        bytes: { type: integer, format: int64 }
+        lines: { type: integer }
+        status: { type: string, enum: [clean, warning, flagged, truncated] }
+
+    SkillAuditIssue:
+      type: object
+      required: [file_path, line_num, code, severity, category, reason]
+      properties:
+        file_path: { type: string }
+        line_num: { type: integer }
+        end_line_num: { type: integer }
+        code: { type: string }
+        severity: { type: string, enum: [INFO, WARNING, HIGH, CRITICAL] }
+        category: { type: string }
+        reason: { type: string }
+        rule_id: { type: string }
+        source: { type: string }
+
+    SkillAuditUnscannedFile:
+      type: object
+      required: [file_path, reason]
+      properties:
+        file_path: { type: string }
+        reason: { type: string }
+        skill: { type: string }
+
+    SkillAuditSkillReport:
+      type: object
+      required: [name, root_path, verdict, scanned_files_count, scanned_files, issues, unscanned_files]
+      properties:
+        name: { type: string }
+        root_path: { type: string }
+        manifest: { type: string }
+        verdict: { type: string, enum: [PASSED, PASSED_PARTIAL, FAILED, INCOMPLETE, ERROR] }
+        scanned_files_count: { type: integer }
+        scanned_files:
+          type: array
+          items:
+            $ref: '#/components/schemas/ScannedFileSummary'
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditIssue'
+        issues_truncated: { type: boolean }
+        unscanned_files:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditUnscannedFile'
+
+    SkillAuditTargetReport:
+      type: object
+      required: [target, verdict, duration_ms, scanned_files_count, files_by_language, skills]
+      properties:
+        target: { type: string }
+        verdict: { type: string, enum: [PASSED, PASSED_PARTIAL, FAILED, INCOMPLETE, ERROR] }
+        duration_ms: { type: integer, format: int64 }
+        scanned_files_count: { type: integer }
+        files_by_language:
+          type: object
+          additionalProperties: { type: integer }
+        skills:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditSkillReport'
+        skipped_lockfiles:
+          type: array
+          items: { type: string }
+        issues_truncated: { type: boolean }
+        error: { type: string }
+
+    SkillAuditRunSummary:
+      type: object
+      required: [targets_total, targets_errored, skills_total, skills_passed, skills_failed, skills_incomplete, issues_total, unscanned_files_total]
+      properties:
+        targets_total: { type: integer }
+        targets_errored: { type: integer }
+        skills_total: { type: integer }
+        skills_passed: { type: integer }
+        skills_failed: { type: integer }
+        skills_incomplete: { type: integer }
+        issues_total: { type: integer }
+        unscanned_files_total: { type: integer }
+
+    SkillAuditRunReport:
+      type: object
+      required: [schema_version, verdict, fail_on, disabled_rules, disclaimer, duration_ms, summary, targets]
+      properties:
+        schema_version: { type: string, example: "2.0" }
+        verdict: { type: string, enum: [PASSED, PASSED_PARTIAL, FAILED, INCOMPLETE, ERROR] }
+        fail_on: { type: string }
+        disabled_rules:
+          type: array
+          items: { type: string }
+        disclaimer: { type: string }
+        duration_ms: { type: integer, format: int64 }
+        summary:
+          $ref: '#/components/schemas/SkillAuditRunSummary'
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillAuditTargetReport'

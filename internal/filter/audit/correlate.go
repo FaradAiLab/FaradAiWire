@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"regexp"
@@ -18,7 +19,10 @@ var (
 
 // correlateFileSignals performs file-level two-step obfuscation, toxic-flow credential+egress,
 // and package.json/mcp.json manifest lifecycle checks.
-func correlateFileSignals(relPath, ext, content string, disabled map[string]bool) []Issue {
+func correlateFileSignals(ctx context.Context, relPath, ext, content string, disabled map[string]bool) ([]Issue, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var issues []Issue
 
 	baseLower := strings.ToLower(filepath.Base(relPath))
@@ -31,7 +35,7 @@ func correlateFileSignals(relPath, ext, content string, disabled map[string]bool
 	}
 
 	if disabled["audit:twostep-decode-exec"] && disabled["audit:toxic-cred-egress"] {
-		return issues
+		return issues, nil
 	}
 
 	// Only evaluate code-level two-step & toxic-flow correlations on source code or fenced Markdown code blocks
@@ -42,17 +46,27 @@ func correlateFileSignals(relPath, ext, content string, disabled map[string]bool
 	if isMarkdown {
 		blocks = extractMarkdownFencedCode(splitNormalizedLines(content))
 		if len(blocks) == 0 {
-			return issues
+			return issues, nil
 		}
 		var sb strings.Builder
 		for _, blk := range blocks {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			sb.WriteString(blk.Body)
 		}
 		codeBody = sb.String()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if !disabled["audit:twostep-decode-exec"] {
 		if decLoc := decodePrimitiveRe.FindStringIndex(codeBody); decLoc != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if execLoc := dynamicExecRe.FindStringIndex(codeBody); execLoc != nil {
 				lineNum := lineNumberInBlocksOrContent(content, codeBody, blocks, execLoc[0], isMarkdown)
 				snippet := strings.TrimSpace(codeBody[execLoc[0]:execLoc[1]])
@@ -71,8 +85,15 @@ func correlateFileSignals(relPath, ext, content string, disabled map[string]bool
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if !disabled["audit:toxic-cred-egress"] {
 		if credReLoc := credReadRe.FindStringIndex(codeBody); credReLoc != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if netLoc := networkEgressRe.FindStringIndex(codeBody); netLoc != nil {
 				lineNum := lineNumberInBlocksOrContent(content, codeBody, blocks, netLoc[0], isMarkdown)
 				snippet := strings.TrimSpace(codeBody[netLoc[0]:netLoc[1]])
@@ -91,7 +112,7 @@ func correlateFileSignals(relPath, ext, content string, disabled map[string]bool
 		}
 	}
 
-	return issues
+	return issues, nil
 }
 
 func lineNumberInBlocksOrContent(fullContent, body string, blocks []markdownFencedBlock, offset int, isMarkdown bool) int {

@@ -36,30 +36,51 @@ type Issue struct {
 	Source     string         `json:"source,omitempty"`
 }
 
-// AuditOptions configures severity gating, caller-side rule disabling, and remote timeouts.
+// DefaultMaxIssuesPerFile bounds emitted issues per scanned file (uniform CLI + HTTP default).
+const DefaultMaxIssuesPerFile = 100
+
+// DefaultMaxIssuesPerTarget bounds emitted issues across an entire scan target (uniform CLI + HTTP default).
+const DefaultMaxIssuesPerTarget = 500
+
+// AuditOptions configures severity gating, caller-side rule disabling, finding caps, and remote timeouts.
 type AuditOptions struct {
-	FailOn        string
-	DisabledRules []string
-	Timeout       time.Duration
+	FailOn             string
+	DisabledRules      []string
+	Timeout            time.Duration
+	MaxIssuesPerFile   int // 0 uses DefaultMaxIssuesPerFile; negative disables cap
+	MaxIssuesPerTarget int // 0 uses DefaultMaxIssuesPerTarget; negative disables cap
 }
 
 // DefaultAuditOptions returns the standard v2 audit options (--fail-on high, 30s remote timeout).
 func DefaultAuditOptions() AuditOptions {
 	return AuditOptions{
-		FailOn:  SeverityHigh,
-		Timeout: 30 * time.Second,
+		FailOn:             SeverityHigh,
+		Timeout:            30 * time.Second,
+		MaxIssuesPerFile:   DefaultMaxIssuesPerFile,
+		MaxIssuesPerTarget: DefaultMaxIssuesPerTarget,
 	}
 }
 
-// SkillReport captures all findings and unscanned files clustered under one Skill (or _shared).
+// ScannedFileSummary exposes metadata only (never file contents) for every inspected file.
+type ScannedFileSummary struct {
+	Path     string `json:"path"`
+	Language string `json:"language"`
+	Bytes    int64  `json:"bytes"`
+	Lines    int    `json:"lines"`
+	Status   string `json:"status"` // "clean" | "warning" | "flagged" | "truncated"
+}
+
+// SkillReport captures all findings, scanned files, and unscanned files clustered under one Skill (or _shared).
 type SkillReport struct {
-	Name              string          `json:"name"`
-	RootPath          string          `json:"root_path"`
-	Manifest          string          `json:"manifest,omitempty"`
-	Verdict           Verdict         `json:"verdict"`
-	ScannedFilesCount int             `json:"scanned_files_count"`
-	Issues            []Issue         `json:"issues"`
-	UnscannedFiles    []UnscannedFile `json:"unscanned_files"`
+	Name              string               `json:"name"`
+	RootPath          string               `json:"root_path"`
+	Manifest          string               `json:"manifest,omitempty"`
+	Verdict           Verdict              `json:"verdict"`
+	ScannedFilesCount int                  `json:"scanned_files_count"`
+	ScannedFiles      []ScannedFileSummary `json:"scanned_files"`
+	Issues            []Issue              `json:"issues"`
+	IssuesTruncated   bool                 `json:"issues_truncated,omitempty"`
+	UnscannedFiles    []UnscannedFile      `json:"unscanned_files"`
 }
 
 // AuditReport captures all clustered skill reports and target summaries for one ScanTarget.
@@ -72,6 +93,7 @@ type AuditReport struct {
 	FilesByLanguage   map[string]int          `json:"files_by_language"`
 	Skills            []SkillReport           `json:"skills"`
 	SkippedLockfiles  []string                `json:"skipped_lockfiles,omitempty"`
+	IssuesTruncated   bool                    `json:"issues_truncated,omitempty"`
 	DisabledRules     []string                `json:"-"`
 	Error             string                  `json:"error,omitempty"`
 	Issues            []Issue                 `json:"-"` // Flattened Go helper view; v2 JSON serializes clustered under skills[]
@@ -160,6 +182,14 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		}
 	}
 	failRank := SeverityRank(failOn)
+	maxPerFile := opts.MaxIssuesPerFile
+	if maxPerFile == 0 {
+		maxPerFile = DefaultMaxIssuesPerFile
+	}
+	maxPerTarget := opts.MaxIssuesPerTarget
+	if maxPerTarget == 0 {
+		maxPerTarget = DefaultMaxIssuesPerTarget
+	}
 
 	disabledMap, disabledList := normalizeDisabledRules(opts.DisabledRules)
 
@@ -189,6 +219,9 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		report.PassedCategories[c] = true
 	}
 
+	targetIssuesEmitted := 0
+	targetDroppedFailed := false
+
 	for _, dSkill := range plan.Skills {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -198,9 +231,11 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 			Name:           dSkill.Name,
 			RootPath:       dSkill.RootPath,
 			Manifest:       dSkill.Manifest,
+			ScannedFiles:   make([]ScannedFileSummary, 0, len(dSkill.Files)),
 			Issues:         make([]Issue, 0),
 			UnscannedFiles: makeUnscannedSlice(dSkill.UnscannedFiles),
 		}
+		skillDroppedFailed := false
 
 		for _, df := range dSkill.Files {
 			if err := ctx.Err(); err != nil {
@@ -211,8 +246,9 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 			case FileKindBinary:
 				sr.ScannedFilesCount++
 				report.ScannedFilesCount++
+				var fileIssues []Issue
 				if !disabledMap["audit:opaque-binary"] {
-					sr.Issues = append(sr.Issues, Issue{
+					fileIssues = append(fileIssues, Issue{
 						FilePath:   df.RelPath,
 						LineNum:    1,
 						EndLineNum: 1,
@@ -224,12 +260,28 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 						Source:     SourceStaticSkill,
 					})
 				}
+				status, skillTrunc, droppedFail := appendCappedIssues(&sr, &report.IssuesTruncated, fileIssues, failRank, maxPerFile, maxPerTarget, &targetIssuesEmitted)
+				if skillTrunc {
+					sr.IssuesTruncated = true
+				}
+				if droppedFail {
+					skillDroppedFailed = true
+					targetDroppedFailed = true
+				}
+				sr.ScannedFiles = append(sr.ScannedFiles, ScannedFileSummary{
+					Path:     df.RelPath,
+					Language: "binary",
+					Bytes:    df.Size,
+					Lines:    0,
+					Status:   status,
+				})
 
 			case FileKindArchive:
 				sr.ScannedFilesCount++
 				report.ScannedFilesCount++
+				var fileIssues []Issue
 				if !disabledMap["audit:opaque-archive"] {
-					sr.Issues = append(sr.Issues, Issue{
+					fileIssues = append(fileIssues, Issue{
 						FilePath:   df.RelPath,
 						LineNum:    1,
 						EndLineNum: 1,
@@ -241,6 +293,21 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 						Source:     SourceStaticSkill,
 					})
 				}
+				status, skillTrunc, droppedFail := appendCappedIssues(&sr, &report.IssuesTruncated, fileIssues, failRank, maxPerFile, maxPerTarget, &targetIssuesEmitted)
+				if skillTrunc {
+					sr.IssuesTruncated = true
+				}
+				if droppedFail {
+					skillDroppedFailed = true
+					targetDroppedFailed = true
+				}
+				sr.ScannedFiles = append(sr.ScannedFiles, ScannedFileSummary{
+					Path:     df.RelPath,
+					Language: "archive",
+					Bytes:    df.Size,
+					Lines:    0,
+					Status:   status,
+				})
 
 			case FileKindText:
 				content, errReason, readErr := readBoundedFile(df.FullPath, MaxInspectFileBytes)
@@ -258,13 +325,35 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 				report.FilesByLanguage[df.Language]++
 
 				ext := strings.ToLower(filepath.Ext(df.RelPath))
-				fileIssues := scanTextContent(df.RelPath, ext, content, rules, disabledMap)
-				fileIssues = append(fileIssues, correlateFileSignals(df.RelPath, ext, content, disabledMap)...)
-				sr.Issues = append(sr.Issues, fileIssues...)
+				fileIssues, scanErr := scanTextContent(ctx, df.RelPath, ext, content, rules, disabledMap)
+				if scanErr != nil {
+					return nil, scanErr
+				}
+				corrIssues, corrErr := correlateFileSignals(ctx, df.RelPath, ext, content, disabledMap)
+				if corrErr != nil {
+					return nil, corrErr
+				}
+				fileIssues = append(fileIssues, corrIssues...)
+
+				status, skillTrunc, droppedFail := appendCappedIssues(&sr, &report.IssuesTruncated, fileIssues, failRank, maxPerFile, maxPerTarget, &targetIssuesEmitted)
+				if skillTrunc {
+					sr.IssuesTruncated = true
+				}
+				if droppedFail {
+					skillDroppedFailed = true
+					targetDroppedFailed = true
+				}
+				sr.ScannedFiles = append(sr.ScannedFiles, ScannedFileSummary{
+					Path:     df.RelPath,
+					Language: df.Language,
+					Bytes:    int64(len(content)),
+					Lines:    countNormalizedLines(content),
+					Status:   status,
+				})
 			}
 		}
 
-		sr.Verdict = computeSkillVerdict(sr.Issues, sr.UnscannedFiles, failRank, len(disabledList) > 0)
+		sr.Verdict = computeSkillVerdict(sr.Issues, sr.UnscannedFiles, failRank, len(disabledList) > 0, sr.IssuesTruncated, skillDroppedFailed)
 		for _, iss := range sr.Issues {
 			report.Issues = append(report.Issues, iss)
 			report.FailedCategories[iss.Category]++
@@ -273,9 +362,116 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		report.Skills = append(report.Skills, sr)
 	}
 
-	report.Verdict = aggregateTargetVerdict(report.Skills, failRank, len(disabledList) > 0)
+	report.Verdict = aggregateTargetVerdict(report.Skills, failRank, len(disabledList) > 0, report.IssuesTruncated, targetDroppedFailed)
 	report.DurationMs = time.Since(startTime).Milliseconds()
 	return report, nil
+}
+
+// AuditUploadedDir scans an ephemeral uploaded directory and scrubs the temp-dir basename
+// from target, root_path, skill names, and unscanned skill fields.
+func AuditUploadedDir(ctx context.Context, dir, displayTarget string, opts AuditOptions) (*AuditReport, error) {
+	report, err := AuditDirectoryWithOptions(ctx, dir, opts)
+	if err != nil {
+		return nil, err
+	}
+	scrubTempDirFromReport(report, dir, displayTarget)
+	return report, nil
+}
+
+func scrubTempDirFromReport(report *AuditReport, tmpDir, displayTarget string) {
+	if report == nil {
+		return
+	}
+	if displayTarget != "" {
+		report.Target = displayTarget
+		report.RootPath = displayTarget
+	}
+	base := filepath.Base(tmpDir)
+	realBase := ""
+	if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
+		realBase = filepath.Base(resolved)
+	}
+	replaceName := func(s string) string {
+		if s == "" {
+			return s
+		}
+		replacement := displayTarget
+		if replacement == "" {
+			replacement = "uploaded-target"
+		}
+		out := s
+		if base != "" && base != "." && base != "/" {
+			out = strings.ReplaceAll(out, base, replacement)
+		}
+		if realBase != "" && realBase != "." && realBase != "/" && realBase != base {
+			out = strings.ReplaceAll(out, realBase, replacement)
+		}
+		return out
+	}
+	for i := range report.Skills {
+		report.Skills[i].Name = replaceName(report.Skills[i].Name)
+		for j := range report.Skills[i].UnscannedFiles {
+			report.Skills[i].UnscannedFiles[j].Skill = replaceName(report.Skills[i].UnscannedFiles[j].Skill)
+		}
+	}
+}
+
+func countNormalizedLines(content string) int {
+	if content == "" {
+		return 0
+	}
+	if strings.IndexByte(content, '\r') >= 0 {
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+	}
+	content = strings.TrimSuffix(content, "\n")
+	return 1 + strings.Count(content, "\n")
+}
+
+func appendCappedIssues(
+	sr *SkillReport,
+	targetTruncated *bool,
+	fileIssues []Issue,
+	failRank int,
+	maxPerFile int,
+	maxPerTarget int,
+	targetEmitted *int,
+) (status string, truncated bool, droppedFailed bool) {
+	hasFlagged := false
+	hasWarning := false
+	fileEmitted := 0
+	for _, iss := range fileIssues {
+		rank := SeverityRank(iss.Severity)
+		isFail := rank >= failRank
+		if isFail {
+			hasFlagged = true
+		} else {
+			hasWarning = true
+		}
+		hitFileCap := maxPerFile > 0 && fileEmitted >= maxPerFile
+		hitTargetCap := maxPerTarget > 0 && *targetEmitted >= maxPerTarget
+		if hitFileCap || hitTargetCap {
+			truncated = true
+			*targetTruncated = true
+			if isFail {
+				droppedFailed = true
+			}
+			continue
+		}
+		sr.Issues = append(sr.Issues, iss)
+		fileEmitted++
+		*targetEmitted++
+	}
+	switch {
+	case hasFlagged:
+		status = "flagged"
+	case truncated:
+		status = "truncated"
+	case hasWarning:
+		status = "warning"
+	default:
+		status = "clean"
+	}
+	return status, truncated, droppedFailed
 }
 
 // AuditDirectoryLegacy provides backwards-compatibility returning flattened issues.
@@ -371,13 +567,16 @@ func BuildAuditRunReport(targets []*AuditReport, opts AuditOptions) *AuditRunRep
 	}
 }
 
-func computeSkillVerdict(issues []Issue, unscanned []UnscannedFile, failRank int, hasDisabled bool) Verdict {
+func computeSkillVerdict(issues []Issue, unscanned []UnscannedFile, failRank int, hasDisabled bool, issuesTruncated bool, droppedFailed bool) Verdict {
+	if droppedFailed {
+		return VerdictFailed
+	}
 	for _, iss := range issues {
 		if SeverityRank(iss.Severity) >= failRank {
 			return VerdictFailed
 		}
 	}
-	if len(unscanned) > 0 {
+	if len(unscanned) > 0 || issuesTruncated {
 		return VerdictIncomplete
 	}
 	if hasDisabled {
@@ -386,8 +585,11 @@ func computeSkillVerdict(issues []Issue, unscanned []UnscannedFile, failRank int
 	return VerdictPassed
 }
 
-func aggregateTargetVerdict(skills []SkillReport, failRank int, hasDisabled bool) Verdict {
-	hasIncomplete := false
+func aggregateTargetVerdict(skills []SkillReport, failRank int, hasDisabled bool, issuesTruncated bool, droppedFailed bool) Verdict {
+	if droppedFailed {
+		return VerdictFailed
+	}
+	hasIncomplete := issuesTruncated
 	for _, sk := range skills {
 		if sk.Verdict == VerdictFailed {
 			return VerdictFailed
@@ -397,7 +599,7 @@ func aggregateTargetVerdict(skills []SkillReport, failRank int, hasDisabled bool
 				return VerdictFailed
 			}
 		}
-		if sk.Verdict == VerdictIncomplete || len(sk.UnscannedFiles) > 0 {
+		if sk.Verdict == VerdictIncomplete || len(sk.UnscannedFiles) > 0 || sk.IssuesTruncated {
 			hasIncomplete = true
 		}
 	}
