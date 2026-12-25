@@ -170,7 +170,7 @@ func (a *AdminServer) isAdminAuthRequired() bool {
 	if cfg == nil {
 		return false
 	}
-	return !isLoopbackHost(cfg.GetAdminHost())
+	return !isLoopbackHost(cfg.GetAdminHost()) || cfg.ShouldRequireAdminAuthOnLoopback()
 }
 
 func (a *AdminServer) hasActiveAdminCredential() bool {
@@ -186,17 +186,22 @@ func (a *AdminServer) hasActiveAdminCredential() bool {
 }
 
 func (a *AdminServer) validateAdminStartCredentials(adminHost string) error {
-	if !isLoopbackHost(adminHost) && !a.hasActiveAdminCredential() {
-		return &adminStartCredentialError{adminHost: adminHost}
+	authRequired := !isLoopbackHost(adminHost) || (a.Config() != nil && a.Config().ShouldRequireAdminAuthOnLoopback())
+	if authRequired && !a.hasActiveAdminCredential() {
+		return &adminStartCredentialError{adminHost: adminHost, loopbackOptIn: isLoopbackHost(adminHost)}
 	}
 	return nil
 }
 
 type adminStartCredentialError struct {
-	adminHost string
+	adminHost     string
+	loopbackOptIn bool
 }
 
 func (e *adminStartCredentialError) Error() string {
+	if e.loopbackOptIn {
+		return "refusing to start Admin Server on loopback host \"" + e.adminHost + "\" with require_admin_auth_on_loopback=true without an active Admin key in KeyStore configured (run 'faradaiwire token' to inspect or provision)"
+	}
 	return "refusing to bind Admin Server to non-loopback host \"" + e.adminHost + "\" without an active Admin key in KeyStore configured (run 'faradaiwire token' to inspect or provision)"
 }
 

@@ -107,6 +107,7 @@ func (c *Config) Clone() *Config {
 	cp.Security.SSRFProtection.Enabled = cloneBoolPtr(c.Security.SSRFProtection.Enabled)
 	cp.Security.SSRFProtection.BlockPrivateIPs = cloneBoolPtr(c.Security.SSRFProtection.BlockPrivateIPs)
 	cp.Security.RateLimiting.Enabled = cloneBoolPtr(c.Security.RateLimiting.Enabled)
+	cp.Security.RequireAdminAuthOnLoopback = cloneBoolPtr(c.Security.RequireAdminAuthOnLoopback)
 	cp.Telemetry.Enabled = cloneBoolPtr(c.Telemetry.Enabled)
 
 	cp.Filters.Adaptive.FastPathTools = slices.Clone(c.Filters.Adaptive.FastPathTools)
@@ -143,6 +144,24 @@ func (c *Config) IsStdioAllowed() bool {
 		}
 	}
 	return true
+}
+
+// ShouldRequireAdminAuthOnLoopback reports whether the Admin Console enforces authentication
+// on loopback hosts (127.0.0.1 / localhost / ::1).
+// Precedence: FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK > security.require_admin_auth_on_loopback > false (ADR-0028).
+func (c *Config) ShouldRequireAdminAuthOnLoopback() bool {
+	if v, ok := envBoolOverride("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK"); ok {
+		return v
+	}
+	if c != nil {
+		c.mu.RLock()
+		ptr := c.Security.RequireAdminAuthOnLoopback
+		c.mu.RUnlock()
+		if ptr != nil {
+			return *ptr
+		}
+	}
+	return false
 }
 
 // GetListenHost resolves the host interface address to bind HTTP listeners to.
@@ -554,8 +573,9 @@ type SecurityConfig struct {
 	CORSAllowedOrigins []string             `yaml:"cors_allowed_origins"`
 	SSRFProtection     SSRFProtectionConfig `yaml:"ssrf_protection"`
 	APIKeysPath        string               `yaml:"api_keys_path"`
-	RateLimiting       HTTPRateLimitConfig  `yaml:"rate_limiting"`
-	StrictStdioPinning bool                 `yaml:"strict_stdio_pinning"`
+	RateLimiting               HTTPRateLimitConfig  `yaml:"rate_limiting"`
+	StrictStdioPinning         bool                 `yaml:"strict_stdio_pinning"`
+	RequireAdminAuthOnLoopback *bool                `yaml:"require_admin_auth_on_loopback,omitempty" json:"require_admin_auth_on_loopback,omitempty"`
 }
 
 // HTTPRateLimitConfig defines HTTP ingress rate limiting and brute force defense parameters.

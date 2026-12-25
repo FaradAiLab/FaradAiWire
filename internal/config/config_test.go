@@ -946,3 +946,49 @@ func TestConfig_HITLApprovalModeAndAdminPublicURL(t *testing.T) {
 		t.Fatalf("GetAdminPublicURL() = %q, want https://wire.example.com", got)
 	}
 }
+
+func TestConfig_RequireAdminAuthOnLoopback(t *testing.T) {
+	t.Run("defaults to false preserving ADR-0028", func(t *testing.T) {
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "")
+		cfg := &config.Config{}
+		if cfg.ShouldRequireAdminAuthOnLoopback() {
+			t.Fatal("expected ShouldRequireAdminAuthOnLoopback() default false")
+		}
+	})
+
+	t.Run("YAML true and false values", func(t *testing.T) {
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "")
+		tr, fa := true, false
+		if !( (&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &tr}}).ShouldRequireAdminAuthOnLoopback() ) {
+			t.Fatal("expected true when YAML pointer is true")
+		}
+		if (&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &fa}}).ShouldRequireAdminAuthOnLoopback() {
+			t.Fatal("expected false when YAML pointer is false")
+		}
+	})
+
+	t.Run("env overrides YAML", func(t *testing.T) {
+		fa, tr := false, true
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "true")
+		if !(&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &fa}}).ShouldRequireAdminAuthOnLoopback() {
+			t.Fatal("expected env=true to override YAML false")
+		}
+		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "false")
+		if (&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &tr}}).ShouldRequireAdminAuthOnLoopback() {
+			t.Fatal("expected env=false to override YAML true")
+		}
+	})
+
+	t.Run("Clone deep-copies RequireAdminAuthOnLoopback", func(t *testing.T) {
+		tr := true
+		orig := &config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &tr}}
+		cp := orig.Clone()
+		if cp.Security.RequireAdminAuthOnLoopback == nil || !*cp.Security.RequireAdminAuthOnLoopback {
+			t.Fatal("expected cloned pointer to be true")
+		}
+		*orig.Security.RequireAdminAuthOnLoopback = false
+		if !*cp.Security.RequireAdminAuthOnLoopback {
+			t.Fatal("expected cloned pointer to remain independent after mutating original")
+		}
+	})
+}
