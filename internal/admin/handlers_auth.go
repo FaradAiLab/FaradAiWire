@@ -3,6 +3,7 @@ package admin
 import (
 	"cmp"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -223,9 +224,31 @@ func (a *AdminServer) validateAdminCredential(rawToken string) (valid bool, isAd
 	return false, false, ""
 }
 
-func deriveAdminSessionSecretForRecord(rec *auth.StoredAPIKey) []byte {
-	sum := sha256.Sum256([]byte("faw-admin-session-key:" + rec.ID + ":" + rec.Salt + ":" + rec.Hash))
-	return sum[:]
+func (a *AdminServer) initSessionSigningKey() {
+	a.sessionKeyOnce.Do(func() {
+		if _, err := rand.Read(a.sessionSigningKey[:]); err != nil {
+			panic("admin: failed to generate ephemeral session signing key: " + err.Error())
+		}
+	})
+}
+
+func (a *AdminServer) getSessionSigningKey() []byte {
+	a.initSessionSigningKey()
+	return a.sessionSigningKey[:]
+}
+
+func (a *AdminServer) deriveAdminSessionSecretForRecord(rec *auth.StoredAPIKey) []byte {
+	h := sha256.New()
+	_, _ = h.Write(a.getSessionSigningKey())
+	_, _ = h.Write([]byte(":faw-admin-session-key:" + rec.ID + ":" + rec.Salt + ":" + rec.Hash))
+	return h.Sum(nil)
+}
+
+func (a *AdminServer) deriveAdminSessionSecretForMeta(meta *auth.KeyMetadata) []byte {
+	h := sha256.New()
+	_, _ = h.Write(a.getSessionSigningKey())
+	_, _ = h.Write([]byte(":faw-admin-session-mem:" + meta.ID + ":" + meta.Role))
+	return h.Sum(nil)
 }
 
 func (a *AdminServer) deriveAdminSessionSecrets() [][]byte {
@@ -234,14 +257,13 @@ func (a *AdminServer) deriveAdminSessionSecrets() [][]byte {
 		if provider, ok := a.keyStore.(interface{ ActiveAdminCredentials() []*auth.StoredAPIKey }); ok {
 			for _, rec := range provider.ActiveAdminCredentials() {
 				if rec != nil && !rec.Revoked && auth.IsAdminRole(rec.Role) {
-					secrets = append(secrets, deriveAdminSessionSecretForRecord(rec))
+					secrets = append(secrets, a.deriveAdminSessionSecretForRecord(rec))
 				}
 			}
 		} else {
 			for _, meta := range a.keyStore.ListKeys() {
-				if meta != nil && !meta.Revoked && auth.IsAdminRole(meta.Role) && meta.RawKey != "" {
-					sum := sha256.Sum256([]byte("faw-admin-session-mem:" + meta.ID + ":" + meta.RawKey))
-					secrets = append(secrets, sum[:])
+				if meta != nil && !meta.Revoked && auth.IsAdminRole(meta.Role) {
+					secrets = append(secrets, a.deriveAdminSessionSecretForMeta(meta))
 				}
 			}
 		}
@@ -259,7 +281,7 @@ func (a *AdminServer) deriveAdminSessionSecretForActor(actorID string) ([]byte, 
 			if rec == nil || rec.Revoked || !auth.IsAdminRole(rec.Role) {
 				continue
 			}
-			sec := deriveAdminSessionSecretForRecord(rec)
+			sec := a.deriveAdminSessionSecretForRecord(rec)
 			if rec.ID == actorID {
 				return sec, true
 			}
@@ -274,15 +296,15 @@ func (a *AdminServer) deriveAdminSessionSecretForActor(actorID string) ([]byte, 
 	}
 	var fallback []byte
 	for _, meta := range a.keyStore.ListKeys() {
-		if meta == nil || meta.Revoked || !auth.IsAdminRole(meta.Role) || meta.RawKey == "" {
+		if meta == nil || meta.Revoked || !auth.IsAdminRole(meta.Role) {
 			continue
 		}
-		sum := sha256.Sum256([]byte("faw-admin-session-mem:" + meta.ID + ":" + meta.RawKey))
+		sec := a.deriveAdminSessionSecretForMeta(meta)
 		if meta.ID == actorID {
-			return sum[:], true
+			return sec, true
 		}
 		if fallback == nil {
-			fallback = sum[:]
+			fallback = sec
 		}
 	}
 	if fallback != nil {

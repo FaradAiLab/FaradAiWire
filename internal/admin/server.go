@@ -141,6 +141,8 @@ type AdminServer struct {
 	settingsStore        settings.Store
 	settingsCache        *settings.Cache
 	wsHub                *WSHub
+	sessionKeyOnce       sync.Once
+	sessionSigningKey    [32]byte
 	loginLimiter         *adminLoginLimiter
 	skillAuditGate       *skillAuditGate
 	activeSessionChecker func(agentName string) bool
@@ -198,6 +200,7 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		loginLimiter:         newAdminLoginLimiter(),
 		skillAuditGate:       newSkillAuditGate(skillAuditMaxActive, skillAuditMaxWaiting),
 	}
+	s.initSessionSigningKey()
 	s.cfgPtr.Store(deps.Config)
 	s.pipelinePtr.Store(deps.Pipeline)
 	if deps.SafeHTTPClient != nil {
