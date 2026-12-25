@@ -353,6 +353,19 @@ func PersistAdoptedProtocols(
 			URLOrCommand: urlOrCmd,
 			Headers:      s.Headers,
 		}
+		if protoType == "stdio" {
+			if info := DetectUnpinnedStdioRunner(s.Command, s.Args); info.Ecosystem != "" {
+				p.ArtifactSource = &protocol.ArtifactSourceSpec{
+					Kind:        info.Ecosystem,
+					PackageName: info.PackageName,
+				}
+				if info.PinnedVersion != "" && !info.IsUnpinned {
+					p.PinnedVersion = info.PinnedVersion
+				} else {
+					p.UnpinnedLegacy = true
+				}
+			}
+		}
 
 		// Preserve user-customized fields (AuthToken, Type, TransportMode, AllowedTools, TargetScope, CreatedAt)
 		// if a protocol definition already exists in the protocol store or on disk.

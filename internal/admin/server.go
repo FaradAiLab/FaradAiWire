@@ -25,6 +25,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/middleware"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
+	"github.com/FaradAiLab/FaradAiWire/internal/revision"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/internal/telemetry/duckdb"
 	"github.com/FaradAiLab/FaradAiWire/internal/transport"
@@ -82,6 +83,9 @@ type AdminDependencies struct {
 	PolicyStore          policy.Store
 	PolicyCompiler       *policy.Compiler
 	SchemaStore          schema.Store
+	RevisionManager      *revision.Manager
+	PromotionGate        *revision.PromotionGate
+	DiscoveryEngine      *revision.DiscoveryEngine
 	SettingsStore        settings.Store
 	SettingsCache        *settings.Cache
 	TelemetryEngine      TelemetryReader
@@ -131,6 +135,9 @@ type AdminServer struct {
 	policyStore          policy.Store
 	policyCompiler       *policy.Compiler
 	schemaStore          schema.Store
+	revisionManager      *revision.Manager
+	promotionGate        *revision.PromotionGate
+	discoveryEngine      *revision.DiscoveryEngine
 	settingsStore        settings.Store
 	settingsCache        *settings.Cache
 	wsHub                *WSHub
@@ -169,6 +176,9 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		policyStore:          deps.PolicyStore,
 		policyCompiler:       deps.PolicyCompiler,
 		schemaStore:          deps.SchemaStore,
+		revisionManager:      deps.RevisionManager,
+		promotionGate:        deps.PromotionGate,
+		discoveryEngine:      deps.DiscoveryEngine,
 		settingsStore:        deps.SettingsStore,
 		settingsCache:        deps.SettingsCache,
 		telemetryEngine:      deps.TelemetryEngine,
@@ -517,6 +527,18 @@ func (a *AdminServer) Handler() http.Handler {
 	registerExactMethods(apiMux, "/admin/schemas/clear", a.handleClearSchemas, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/schemas/{tool}", a.handleGetSchema, http.MethodGet)
 	registerExactMethods(apiMux, "/admin/schemas/{tool}/pin", a.handlePinSchema, http.MethodPost)
+
+	// Versioned Tool Source Revisions, Diff, Promotion Gate & Rollback/Revoke (ARCH-103)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions", a.handleListProtocolRevisions, http.MethodGet)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/check", a.handleCheckProtocolUpdates, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/stage", a.handleStageProtocolRevision, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/authorize-probe", a.handleAuthorizeRevisionProbe, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/report", a.handleGetRevisionReport, http.MethodGet)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/diff", a.handleGetRevisionDiff, http.MethodGet)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/promote", a.handlePromoteRevision, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/reject", a.handleRejectRevision, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/rollback", a.handleRollbackRevision, http.MethodPost)
+	registerExactMethods(apiMux, "/admin/protocols/{id}/revisions/{rev}/revoke", a.handleRevokeRevision, http.MethodPost)
 
 	// blockedOnAdmin lists MCP protocol paths that must never be served on the admin port.
 	// These are strictly proxy-only endpoints; serving them here would violate port segregation.

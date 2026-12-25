@@ -1250,6 +1250,207 @@ paths:
         '200':
           description: Tool Source deleted
 
+  /admin/protocols/{id}/revisions:
+    get:
+      summary: List Immutable Tool Source Revisions
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Revision timeline (active, staged, archived, rejected, revoked) and unpinned stdio warnings
+
+  /admin/protocols/{id}/revisions/check:
+    post:
+      summary: On-Demand Zero-Egress Update Check
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Discovery check outcome (never auto-promotes)
+        '400':
+          description: STDIO_DISABLED when allow_stdio=false
+        '429':
+          description: FLAPPING_COOLDOWN active
+
+  /admin/protocols/{id}/revisions/stage:
+    post:
+      summary: Stage New Immutable Tool Source Revision
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Revision staged and evaluated through Promotion Gate
+        '400':
+          description: STDIO_DISABLED or invalid/supply-chain-blocked package (REQUIRES_INSTALL_SCRIPT, SDIST_BUILD_BLOCKED, PTH_AUTOEXEC_CRITICAL)
+        '409':
+          description: DIGEST_REVOKED permanently denylisted
+
+  /admin/protocols/{id}/revisions/{rev}/authorize-probe:
+    post:
+      summary: Authorize Tier 2 Unsandboxed Phase B Probe
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Transitions awaiting_probe_auth revision to ready_for_review and evaluates Phase B gate
+
+  /admin/protocols/{id}/revisions/{rev}/report:
+    get:
+      summary: Get Unified Phase A + Phase B Security Scan Reports
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Unified report including findings, BINARY_ARTIFACT_INVENTORY, and explicit l2_status (PASSED, BLOCKED, or L2_SKIPPED_GUARD_OFFLINE)
+
+  /admin/protocols/{id}/revisions/{rev}/diff:
+    get:
+      summary: Get Side-by-Side ContractDiff Against Active Revision
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Added/removed/modified tools, description diffs, Schema Widening alerts, and Annotation Downgrades
+
+  /admin/protocols/{id}/revisions/{rev}/promote:
+    post:
+      summary: Promote Staged Revision to Active With Graceful Cutover
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acknowledge_partial_scan:
+                  type: boolean
+                  description: Required when l2_status is L2_SKIPPED_GUARD_OFFLINE and strict_promotion is false
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Revision promoted and active sessions gracefully cut over
+        '409':
+          description: PROMOTION_BLOCKED due to CRITICAL findings or strict_promotion with offline AI Guard
+        '428':
+          description: PARTIAL_SCAN_ACK_REQUIRED when AI Guard L2 was offline
+
+  /admin/protocols/{id}/revisions/{rev}/reject:
+    post:
+      summary: Reject Staged Revision and Purge Disk Artifact
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Revision rejected; disk files purged while DuckDB audit records remain
+
+  /admin/protocols/{id}/revisions/{rev}/rollback:
+    post:
+      summary: Roll Back Immediately to Archived Revision
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tool Source rolled back with graceful active-session cutover
+
+  /admin/protocols/{id}/revisions/{rev}/revoke:
+    post:
+      summary: Revoke Revision (Auto-Rollback/Suspend + Disk Purge + Permanent Digest Denylist)
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Revision revoked and digest permanently denylisted
+
   /admin/schemas:
     get:
       summary: List Learned Tool Schemas
@@ -1277,7 +1478,7 @@ paths:
 
   /admin/schemas/{tool}/pin:
     post:
-      summary: Pin Tool Schema Baseline
+      summary: Pin Tool Schema Baseline (Scoped by tool_source_id / revision_id)
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
@@ -1286,9 +1487,19 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pinned]
+              properties:
+                pinned: { type: boolean }
+                tool_source_id: { type: string }
+                revision_id: { type: string }
       responses:
         '200':
-          description: Baseline schema pinned
+          description: Baseline schema pinned and synchronously enforced with JSON-RPC -32007 on drift
 
   /admin/guards/models/{id}:
     get:

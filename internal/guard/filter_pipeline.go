@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
@@ -65,9 +66,59 @@ func (f *GuardFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*
 		return resp, nil
 	}
 
-	// 1. Fast-Path exemption: Skip scanning non-tool responses (static declarations like tools/list or ping)
+	// 1. Inspect tools/list responses through Full-Schema static scanner + chunked L2 Guard;
+	// skip non-tool control responses (e.g. ping, initialize).
 	toolName := types.GetToolName(ctx)
 	if toolName == "" {
+		var toolsWrapper struct {
+			Tools []map[string]interface{} `json:"tools"`
+		}
+		if err := json.Unmarshal(resp.Result, &toolsWrapper); err != nil || len(toolsWrapper.Tools) == 0 {
+			return resp, nil
+		}
+		policy := f.resolveProfilePolicy(ctx, "")
+		if policy.guardMode == agent.GuardModeOff {
+			return resp, nil
+		}
+		report, _ := f.InspectToolsListContract(ctx, toolsWrapper.Tools, ContractInspectOptions{
+			Mode: ContractModeRuntime,
+			ScanOptions: contract.ScanOptions{
+				ToolSourceID: types.GetToolSourceID(ctx),
+			},
+		})
+		if report != nil && report.HasBlockingFindings() {
+			if policy.guardMode == agent.GuardModeAudit {
+				for _, sf := range report.StaticFindings {
+					if sf.Severity == contract.SeverityCritical {
+						recordGuardAudit(ctx, "guard:tools_list:static:"+sf.RuleID)
+					}
+				}
+				for _, lf := range report.L2Findings {
+					recordGuardAudit(ctx, "guard:tools_list:l2:"+lf.RuleID)
+				}
+				return resp, nil
+			}
+			firstMsg := "Tool definition contract poisoning detected in tools/list"
+			if len(report.L2Findings) > 0 {
+				firstMsg = report.L2Findings[0].Message
+			} else {
+				for _, sf := range report.StaticFindings {
+					if sf.Severity == contract.SeverityCritical {
+						firstMsg = sf.Message
+						break
+					}
+				}
+			}
+			return nil, mcp.NewError(
+				mcp.ErrIndirectInjection,
+				fmt.Sprintf("Security Alert: %s", firstMsg),
+				map[string]interface{}{
+					"status":          report.Status,
+					"static_findings": report.StaticFindings,
+					"l2_findings":     report.L2Findings,
+				},
+			)
+		}
 		return resp, nil
 	}
 

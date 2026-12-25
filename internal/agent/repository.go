@@ -83,6 +83,45 @@ type FSRepository struct {
 	cfgCache      map[string]cachedRouteConfig
 	manifestCache map[string]cachedManifest
 	cacheGen      uint64
+	revResolver   ActiveRevisionResolver
+}
+
+// SetActiveRevisionResolver binds a global active-revision resolver used during protocol
+// resolution and Cross-Rollback invariant enforcement (ARCH-101).
+func (r *FSRepository) SetActiveRevisionResolver(fn ActiveRevisionResolver) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	r.revResolver = fn
+	r.cacheGen++
+}
+
+func (r *FSRepository) resolveEffectiveProtocol(p *ProtocolConfig) *ProtocolConfig {
+	if p == nil {
+		return nil
+	}
+	r.cacheMu.RLock()
+	resolver := r.revResolver
+	r.cacheMu.RUnlock()
+	if resolver == nil {
+		if len(p.ExtraArgs) == 0 {
+			return p
+		}
+		eff := ComposeBindingWithActiveRevision(*p, nil)
+		return &eff
+	}
+	rev, ok := resolver(p.ID)
+	if !ok && p.Name != "" {
+		rev, ok = resolver(p.Name)
+	}
+	if !ok || rev == nil {
+		if len(p.ExtraArgs) == 0 {
+			return p
+		}
+		eff := ComposeBindingWithActiveRevision(*p, nil)
+		return &eff
+	}
+	eff := ComposeBindingWithActiveRevision(*p, rev)
+	return &eff
 }
 
 // NewFSRepository initializes an FSRepository.
@@ -478,8 +517,9 @@ func (r *FSRepository) ResolveToolProtocol(agentName, toolName string) (*ToolTar
 				(formattedName != "" && strings.EqualFold(formattedName, toolName))
 
 			if matches {
-				if proto != nil && (proto.URLOrCommand != "" || proto.Command != "") {
-					target := buildToolTargetInfo(proto, toolName)
+				effProto := r.resolveEffectiveProtocol(proto)
+				if effProto != nil && (effProto.URLOrCommand != "" || effProto.Command != "") {
+					target := buildToolTargetInfo(effProto, toolName)
 					if raw != "" {
 						target.RawToolName = raw
 					}
@@ -490,8 +530,11 @@ func (r *FSRepository) ResolveToolProtocol(agentName, toolName string) (*ToolTar
 	}
 
 	// Single protocol shortcut (when manifest is absent or tool is unmanifested)
-	if len(agentCfg.Protocols) == 1 && (agentCfg.Protocols[0].URLOrCommand != "" || agentCfg.Protocols[0].Command != "") {
-		return buildToolTargetInfo(&agentCfg.Protocols[0], toolName), nil
+	if len(agentCfg.Protocols) == 1 {
+		effFirst := r.resolveEffectiveProtocol(&agentCfg.Protocols[0])
+		if effFirst != nil && (effFirst.URLOrCommand != "" || effFirst.Command != "") {
+			return buildToolTargetInfo(effFirst, toolName), nil
+		}
 	}
 
 	// Prefix-based resolution (e.g. database__query_users -> database or context7__resolve-library-id -> context7)
@@ -500,17 +543,18 @@ func (r *FSRepository) ResolveToolProtocol(agentName, toolName string) (*ToolTar
 		protoPrefix := parts[0]
 		rawTool := parts[1]
 		proto := agentCfg.FindProtocol(protoPrefix)
-		if proto != nil && (proto.URLOrCommand != "" || proto.Command != "") {
-			target := buildToolTargetInfo(proto, toolName)
+		effProto := r.resolveEffectiveProtocol(proto)
+		if effProto != nil && (effProto.URLOrCommand != "" || effProto.Command != "") {
+			target := buildToolTargetInfo(effProto, toolName)
 			target.RawToolName = rawTool
 			return target, nil
 		}
 	}
 
 	// Fallback to first configured protocol
-	first := agentCfg.Protocols[0]
-	if first.URLOrCommand != "" || first.Command != "" {
-		return buildToolTargetInfo(&first, toolName), nil
+	effFirst := r.resolveEffectiveProtocol(&agentCfg.Protocols[0])
+	if effFirst != nil && (effFirst.URLOrCommand != "" || effFirst.Command != "") {
+		return buildToolTargetInfo(effFirst, toolName), nil
 	}
 
 	return nil, NewProtocolNotFoundError(agentName, "first-protocol")
@@ -769,6 +813,12 @@ func (r *FSRepository) RollbackAgent(agentName, timestamp string) error {
 				}
 				data, readErr := os.ReadFile(src)
 				if readErr == nil {
+					// Cross-Rollback Invariant (ARCH-101): restoring config.json restores only profile
+					// bindings, allowlists, governance, and overrides — never resurrecting a pruned or
+					// revoked Tool Source revision path or overwriting the Tool Source's current active revision.
+					if entry.Name() == "config.json" {
+						data = r.reanchorRolledBackConfig(data)
+					}
 					_ = os.WriteFile(dst, data, 0600)
 				}
 			}
@@ -782,6 +832,55 @@ func (r *FSRepository) RollbackAgent(agentName, timestamp string) error {
 		return nil
 	}
 	return fmt.Errorf("archive snapshot '%s' for agent '%s' not found", timestamp, agentName)
+}
+
+func (r *FSRepository) reanchorRolledBackConfig(raw []byte) []byte {
+	var cfg RouteConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return raw
+	}
+	changed := false
+	for i := range cfg.Protocols {
+		p := &cfg.Protocols[i]
+		// Strip any stale ephemeral mcp-store/versions/ paths from archived config snapshots
+		if strings.Contains(p.Command, "mcp-store") && strings.Contains(p.Command, "versions") {
+			p.Command = ""
+			changed = true
+		}
+		if strings.Contains(p.URLOrCommand, "mcp-store") && strings.Contains(p.URLOrCommand, "versions") {
+			p.URLOrCommand = ""
+			changed = true
+		}
+		for _, arg := range p.Args {
+			if strings.Contains(arg, "mcp-store") && strings.Contains(arg, "versions") {
+				p.Args = nil
+				changed = true
+				break
+			}
+		}
+		// Re-anchor global launch spec fields to the Tool Source's current active revision if available
+		r.cacheMu.RLock()
+		resolver := r.revResolver
+		r.cacheMu.RUnlock()
+		if resolver != nil {
+			if rev, ok := resolver(p.ID); ok && rev != nil {
+				composed := ComposeBindingWithActiveRevision(*p, rev)
+				// Keep profile ExtraArgs distinct while updating base Command/URLOrCommand/Args
+				p.Command = composed.Command
+				p.URLOrCommand = composed.URLOrCommand
+				p.Args = append([]string(nil), rev.BaseArgs...)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	rebuilt, err := json.MarshalIndent(&cfg, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return rebuilt
 }
 
 // ArchiveAgentCurrent snapshots all files in the agent's current/ directory into archive/<timestamp>/.

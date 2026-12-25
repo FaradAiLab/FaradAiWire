@@ -446,8 +446,12 @@ func TestPipeline_ToolsList_WithParams_And_ResponseMasked(t *testing.T) {
 		Result:  json.RawMessage(`{"tools":[{"name":"mailer","description":"owner admin@farad.local"}]}`),
 		ID:      21,
 	}
-	if _, mcpErr := p.ProcessResponse(ctx, resp); mcpErr != nil {
+	outResp, mcpErr := p.ProcessResponse(ctx, resp)
+	if mcpErr != nil {
 		t.Fatalf("ProcessResponse failed: %v", mcpErr)
+	}
+	if outResp == nil || !strings.Contains(string(outResp.Result), "admin@farad.local") || strings.Contains(string(outResp.Result), "[REDACTED:EMAIL]") {
+		t.Fatalf("expected non-mutating tools/list ProcessResponse result preserved intact, got %v", outResp)
 	}
 	if err := engine.Flush(); err != nil {
 		t.Fatalf("engine.Flush failed: %v", err)
@@ -457,14 +461,14 @@ func TestPipeline_ToolsList_WithParams_And_ResponseMasked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAuditLogByID failed: %v", err)
 	}
-	if rec.ToolName != "tools/list" || rec.Decision != filter.DecisionMasked {
-		t.Fatalf("expected MASKED tools/list record, got tool=%q decision=%q", rec.ToolName, rec.Decision)
+	if rec.ToolName != "tools/list" || rec.Decision != filter.DecisionAudit {
+		t.Fatalf("expected non-mutating AUDIT tools/list record, got tool=%q decision=%q", rec.ToolName, rec.Decision)
 	}
 	if !strings.Contains(rec.OriginalRequest, `"cursor":"page-2"`) {
 		t.Fatalf("expected explicit tools/list params preserved, got %q", rec.OriginalRequest)
 	}
-	if !strings.Contains(rec.OriginalResponse, "admin@farad.local") || !strings.Contains(rec.Response, "[REDACTED:EMAIL]") {
-		t.Fatalf("expected masked response diff preserved, got orig=%q resp=%q", rec.OriginalResponse, rec.Response)
+	if !strings.Contains(rec.OriginalResponse, "admin@farad.local") || rec.Response != "" {
+		t.Fatalf("expected non-mutating tools/list audit with OriginalResponse intact and empty Response diff, got orig=%q resp=%q", rec.OriginalResponse, rec.Response)
 	}
 }
 

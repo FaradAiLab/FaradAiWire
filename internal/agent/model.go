@@ -17,11 +17,80 @@ type ProtocolConfig struct {
 	URLOrCommand string            `json:"url_or_command"`
 	Command      string            `json:"command,omitempty"`
 	Args         []string          `json:"args,omitempty"`
+	ExtraArgs    []string          `json:"extra_args,omitempty"` // Per-profile runtime args appended after global revision launch_spec base_args
 	Env          []string          `json:"env,omitempty"`
 	AuthToken    string            `json:"auth_token,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
-	TargetScope  string            `json:"target_scope,omitempty"` // "local" or "corporate" / "upstream"
-	AllowedTools []string          `json:"allowed_tools,omitempty"`
+	TargetScope    string            `json:"target_scope,omitempty"` // "local" or "corporate" / "upstream"
+	AllowedTools   []string          `json:"allowed_tools,omitempty"`
+	ArtifactKind   string            `json:"artifact_kind,omitempty"`   // "npm", "pypi", "local", "remote"
+	ArtifactDigest string            `json:"artifact_digest,omitempty"` // expected SHA-256 verified before local exec
+}
+
+// ActiveRevisionSpec carries the global immutable launch spec for a Tool Source's active revision
+// so Profile Tool Source Bindings never duplicate or drift from the active revision on rollback.
+type ActiveRevisionSpec struct {
+	RevisionID         string
+	Type               string
+	Command            string
+	BaseArgs           []string
+	URLOrCommand       string
+	ArtifactDir        string
+	ArtifactKind       string
+	ArtifactDigest     string
+	ResolvedEntrypoint string
+	Status             string // "active", "suspended"
+}
+
+// ActiveRevisionResolver resolves the current global active revision launch spec for a Tool Source ID.
+type ActiveRevisionResolver func(protocolID string) (*ActiveRevisionSpec, bool)
+
+// ComposeBindingWithActiveRevision merges an immutable global ActiveRevisionSpec with per-profile
+// runtime overrides (ExtraArgs, Env, AuthToken, Headers, AllowedTools).
+func ComposeBindingWithActiveRevision(binding ProtocolConfig, rev *ActiveRevisionSpec) ProtocolConfig {
+	eff := binding.Clone()
+	if rev == nil {
+		if len(eff.ExtraArgs) > 0 {
+			eff.Args = append(append([]string(nil), eff.Args...), eff.ExtraArgs...)
+		}
+		return eff
+	}
+	if strings.EqualFold(rev.Status, "suspended") {
+		// Fail-closed: suspended Tool Source must not launch or route
+		eff.Command = ""
+		eff.URLOrCommand = ""
+		eff.Args = nil
+		return eff
+	}
+	if rev.Type != "" {
+		eff.Type = rev.Type
+	}
+	if rev.ArtifactKind != "" {
+		eff.ArtifactKind = rev.ArtifactKind
+	}
+	if rev.ArtifactDigest != "" {
+		eff.ArtifactDigest = rev.ArtifactDigest
+	}
+	if rev.Command != "" {
+		eff.Command = rev.Command
+	}
+	if rev.URLOrCommand != "" {
+		eff.URLOrCommand = rev.URLOrCommand
+	} else if rev.Command != "" {
+		eff.URLOrCommand = rev.Command
+	}
+
+	// Preserve per-profile ExtraArgs across revision upgrades (v1 -> v2).
+	// Lazy-migrate legacy configs that stored profile-specific trailing args inside binding.Args.
+	extra := eff.ExtraArgs
+	if len(extra) == 0 && len(rev.BaseArgs) > 0 && len(binding.Args) > len(rev.BaseArgs) {
+		extra = binding.Args[len(rev.BaseArgs):]
+	}
+	composed := make([]string, 0, len(rev.BaseArgs)+len(extra))
+	composed = append(composed, rev.BaseArgs...)
+	composed = append(composed, extra...)
+	eff.Args = composed
+	return eff
 }
 
 // isToolAllowedForProtocol evaluates a Layer 1 protocol allowlist with zero heap allocations.
@@ -115,6 +184,9 @@ func (p ProtocolConfig) Clone() ProtocolConfig {
 	cp := p
 	if p.Args != nil {
 		cp.Args = append([]string(nil), p.Args...)
+	}
+	if p.ExtraArgs != nil {
+		cp.ExtraArgs = append([]string(nil), p.ExtraArgs...)
 	}
 	if p.Env != nil {
 		cp.Env = append([]string(nil), p.Env...)
@@ -418,15 +490,65 @@ func (r *RouteConfig) MaskSecrets() *RouteConfig {
 	return masked
 }
 
-// ToolMetadata describes an individual tool within an agent's tools_manifest.json.
+// ToolMetadata describes an individual tool within an agent's tools_manifest.json,
+// preserving full MCP 2024-11-05 through 2025-11-25 contract fields.
 type ToolMetadata struct {
-	Name          string                 `json:"name"`
-	RawName       string                 `json:"raw_name,omitempty"`
-	CanonicalName string                 `json:"canonical_name,omitempty"`
-	ProtocolName  string                 `json:"protocol_name"`
-	ProtocolID    string                 `json:"protocol_id,omitempty"`
-	Description   string                 `json:"description,omitempty"`
-	InputSchema   map[string]interface{} `json:"inputSchema,omitempty"`
+	Name           string                 `json:"name"`
+	RawName        string                 `json:"raw_name,omitempty"`
+	CanonicalName  string                 `json:"canonical_name,omitempty"`
+	ProtocolName   string                 `json:"protocol_name"`
+	ProtocolID     string                 `json:"protocol_id,omitempty"`
+	Title          string                 `json:"title,omitempty"`
+	Description    string                 `json:"description,omitempty"`
+	InputSchema    map[string]interface{} `json:"inputSchema,omitempty"`
+	RawInputSchema json.RawMessage        `json:"raw_input_schema,omitempty"`
+	OutputSchema   json.RawMessage        `json:"outputSchema,omitempty"`
+	Annotations    json.RawMessage        `json:"annotations,omitempty"`
+	Icons          json.RawMessage        `json:"icons,omitempty"`
+	Execution      json.RawMessage        `json:"execution,omitempty"`
+	Meta           json.RawMessage        `json:"_meta,omitempty"`
+	RawTool        json.RawMessage        `json:"raw_tool,omitempty"`
+}
+
+// BuildWireToolMap builds the JSON-RPC MCP tools/list object for t using wireName,
+// preserving all MCP 2024-11-05 through 2025-11-25 contract fields without lossy truncation.
+func BuildWireToolMap(t ToolMetadata, wireName string) map[string]interface{} {
+	toolMap := map[string]interface{}{
+		"name": wireName,
+	}
+	if t.Title != "" {
+		toolMap["title"] = t.Title
+	}
+	if t.Description != "" {
+		toolMap["description"] = t.Description
+	}
+	switch {
+	case len(t.RawInputSchema) > 0:
+		toolMap["inputSchema"] = t.RawInputSchema
+	case t.InputSchema != nil:
+		toolMap["inputSchema"] = t.InputSchema
+	default:
+		toolMap["inputSchema"] = map[string]interface{}{
+			"type":       "object",
+			"properties": map[string]interface{}{},
+		}
+	}
+	if len(t.OutputSchema) > 0 {
+		toolMap["outputSchema"] = t.OutputSchema
+	}
+	if len(t.Annotations) > 0 {
+		toolMap["annotations"] = t.Annotations
+	}
+	if len(t.Icons) > 0 {
+		toolMap["icons"] = t.Icons
+	}
+	if len(t.Execution) > 0 {
+		toolMap["execution"] = t.Execution
+	}
+	if len(t.Meta) > 0 {
+		toolMap["_meta"] = t.Meta
+	}
+	return toolMap
 }
 
 // ToolTargetInfo contains resolved target MCP routing details for executing a specific tool.
@@ -711,6 +833,74 @@ func FormatAggregatedToolName(protoSlug, rawName string) string {
 		rawPrefix = "t"
 	}
 	return minSlug + "__" + rawPrefix + "_" + rawHash4
+}
+
+// AggregatedToolCollision describes two distinct upstream tools that collide onto the same
+// wire-exposed tool name (either via FormatAggregatedToolName 16-bit compaction or Direct-mode raw names).
+type AggregatedToolCollision struct {
+	WireName          string `json:"wire_name"`
+	FirstProtocolID   string `json:"first_protocol_id"`
+	FirstRawName      string `json:"first_raw_name"`
+	SecondProtocolID  string `json:"second_protocol_id"`
+	SecondRawName     string `json:"second_raw_name"`
+}
+
+// DetectToolNameCollisions inspects a set of tools for wire-name collisions under the given RouteConfig
+// (or aggregated mode when cfg is nil). Distinct (protocol_id, raw_name) pairs that map to the same
+// case-insensitive wire name are returned so Promotion Gate and Profile attachment can fail closed.
+func DetectToolNameCollisions(tools []ToolMetadata, cfg *RouteConfig) []AggregatedToolCollision {
+	isAggregated := true
+	if cfg != nil {
+		isAggregated = cfg.IsAggregated()
+	}
+	type entry struct {
+		protoID string
+		rawName string
+	}
+	seen := make(map[string]entry, len(tools))
+	var collisions []AggregatedToolCollision
+	for _, t := range tools {
+		rawName := t.RawName
+		if rawName == "" {
+			if strings.Contains(t.Name, "__") {
+				parts := strings.SplitN(t.Name, "__", 2)
+				rawName = parts[1]
+			} else {
+				rawName = t.Name
+			}
+		}
+		wireName := rawName
+		if isAggregated {
+			var proto *ProtocolConfig
+			if cfg != nil {
+				proto = cfg.FindProtocol(t.ProtocolID)
+				if proto == nil {
+					proto = cfg.FindProtocol(t.ProtocolName)
+				}
+			}
+			if protoSlug := ResolveToolSlug(proto, t.ProtocolID, t.ProtocolName); protoSlug != "" {
+				wireName = FormatAggregatedToolName(protoSlug, rawName)
+			}
+		}
+		key := strings.ToLower(strings.TrimSpace(wireName))
+		if key == "" {
+			continue
+		}
+		if prev, exists := seen[key]; exists {
+			if !strings.EqualFold(prev.protoID, t.ProtocolID) || !strings.EqualFold(prev.rawName, rawName) {
+				collisions = append(collisions, AggregatedToolCollision{
+					WireName:         wireName,
+					FirstProtocolID:  prev.protoID,
+					FirstRawName:     prev.rawName,
+					SecondProtocolID: t.ProtocolID,
+					SecondRawName:    rawName,
+				})
+			}
+			continue
+		}
+		seen[key] = entry{protoID: t.ProtocolID, rawName: rawName}
+	}
+	return collisions
 }
 
 // GetProtocolSlug returns the clean slug/prefix for an MCP protocol.

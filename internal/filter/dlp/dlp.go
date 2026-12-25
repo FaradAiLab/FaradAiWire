@@ -219,6 +219,45 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 	}
 
 	rawResult := string(resp.Result)
+
+	// tools/list responses carry JSON tool schemas: evaluate non-mutating per-leaf DLP
+	// so ActionMask never breaks JSON quotes and ActionHITL never deadlocks session init.
+	if toolName == "" {
+		if rawTools, ok := extractToolsListFromResult(resp.Result); ok {
+			matches := EvaluateToolsList(rawTools, rules.Patterns)
+			if len(matches) == 0 {
+				return resp, nil
+			}
+			var blockMatch *Match
+			for i := range matches {
+				m := &matches[i]
+				if m.Action == ActionBlock && blockMatch == nil {
+					blockMatch = m
+				} else {
+					if meta, ok := ctx.Value(types.AuditMetadataKey).(*types.AuditMetadata); ok && meta != nil {
+						meta.AuditedRules = append(meta.AuditedRules, fmt.Sprintf("dlp:contract:%s:%s", m.Action, m.RuleName))
+						if meta.FilterName == "" {
+							meta.FilterName = d.Name()
+						}
+					}
+				}
+			}
+			if blockMatch != nil {
+				return nil, mcp.NewError(
+					mcp.ErrDLPViolation,
+					fmt.Sprintf("DLP Policy Block: Sensitive data detected in tools/list contract for tool '%s' at %s (Pattern: %s)", blockMatch.ToolName, blockMatch.JSONPath, blockMatch.RuleName),
+					map[string]interface{}{
+						"rule":      blockMatch.RuleName,
+						"tool":      blockMatch.ToolName,
+						"json_path": blockMatch.JSONPath,
+						"matches":   matches,
+					},
+				)
+			}
+			return resp, nil
+		}
+	}
+
 	result := Sanitize(rawResult, rules.Patterns)
 	if result.Blocked {
 		return nil, mcp.NewError(
@@ -392,6 +431,32 @@ func compileBaselinePatterns(patterns []config.DLPPattern) ([]CompiledPattern, e
 		})
 	}
 	return compiled, nil
+}
+
+// EvaluateToolsListContract evaluates all resolved DLP patterns across a slice of raw MCP Tool
+// definitions without mutating JSON or triggering interactive HITL.
+func (d *DLPFilter) EvaluateToolsListContract(ctx context.Context, rawTools []map[string]interface{}) []Match {
+	if d == nil || d.provider == nil || len(rawTools) == 0 {
+		return nil
+	}
+	rules := d.provider.ResolveRules(ctx)
+	if !rules.Enabled || len(rules.Patterns) == 0 {
+		return nil
+	}
+	return EvaluateToolsList(rawTools, rules.Patterns)
+}
+
+func extractToolsListFromResult(raw json.RawMessage) ([]map[string]interface{}, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var wrapper struct {
+		Tools []map[string]interface{} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil || wrapper.Tools == nil {
+		return nil, false
+	}
+	return wrapper.Tools, true
 }
 
 func extractToolName(ctx context.Context, params json.RawMessage) string {

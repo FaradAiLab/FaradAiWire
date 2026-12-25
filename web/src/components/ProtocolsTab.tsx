@@ -7,6 +7,7 @@ import { ProtocolCard } from './protocols/ProtocolCard'
 import { PresetCard } from './protocols/PresetCard'
 import { InstallProtocolModal } from './protocols/InstallProtocolModal'
 import { ToolWhitelistDrawer } from './protocols/ToolWhitelistDrawer'
+import { RevisionTimeline } from './protocols/RevisionTimeline'
 import { InUseWarningModal } from './protocols/InUseWarningModal'
 
 const CATEGORIES = ['All', 'DevOps', 'Data', 'Web', 'Productivity', 'Memory'] as const
@@ -32,6 +33,7 @@ export const ProtocolsTab: React.FC<ProtocolsTabProps> = ({ status }) => {
   const [presetToInstall, setPresetToInstall] = useState<PresetMetadata | null>(null)
   const [protocolToEdit, setProtocolToEdit] = useState<ProtocolItem | null>(null)
   const [drawerProtocol, setDrawerProtocol] = useState<ProtocolItem | null>(null)
+  const [revisionsProtocol, setRevisionsProtocol] = useState<ProtocolItem | null>(null)
   const [inUseWarning, setInUseWarning] = useState<{
     protocolName: string
     message: string
@@ -173,6 +175,7 @@ export const ProtocolsTab: React.FC<ProtocolsTabProps> = ({ status }) => {
                 key={p.id}
                 protocol={p}
                 onOpenDrawer={handleOpenDrawer}
+                onOpenRevisions={setRevisionsProtocol}
                 onEdit={handleOpenEdit}
                 onDelete={handleDelete}
               />
@@ -260,6 +263,13 @@ export const ProtocolsTab: React.FC<ProtocolsTabProps> = ({ status }) => {
         protocol={drawerProtocol}
         onClose={() => setDrawerProtocol(null)}
         onSaved={fetchData}
+      />
+
+      <RevisionTimeline
+        protocol={revisionsProtocol}
+        allowStdio={allowStdio}
+        onClose={() => setRevisionsProtocol(null)}
+        onChanged={fetchData}
       />
 
       <InUseWarningModal warning={inUseWarning} onClose={() => setInUseWarning(null)} />

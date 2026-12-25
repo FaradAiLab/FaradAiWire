@@ -11,6 +11,7 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -54,6 +55,8 @@ type GuardFilter struct {
 	catalog                 CatalogStore
 	agentRepo               agent.Resolver
 	settingsCache           *settings.Cache
+	contractScanner         *contract.Scanner
+	verdictCache            ContractVerdictCache
 	mu                      sync.RWMutex
 }
 
@@ -96,8 +99,10 @@ func NewFilter(cfg FilterConfig, mgr ...Manager) *GuardFilter {
 	}
 
 	gf := &GuardFilter{
-		cfg:        cfg,
-		compiledL1: compiled,
+		cfg:             cfg,
+		compiledL1:      compiled,
+		contractScanner: contract.NewScanner(),
+		verdictCache:    NewMemoryContractVerdictCache(2048),
 	}
 	if len(mgr) > 0 && mgr[0] != nil {
 		gf.manager = mgr[0]
@@ -176,6 +181,20 @@ func (f *GuardFilter) SetSettingsCache(c *settings.Cache) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.settingsCache = c
+}
+
+// SetContractScanner injects a deterministic static contract scanner into GuardFilter.
+func (f *GuardFilter) SetContractScanner(s *contract.Scanner) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.contractScanner = s
+}
+
+// SetContractVerdictCache injects a digest-keyed L2 contract verdict cache into GuardFilter.
+func (f *GuardFilter) SetContractVerdictCache(c ContractVerdictCache) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verdictCache = c
 }
 
 // SettingsCache returns the currently configured operational settings cache.

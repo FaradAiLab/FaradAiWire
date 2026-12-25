@@ -28,6 +28,8 @@ const (
 	PathTypeContextKey = types.PathTypeContextKey
 	// AgentNameContextKey stores the resolved agent name for per-agent policy evaluation.
 	AgentNameContextKey = types.AgentNameContextKey
+	// ToolSourceIDContextKey stores the canonical Tool Source identifier in request/response context.
+	ToolSourceIDContextKey ContextKey = "tool_source_id"
 	// HumanApprovedContextKey flags that a tool call was explicitly approved by a human operator.
 	HumanApprovedContextKey = types.HumanApprovedContextKey
 	// AuditMetadataKey stores live filter audit recordings in the request/response context.
@@ -119,6 +121,25 @@ var WithClientVersion = types.WithClientVersion
 
 // GetClientVersion extracts the MCP client application version from context, returning "" if not set.
 var GetClientVersion = types.GetClientVersion
+
+// WithToolSourceID binds the canonical Tool Source identifier to ctx.
+func WithToolSourceID(ctx context.Context, toolSourceID string) context.Context {
+	if ctx == nil || toolSourceID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ToolSourceIDContextKey, toolSourceID)
+}
+
+// GetToolSourceID extracts the canonical Tool Source identifier from ctx, returning "" if unset.
+func GetToolSourceID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(ToolSourceIDContextKey).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // GetAgentName resolves the active agent profile name from context, supporting typed
 // AgentNameContextKey and legacy string keys ("agent_name", "agent").

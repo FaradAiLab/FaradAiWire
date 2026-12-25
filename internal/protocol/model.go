@@ -29,23 +29,45 @@ var (
 	ErrProtocolInUse = errors.New("protocol is in use by one or more agents")
 )
 
+// ArtifactSourceSpec describes the upstream package or local binary source for a versioned stdio Tool Source.
+type ArtifactSourceSpec struct {
+	Kind        string `json:"kind,omitempty"`         // "npm", "pypi", "local", "remote"
+	PackageName string `json:"package_name,omitempty"` // e.g. "@modelcontextprotocol/server-filesystem"
+	RegistryURL string `json:"registry_url,omitempty"`
+	BinaryPath  string `json:"binary_path,omitempty"`
+}
+
+// UpdatePolicySpec configures Zero-Egress update discovery and promotion strictness per Tool Source.
+type UpdatePolicySpec struct {
+	Mode                 string `json:"mode,omitempty"`                   // "on_demand" (default) or "poll"
+	PollIntervalMinutes  int    `json:"poll_interval_minutes,omitempty"`  // >= 15 when mode == "poll"
+	StrictPromotion      bool   `json:"strict_promotion,omitempty"`       // if true, L2_SKIPPED_GUARD_OFFLINE fails closed
+	MaxArchivedRevisions int    `json:"max_archived_revisions,omitempty"` // default 2
+}
+
 // Protocol represents a Model Context Protocol backend endpoint definition.
 type Protocol struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Description   string            `json:"description,omitempty"`
-	Type          string            `json:"type"`                     // "stdio", "sse", "http"
-	TransportMode string            `json:"transport_mode,omitempty"` // "sse" or "streamable_http" — negotiated at probe time
-	Command       string            `json:"command,omitempty"`
-	Args          []string          `json:"args,omitempty"`
-	Env           []string          `json:"env,omitempty"`
-	URLOrCommand  string            `json:"url_or_command,omitempty"`
-	AuthToken     string            `json:"auth_token,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	AllowedTools  []string          `json:"allowed_tools,omitempty"`
-	Status        string            `json:"status,omitempty"` // "active", "unreachable", "error"
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
+	ID               string              `json:"id"`
+	Name             string              `json:"name"`
+	Description      string              `json:"description,omitempty"`
+	Type             string              `json:"type"`                     // "stdio", "sse", "http"
+	TransportMode    string              `json:"transport_mode,omitempty"` // "sse" or "streamable_http" — negotiated at probe time
+	Command          string              `json:"command,omitempty"`
+	Args             []string            `json:"args,omitempty"`
+	Env              []string            `json:"env,omitempty"`
+	URLOrCommand     string              `json:"url_or_command,omitempty"`
+	AuthToken        string              `json:"auth_token,omitempty"`
+	Headers          map[string]string   `json:"headers,omitempty"`
+	AllowedTools     []string            `json:"allowed_tools,omitempty"`
+	Status           string              `json:"status,omitempty"`             // "active", "suspended", "unreachable", "error"
+	ActiveRevisionID string              `json:"active_revision_id,omitempty"` // Current active Tool Source Revision ID
+	ArtifactSource   *ArtifactSourceSpec `json:"artifact_source,omitempty"`    // Layer B stdio supply-chain origin
+	PinnedVersion    string              `json:"pinned_version,omitempty"`     // Exact semver / PEP 440 / sha256 version
+	UnpinnedLegacy   bool                `json:"unpinned_legacy,omitempty"`    // Set when imported with --allow-unpinned
+	StrictPinning    *bool               `json:"strict_pinning,omitempty"`     // Override strict_stdio_pinning per source
+	UpdatePolicy     *UpdatePolicySpec   `json:"update_policy,omitempty"`      // Zero-Egress update discovery policy
+	CreatedAt        time.Time           `json:"created_at"`
+	UpdatedAt        time.Time           `json:"updated_at"`
 }
 
 // Validate ensures that the protocol definition complies with safety and transport requirements.
@@ -100,34 +122,90 @@ func (p *Protocol) Validate() error {
 	return nil
 }
 
-// GetResolvedEnv returns environment variable strings with dynamic `${VAR}` references expanded from the host environment.
+var blockedHostRefEnvVars = map[string]struct{}{
+	"API_KEY":                  {},
+	"ADMIN_API_KEY":            {},
+	"AGENT_API_KEY":            {},
+	"FARADAI_WIRE_HMAC_SECRET": {},
+	"FARADAI_WIRE_ADMIN_KEY":   {},
+	"FARADAI_WIRE_ADMIN_TOKEN": {},
+	"FARADAI_WIRE_MASTER_KEY":  {},
+	"FARADAI_WIRE_API_KEY":     {},
+	"AWS_ACCESS_KEY_ID":        {},
+	"AWS_SECRET_ACCESS_KEY":    {},
+	"AWS_SESSION_TOKEN":        {},
+}
+
+func isBlockedHostRefVar(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	_, blocked := blockedHostRefEnvVars[upper]
+	return blocked
+}
+
+// expandSafeHostEnv expands `${VAR}` references while preserving literal `${VAR}` for blocked
+// host credential variables (preventing exfiltration of API_KEY, ADMIN_API_KEY, FARADAI_WIRE_*, AWS_*).
+func expandSafeHostEnv(val string) string {
+	idx := strings.Index(val, "${")
+	if idx < 0 {
+		return val
+	}
+	var b strings.Builder
+	b.Grow(len(val))
+	rest := val
+	for {
+		start := strings.Index(rest, "${")
+		if start < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:start])
+		after := rest[start+2:]
+		end := strings.IndexByte(after, '}')
+		if end <= 0 {
+			b.WriteString("${")
+			rest = after
+			continue
+		}
+		varName := after[:end]
+		if strings.ContainsAny(varName, " \t\r\n$") || isBlockedHostRefVar(varName) {
+			b.WriteString(rest[start : start+2+end+1])
+		} else {
+			b.WriteString(os.Getenv(varName))
+		}
+		rest = after[end+1:]
+	}
+	return b.String()
+}
+
+// GetResolvedEnv returns environment variable strings with dynamic `${VAR}` references expanded
+// safely from the host environment (blocking FARADAI_WIRE_*, API_KEY, ADMIN_API_KEY, AWS_*).
 func (p *Protocol) GetResolvedEnv() []string {
 	if p == nil || len(p.Env) == 0 {
 		return nil
 	}
 	resolved := make([]string, len(p.Env))
 	for i, entry := range p.Env {
-		resolved[i] = os.ExpandEnv(entry)
+		resolved[i] = expandSafeHostEnv(entry)
 	}
 	return resolved
 }
 
-// GetResolvedAuthToken returns the auth token with dynamic `${VAR}` references expanded from the host environment.
+// GetResolvedAuthToken returns the auth token with dynamic `${VAR}` references expanded safely.
 func (p *Protocol) GetResolvedAuthToken() string {
 	if p == nil || p.AuthToken == "" {
 		return ""
 	}
-	return os.ExpandEnv(p.AuthToken)
+	return expandSafeHostEnv(p.AuthToken)
 }
 
-// GetResolvedHeaders returns a copy of headers with dynamic `${VAR}` references expanded from the host environment.
+// GetResolvedHeaders returns a copy of headers with dynamic `${VAR}` references expanded safely.
 func (p *Protocol) GetResolvedHeaders() map[string]string {
 	if p == nil || len(p.Headers) == 0 {
 		return nil
 	}
 	resolved := make(map[string]string, len(p.Headers))
 	for k, v := range p.Headers {
-		resolved[k] = os.ExpandEnv(v)
+		resolved[k] = expandSafeHostEnv(v)
 	}
 	return resolved
 }
@@ -140,6 +218,18 @@ func (p *Protocol) MaskSecrets() *Protocol {
 	}
 
 	clone := *p
+	if p.ArtifactSource != nil {
+		asCopy := *p.ArtifactSource
+		clone.ArtifactSource = &asCopy
+	}
+	if p.StrictPinning != nil {
+		spCopy := *p.StrictPinning
+		clone.StrictPinning = &spCopy
+	}
+	if p.UpdatePolicy != nil {
+		upCopy := *p.UpdatePolicy
+		clone.UpdatePolicy = &upCopy
+	}
 	if len(p.Args) > 0 {
 		clone.Args = make([]string, len(p.Args))
 		copy(clone.Args, p.Args)

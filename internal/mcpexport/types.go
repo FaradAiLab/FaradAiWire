@@ -48,8 +48,9 @@ const (
 	WarnEnvDefaultStripped         = "ENV_DEFAULT_STRIPPED"
 	WarnEnvInterpolationUnsupported = "ENV_INTERPOLATION_UNSUPPORTED"
 	WarnClineEnvOverwriteRisk      = "CLINE_ENV_OVERWRITE_RISK"
-	WarnMalformedEnvEntry          = "MALFORMED_ENV_ENTRY"
-	WarnSecurityPoliciesExcluded   = "SECURITY_POLICIES_EXCLUDED"
+	WarnMalformedEnvEntry             = "MALFORMED_ENV_ENTRY"
+	WarnSecurityPoliciesExcluded      = "SECURITY_POLICIES_EXCLUDED"
+	WarnVersionIsolationNotEnforced   = "VERSION_ISOLATION_NOT_ENFORCED_BY_CLIENT"
 )
 
 // WarningSeverity classifies a Warning entry.

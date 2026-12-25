@@ -10,9 +10,8 @@ The `schema_validation` filter learns each tool's `inputSchema` from `tools/list
 ## 1. What it does and which attack it stops
 
 - **Parameter injection / malformed arguments.** A `tools/call` whose `arguments` violate the tool's JSON Schema (missing required fields, wrong types, out-of-range values, enum violations, extra properties when the schema forbids them) is rejected before it reaches the upstream server.
-- **Schema observation for tool poisoning.** Each tool schema is hashed (SHA-256) and stored as a baseline. A changed schema is detected and logged, but it is not blocked (see [Limits and caveats](#6-limits-and-known-caveats)).
-
-The filter does not inspect tool descriptions, only `inputSchema`.
+- **Schema drift & tool poisoning enforcement.** Each tool contract is canonicalized via strict RFC 8785 JCS (rejecting duplicate JSON keys) and hashed (SHA-256) into a composite baseline keyed by `(tool_source_id, revision_id, tool_name)` plus a sorted toolset membership digest (`mcp_toolset_baselines`). Pinned tools and pinned toolsets return JSON-RPC **`-32007` (`mcp.ErrToolSchemaDrift`)** synchronously on contract mutation or unapproved tool injection without overwriting the baseline.
+- **External `$ref` SSRF/LFI guard.** Non-local `$ref`/`$dynamicRef`/`$recursiveRef` (`http://`, `https://`, `file://`), nesting depth `> 64`, and local `$ref` cycles are hard-rejected before `gojsonschema.NewSchema` compilation.
 
 ## 2. How it works
 
@@ -113,11 +112,10 @@ The pipeline records every block as a `BLOCKED` audit event with `filter_name = 
 
 ## 6. Limits and known caveats
 
-- **Drift is logged, not blocked.** When a tool's schema hash changes and `baseline_pinning` is on, the code logs `Tool schema update/drift detected, updating stored baseline`, replaces the baseline and file, and updates the cache. The request is not rejected and no alert is emitted beyond the log line. The constant `ErrToolSchemaDrift` (`-32007`) exists in `pkg/mcp` but is not used by this filter. The "baseline" is therefore a change log, not an immutable pin.
-- **Schema rug-pull is not prevented.** Because the new schema replaces the old one, a malicious upstream can loosen its schema and later calls are validated against the loosened version.
-- **Fail-open when no schema is known.** A `tools/call` for a tool with no cached schema is allowed with only a warning log. This happens for tools never listed through the gateway, and for the first call before any `tools/list` has been observed.
-- **First-seen trust.** The first schema seen is trusted without verification.
-- **Dropped persistence.** If the 512-task write queue is full, writes are dropped with a warning; in-memory validation still works. Disk or DuckDB write errors are logged and otherwise ignored.
+- **Pinned vs. unpinned baselines.** Pinned tools/toolsets (`is_pinned: true`) are strictly immutable and reject contract drift or newly injected tools with JSON-RPC **`-32007` (`mcp.ErrToolSchemaDrift`)**. Unpinned entries refresh their observed baseline to preserve backward compatibility during initial discovery.
+- **Inline `StdioProxy` scan-before-pin.** Standalone `config.yaml` `stdio.command` proxies use lock-free `0600` JSON baselines under `$FARADAI_WIRE_HOME/schemas/stdio-proxy/<stdio_hash12>.json`, run static/DLP/Guard scans before Day-1 pinning, and quarantine drifted/new tools until approved via MCP Elicitation or `faradaiwire mcp approve-baseline <target-id>`.
+- **Fail-open when no schema is known.** A `tools/call` for a tool with no cached schema is allowed with only a warning log until a `tools/list` response has been scanned and cached.
+- **Dropped persistence.** If the 512-task write queue is full, writes are dropped with a warning; in-memory validation and pinned drift blocking still run synchronously.
 - **Flag interaction.** `dynamic_capture` only triggers writes when `baseline_pinning` is `false`. With `baseline_pinning: true`, `dynamic_capture` has no additional effect. Also, with `baseline_pinning: false`, an existing file is only rewritten when a response is captured (no hash comparison).
 - **No input-schema fallbacks.** Tools without a valid `inputSchema` in `tools/list` are cached with whatever raw value was supplied; a schema that fails to normalize is skipped for that tool (error logged), so that tool stays unvalidated.
 - **Arguments only.** Tool descriptions, output schemas and tool responses are not validated.

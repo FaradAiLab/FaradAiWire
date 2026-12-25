@@ -645,3 +645,145 @@ export interface SecurityAlertEvent {
   decision?: string
 }
 
+// Versioned Tool Source Revisions & Promotion Gate (ARCH-100 / STUDIO-028)
+export type RevisionState =
+  | 'staged'
+  | 'phase_a_audited'
+  | 'awaiting_probe_auth'
+  | 'ready_for_review'
+  | 'active'
+  | 'archived'
+  | 'rejected'
+  | 'revoked'
+  | 'failed'
+
+export interface BinaryArtifactEntry {
+  relative_path: string
+  sha256: string
+  size_bytes: number
+  format: string
+  classification: string
+}
+
+export interface ToolSourceRevision {
+  tool_source_id: string
+  revision_id: string
+  seq_num: number
+  state: RevisionState
+  contract_digest: string
+  toolset_digest: string
+  protocol_version?: string
+  artifact_kind?: string
+  package_name?: string
+  pinned_version?: string
+  artifact_digest?: string
+  artifact_dir?: string
+  resolved_entrypoint?: string
+  binary_inventory?: BinaryArtifactEntry[]
+  created_at: string
+  promoted_at?: string
+  archived_at?: string
+  revoked_at?: string
+  actor_id?: string
+  reason?: string
+}
+
+export interface SchemaWideningAlert {
+  tool_name: string
+  json_path: string
+  rule: string
+  severity: string
+  message: string
+}
+
+export interface AnnotationDowngradeAlert {
+  tool_name: string
+  field: string
+  old_value: string
+  new_value: string
+  severity: string
+  message: string
+}
+
+export interface ToolContractDiff {
+  tool_name: string
+  old_digest: string
+  new_digest: string
+  old_title?: string
+  new_title?: string
+  old_description?: string
+  new_description?: string
+  description_diff?: string[]
+  output_schema_changed?: boolean
+  meta_changed?: boolean
+  schema_widenings?: SchemaWideningAlert[]
+  annotation_downgrades?: AnnotationDowngradeAlert[]
+}
+
+export interface ContractDiff {
+  added_tools: string[]
+  removed_tools: string[]
+  modified_tools: ToolContractDiff[]
+  unchanged_count: number
+  schema_widenings?: SchemaWideningAlert[]
+  annotation_downgrades?: AnnotationDowngradeAlert[]
+}
+
+export interface ContractFinding {
+  rule_id: string
+  category: string
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO' | string
+  tool_name: string
+  json_path: string
+  message: string
+  evidence?: string
+  decoded_payload?: string
+}
+
+export interface RevisionScanReport {
+  id: string
+  tool_source_id: string
+  revision_id: string
+  phase: string
+  verdict: 'PASSED' | 'PARTIAL_SCAN' | 'BLOCKED_PROMOTION' | 'FAILED' | string
+  l2_status: 'PASSED' | 'BLOCKED' | 'L2_SKIPPED_GUARD_OFFLINE' | string
+  findings_json?: ContractFinding[] | string
+  binary_inventory_json?: BinaryArtifactEntry[] | string
+  diff_json?: ContractDiff | string
+  scanned_at: string
+}
+
+export interface RevisionListResponse {
+  tool_source_id: string
+  active_revision_id?: string
+  status?: string
+  pinned_version?: string
+  revisions: ToolSourceRevision[]
+  warnings?: string[]
+}
+
+export interface RevisionDiffResponse {
+  tool_source_id: string
+  active_revision_id?: string
+  target_revision_id: string
+  diff: ContractDiff
+}
+
+export interface RevisionReportResponse {
+  revision: ToolSourceRevision
+  reports: RevisionScanReport[]
+}
+
+export interface DiscoveryCheckResponse {
+  tool_source_id: string
+  artifact_kind: string
+  current_version?: string
+  latest_version?: string
+  current_digest?: string
+  discovered_digest?: string
+  update_available: boolean
+  deduplicated: boolean
+  cooldown_active?: boolean
+  checked_at: string
+}
+

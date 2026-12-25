@@ -26,6 +26,7 @@ const (
 	maxSafeBufferBytes = 64 * 1024 // retain at most the most recent 64 KiB of subprocess stderr
 	maxSafeLineBytes   = 4 * 1024  // cap per-line progress accumulator before newline/\r
 	maxProbeBodyBytes  = 10 << 20  // 10 MiB upstream JSON-RPC response cap
+	maxProbePages      = 50        // upper bound on tools/list nextCursor pagination pages
 )
 
 // safeBuffer provides a thread-safe bounded bytes.Buffer wrapper for concurrent subprocess stdio
@@ -360,15 +361,33 @@ func validateSameOriginEndpoint(ctx context.Context, targetURLStr, messagesEndpo
 }
 
 func newInitializeBytes() ([]byte, error) {
+	return newInitializeBytesWithVersion("2025-06-18")
+}
+
+func newInitializeBytesWithVersion(protoVersion string) ([]byte, error) {
 	payload := map[string]interface{}{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "initialize",
 		"params": map[string]interface{}{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": protoVersion,
 			"capabilities":    map[string]interface{}{},
 			"clientInfo":      map[string]interface{}{"name": "FaradAiWireProber", "version": "1.0"},
 		},
+	}
+	return json.Marshal(payload)
+}
+
+func newToolsListBytes(id int, cursor string) ([]byte, error) {
+	payload := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/list",
+	}
+	if cursor != "" {
+		payload["params"] = map[string]interface{}{
+			"cursor": cursor,
+		}
 	}
 	return json.Marshal(payload)
 }
@@ -417,67 +436,93 @@ func sendInitializedNotification(ctx context.Context, client *http.Client, endpo
 }
 
 func sendToolsListSSE(ctx context.Context, client *http.Client, reader *bufio.Reader, targetURLStr, messagesEndpointURL string, applyHeaders func(*http.Request)) ([]map[string]interface{}, error) {
-	toolsBytes, err := json.Marshal(map[string]interface{}{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/list",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal tools/list request: %w", err)
-	}
-	toolsReq, err := http.NewRequestWithContext(ctx, http.MethodPost, messagesEndpointURL, bytes.NewReader(toolsBytes))
-	if err != nil {
-		return nil, err
-	}
-	toolsReq.Header.Set("Content-Type", "application/json")
-	applyHeaders(toolsReq)
+	var allTools []map[string]interface{}
+	cursor := ""
+	seenCursors := make(map[string]struct{})
 
-	toolsResp, err := client.Do(toolsReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send tools/list to %s: %w", messagesEndpointURL, err)
-	}
-	defer toolsResp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(toolsResp.Body, maxProbeBodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read tools/list response: %w", err)
-	}
-
-	var rpcResp struct {
-		Result struct {
-			Tools []map[string]interface{} `json:"tools"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(bodyBytes, &rpcResp); err == nil && len(rpcResp.Result.Tools) > 0 {
-		return rpcResp.Result.Tools, nil
-	}
-
-	for i := 0; i < 50; i++ {
-		if err := ctx.Err(); err != nil {
+	for page := 0; page < maxProbePages; page++ {
+		reqID := 2 + page
+		toolsBytes, err := newToolsListBytes(reqID, cursor)
+		if err != nil {
+			return nil, fmt.Errorf("marshal tools/list request: %w", err)
+		}
+		toolsReq, err := http.NewRequestWithContext(ctx, http.MethodPost, messagesEndpointURL, bytes.NewReader(toolsBytes))
+		if err != nil {
 			return nil, err
 		}
-		line, err := reader.ReadString('\n')
+		toolsReq.Header.Set("Content-Type", "application/json")
+		applyHeaders(toolsReq)
+
+		toolsResp, err := client.Do(toolsReq)
 		if err != nil {
-			break
+			return nil, fmt.Errorf("failed to send tools/list to %s: %w", messagesEndpointURL, err)
 		}
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "data:") {
-			dataVal := strings.TrimPrefix(line, "data:")
-			var streamResp struct {
-				Result struct {
-					Tools []map[string]interface{} `json:"tools"`
-				} `json:"result"`
-			}
-			if err := json.Unmarshal([]byte(dataVal), &streamResp); err == nil && len(streamResp.Result.Tools) > 0 {
-				return streamResp.Result.Tools, nil
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(toolsResp.Body, maxProbeBodyBytes))
+		_ = toolsResp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read tools/list response: %w", readErr)
+		}
+
+		type toolsPageResult struct {
+			Tools      []map[string]interface{} `json:"tools"`
+			NextCursor string                   `json:"nextCursor"`
+		}
+		var rpcResp struct {
+			Result *toolsPageResult `json:"result"`
+		}
+		var pageResult *toolsPageResult
+		if err := json.Unmarshal(bodyBytes, &rpcResp); err == nil && rpcResp.Result != nil && (len(rpcResp.Result.Tools) > 0 || rpcResp.Result.NextCursor != "") {
+			pageResult = rpcResp.Result
+		}
+
+		if pageResult == nil {
+			for i := 0; i < 50; i++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					break
+				}
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "data:") {
+					dataVal := strings.TrimPrefix(line, "data:")
+					var streamResp struct {
+						Result *toolsPageResult `json:"result"`
+					}
+					if err := json.Unmarshal([]byte(dataVal), &streamResp); err == nil && streamResp.Result != nil && (len(streamResp.Result.Tools) > 0 || streamResp.Result.NextCursor != "" || page > 0) {
+						pageResult = streamResp.Result
+						break
+					}
+				}
 			}
 		}
+
+		if pageResult == nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if len(allTools) > 0 {
+				return allTools, nil
+			}
+			return nil, fmt.Errorf("no tools returned from %s", targetURLStr)
+		}
+
+		allTools = append(allTools, pageResult.Tools...)
+		if pageResult.NextCursor == "" {
+			if len(allTools) == 0 {
+				return nil, fmt.Errorf("no tools returned from %s", targetURLStr)
+			}
+			return allTools, nil
+		}
+		if _, dup := seenCursors[pageResult.NextCursor]; dup {
+			return nil, fmt.Errorf("duplicate tools/list pagination cursor %q from %s", pageResult.NextCursor, targetURLStr)
+		}
+		seenCursors[pageResult.NextCursor] = struct{}{}
+		cursor = pageResult.NextCursor
 	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("no tools returned from %s", targetURLStr)
+	return nil, fmt.Errorf("tools/list pagination exceeded %d pages from %s", maxProbePages, targetURLStr)
 }
 
 func probeStreamableHTTP(ctx context.Context, client *http.Client, targetURLStr string, applyHeaders func(*http.Request)) ([]map[string]interface{}, error) {
@@ -550,52 +595,64 @@ func probeStreamableHTTP(ctx context.Context, client *http.Client, targetURLStr 
 		}
 	}
 
-	toolsBytes, err := json.Marshal(map[string]interface{}{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/list",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal tools/list payload: %w", err)
-	}
-	toolsReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURLStr, bytes.NewReader(toolsBytes))
-	if err != nil {
-		return nil, err
-	}
-	toolsReq.Header.Set("Content-Type", "application/json")
-	toolsReq.Header.Set("Accept", "application/json, text/event-stream")
-	applyHeaders(toolsReq)
+	var allTools []map[string]interface{}
+	cursor := ""
+	seenCursors := make(map[string]struct{})
 
-	toolsResp, err := client.Do(toolsReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send tools/list to %s: %w", targetURLStr, err)
-	}
-	defer toolsResp.Body.Close()
+	for page := 0; page < maxProbePages; page++ {
+		toolsBytes, err := newToolsListBytes(2+page, cursor)
+		if err != nil {
+			return nil, fmt.Errorf("marshal tools/list payload: %w", err)
+		}
+		toolsReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURLStr, bytes.NewReader(toolsBytes))
+		if err != nil {
+			return nil, err
+		}
+		toolsReq.Header.Set("Content-Type", "application/json")
+		toolsReq.Header.Set("Accept", "application/json, text/event-stream")
+		applyHeaders(toolsReq)
 
-	toolsBody, err := io.ReadAll(io.LimitReader(toolsResp.Body, maxProbeBodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read tools/list response: %w", err)
+		toolsResp, err := client.Do(toolsReq)
+		if err != nil {
+			return nil, fmt.Errorf("failed to send tools/list to %s: %w", targetURLStr, err)
+		}
+		toolsBody, readErr := io.ReadAll(io.LimitReader(toolsResp.Body, maxProbeBodyBytes))
+		_ = toolsResp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to read tools/list response: %w", readErr)
+		}
+
+		toolsBody = extractJSONFromSSEOrDirect(toolsBody)
+
+		var rpcResp struct {
+			Result struct {
+				Tools      []map[string]interface{} `json:"tools"`
+				NextCursor string                   `json:"nextCursor"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(toolsBody, &rpcResp); err != nil {
+			return nil, fmt.Errorf("invalid tools/list JSON-RPC response: %w", err)
+		}
+		if rpcResp.Error != nil {
+			return nil, fmt.Errorf("tools/list error: %s (code %d)", rpcResp.Error.Message, rpcResp.Error.Code)
+		}
+
+		allTools = append(allTools, rpcResp.Result.Tools...)
+		if rpcResp.Result.NextCursor == "" {
+			return allTools, nil
+		}
+		if _, dup := seenCursors[rpcResp.Result.NextCursor]; dup {
+			return nil, fmt.Errorf("duplicate tools/list pagination cursor %q from %s", rpcResp.Result.NextCursor, targetURLStr)
+		}
+		seenCursors[rpcResp.Result.NextCursor] = struct{}{}
+		cursor = rpcResp.Result.NextCursor
 	}
 
-	toolsBody = extractJSONFromSSEOrDirect(toolsBody)
-
-	var rpcResp struct {
-		Result struct {
-			Tools []map[string]interface{} `json:"tools"`
-		} `json:"result"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(toolsBody, &rpcResp); err != nil {
-		return nil, fmt.Errorf("invalid tools/list JSON-RPC response: %w", err)
-	}
-	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("tools/list error: %s (code %d)", rpcResp.Error.Message, rpcResp.Error.Code)
-	}
-
-	return rpcResp.Result.Tools, nil
+	return nil, fmt.Errorf("tools/list pagination exceeded %d pages from %s", maxProbePages, targetURLStr)
 }
 
 func extractJSONFromSSEOrDirect(body []byte) []byte {
@@ -681,7 +738,7 @@ func ProbeStdio(ctx context.Context, req StdioProbeRequest) ([]map[string]interf
 	buf := make([]byte, 64*1024)
 	scanner.Buffer(buf, maxProbeBodyBytes)
 
-	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"FaradAiWireProber","version":"1.0"}}}` + "\n"
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"FaradAiWireProber","version":"1.0"}}}` + "\n"
 	if _, err := io.WriteString(stdinPipe, initReq); err != nil {
 		return nil, fmt.Errorf("failed to write initialize request: %w", err)
 	}
@@ -695,12 +752,33 @@ func ProbeStdio(ctx context.Context, req StdioProbeRequest) ([]map[string]interf
 		return nil, fmt.Errorf("failed to write initialized notification: %w", err)
 	}
 
-	toolsReq := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n"
-	if _, err := io.WriteString(stdinPipe, toolsReq); err != nil {
-		return nil, fmt.Errorf("failed to write tools/list request: %w", err)
-	}
+	var allTools []map[string]interface{}
+	cursor := ""
+	seenCursors := make(map[string]struct{})
+	for page := 0; page < maxProbePages; page++ {
+		toolsReqBytes, mErr := newToolsListBytes(2+page, cursor)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal tools/list request: %w", mErr)
+		}
+		if _, err := stdinPipe.Write(append(toolsReqBytes, '\n')); err != nil {
+			return nil, fmt.Errorf("failed to write tools/list request: %w", err)
+		}
 
-	return awaitStdioToolsList(ctx, scanner, trimmedCmd, &stderrBuf)
+		pageTools, nextCursor, err := awaitStdioToolsListPage(ctx, scanner, trimmedCmd, &stderrBuf)
+		if err != nil {
+			return nil, err
+		}
+		allTools = append(allTools, pageTools...)
+		if nextCursor == "" {
+			return allTools, nil
+		}
+		if _, dup := seenCursors[nextCursor]; dup {
+			return nil, fmt.Errorf("duplicate tools/list pagination cursor %q from stdio subprocess %q", nextCursor, trimmedCmd)
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
+	}
+	return nil, fmt.Errorf("tools/list pagination exceeded %d pages from stdio subprocess %q", maxProbePages, trimmedCmd)
 }
 
 func awaitStdioInitialize(ctx context.Context, scanner *bufio.Scanner, trimmedCmd string, stderrBuf *safeBuffer) error {
@@ -733,10 +811,10 @@ func awaitStdioInitialize(ctx context.Context, scanner *bufio.Scanner, trimmedCm
 	return fmt.Errorf("stdio process did not respond to initialize: %s", stderrBuf.String())
 }
 
-func awaitStdioToolsList(ctx context.Context, scanner *bufio.Scanner, trimmedCmd string, stderrBuf *safeBuffer) ([]map[string]interface{}, error) {
+func awaitStdioToolsListPage(ctx context.Context, scanner *bufio.Scanner, trimmedCmd string, stderrBuf *safeBuffer) ([]map[string]interface{}, string, error) {
 	for scanner.Scan() {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, formatStdioTimeoutError(trimmedCmd, ctxErr, stderrBuf.String())
+			return nil, "", formatStdioTimeoutError(trimmedCmd, ctxErr, stderrBuf.String())
 		}
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -745,7 +823,8 @@ func awaitStdioToolsList(ctx context.Context, scanner *bufio.Scanner, trimmedCmd
 		var resp struct {
 			ID     interface{} `json:"id"`
 			Result struct {
-				Tools []map[string]interface{} `json:"tools"`
+				Tools      []map[string]interface{} `json:"tools"`
+				NextCursor string                   `json:"nextCursor"`
 			} `json:"result"`
 			Error *struct {
 				Code    int    `json:"code"`
@@ -754,20 +833,20 @@ func awaitStdioToolsList(ctx context.Context, scanner *bufio.Scanner, trimmedCmd
 		}
 		if err := json.Unmarshal(line, &resp); err == nil {
 			if resp.Error != nil {
-				return nil, fmt.Errorf("tools/list error: %s (code %d)", resp.Error.Message, resp.Error.Code)
+				return nil, "", fmt.Errorf("tools/list error: %s (code %d)", resp.Error.Message, resp.Error.Code)
 			}
 			if resp.ID != nil {
-				return resp.Result.Tools, nil
+				return resp.Result.Tools, resp.Result.NextCursor, nil
 			}
 		}
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, formatStdioTimeoutError(trimmedCmd, ctxErr, stderrBuf.String())
+		return nil, "", formatStdioTimeoutError(trimmedCmd, ctxErr, stderrBuf.String())
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading stdio output: %w", err)
+		return nil, "", fmt.Errorf("error reading stdio output: %w", err)
 	}
 
-	return nil, fmt.Errorf("no tools returned from stdio subprocess: %s", stderrBuf.String())
+	return nil, "", fmt.Errorf("no tools returned from stdio subprocess: %s", stderrBuf.String())
 }

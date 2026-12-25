@@ -101,6 +101,40 @@ func (l outcomeLabels) format() string {
 	return fmt.Sprintf(`outcome=%q`, l.outcome)
 }
 
+type revisionOpLabels struct {
+	action  string
+	outcome string
+}
+
+func (l revisionOpLabels) format() string {
+	return fmt.Sprintf(`action=%q,outcome=%q`, l.action, l.outcome)
+}
+
+type promotionGateLabels struct {
+	l2Status string
+	verdict  string
+}
+
+func (l promotionGateLabels) format() string {
+	return fmt.Sprintf(`l2_status=%q,verdict=%q`, l.l2Status, l.verdict)
+}
+
+type resultLabels struct {
+	result string
+}
+
+func (l resultLabels) format() string {
+	return fmt.Sprintf(`result=%q`, l.result)
+}
+
+type scopeLabels struct {
+	scope string
+}
+
+func (l scopeLabels) format() string {
+	return fmt.Sprintf(`scope=%q`, l.scope)
+}
+
 type counterMap[K comparable] struct {
 	mu     sync.RWMutex
 	series map[K]*atomic.Uint64
@@ -260,9 +294,14 @@ type Registry struct {
 	httpResponses  *counterMap[httpRespLabels]
 	rateLimitRej   *counterMap[portLabels]
 	authFailures   *counterMap[authFailLabels]
-	hitlDecisions  *counterMap[hitlDecisionLabels]
-	elicitationReq *counterMap[outcomeLabels]
-	wsDropped      atomic.Uint64
+	hitlDecisions   *counterMap[hitlDecisionLabels]
+	elicitationReq  *counterMap[outcomeLabels]
+	revisionOps     *counterMap[revisionOpLabels]
+	promotionGate   *histMap[promotionGateLabels]
+	contractL2Cache *counterMap[resultLabels]
+	schemaDriftBlk  *counterMap[scopeLabels]
+	cutoverDuration *histMap[outcomeLabels]
+	wsDropped       atomic.Uint64
 
 	droppedManualMu sync.RWMutex
 	droppedManual   map[string]*atomic.Uint64
@@ -290,6 +329,11 @@ func NewRegistry() *Registry {
 		authFailures:     newCounterMap[authFailLabels](),
 		hitlDecisions:    newCounterMap[hitlDecisionLabels](),
 		elicitationReq:   newCounterMap[outcomeLabels](),
+		revisionOps:      newCounterMap[revisionOpLabels](),
+		promotionGate:    newHistMap[promotionGateLabels](defaultDurationBuckets),
+		contractL2Cache:  newCounterMap[resultLabels](),
+		schemaDriftBlk:   newCounterMap[scopeLabels](),
+		cutoverDuration:  newHistMap[outcomeLabels](defaultDurationBuckets),
 		droppedManual:    make(map[string]*atomic.Uint64),
 		droppedProviders: make(map[string]func() uint64),
 	}
@@ -452,6 +496,101 @@ func (r *Registry) IncWSDroppedFrames(n uint64) {
 		return
 	}
 	r.wsDropped.Add(n)
+}
+
+// ObserveRevisionOperation records a bounded-cardinality Tool Source revision lifecycle operation.
+func (r *Registry) ObserveRevisionOperation(action, outcome string) {
+	if r == nil {
+		return
+	}
+	r.revisionOps.add(revisionOpLabels{
+		action:  normalizeRevisionAction(action),
+		outcome: normalizeBoundedOutcome(outcome),
+	}, 1)
+}
+
+// ObservePromotionGate records Two-Phase Promotion Gate latency by verdict and L2 status.
+func (r *Registry) ObservePromotionGate(verdict, l2Status string, d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.promotionGate.observe(promotionGateLabels{
+		l2Status: normalizeL2Status(l2Status),
+		verdict:  normalizeGateVerdict(verdict),
+	}, d.Seconds())
+}
+
+// ObserveContractL2Cache records delta-cached tools/list AI Guard L2 lookup outcomes ("hit" or "miss").
+func (r *Registry) ObserveContractL2Cache(result string) {
+	if r == nil {
+		return
+	}
+	norm := "miss"
+	if strings.EqualFold(result, "hit") {
+		norm = "hit"
+	}
+	r.contractL2Cache.add(resultLabels{result: norm}, 1)
+}
+
+// ObserveSchemaDriftBlock records a -32007 schema drift or quarantine block ("gateway" or "stdio_proxy").
+func (r *Registry) ObserveSchemaDriftBlock(scope string) {
+	if r == nil {
+		return
+	}
+	norm := "gateway"
+	if strings.EqualFold(scope, "stdio_proxy") {
+		norm = "stdio_proxy"
+	}
+	r.schemaDriftBlk.add(scopeLabels{scope: norm}, 1)
+}
+
+// ObserveCutoverDuration records live active-session revision cutover duration by outcome.
+func (r *Registry) ObserveCutoverDuration(outcome string, d time.Duration) {
+	if r == nil {
+		return
+	}
+	norm := "ok"
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case "error", "suspended":
+		norm = strings.ToLower(strings.TrimSpace(outcome))
+	}
+	r.cutoverDuration.observe(outcomeLabels{outcome: norm}, d.Seconds())
+}
+
+func normalizeRevisionAction(action string) string {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "stage", "stage_stdio", "authorize_probe", "promote", "reject", "rollback", "revoke", "suspend":
+		return strings.ToLower(strings.TrimSpace(action))
+	default:
+		return "other"
+	}
+}
+
+func normalizeBoundedOutcome(outcome string) string {
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case "ok", "error", "blocked", "awaiting_probe_auth", "suspended", "auto_rollback":
+		return strings.ToLower(strings.TrimSpace(outcome))
+	default:
+		return "other"
+	}
+}
+
+func normalizeGateVerdict(verdict string) string {
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "PASSED", "PARTIAL_SCAN", "BLOCKED_PROMOTION":
+		return strings.ToUpper(strings.TrimSpace(verdict))
+	default:
+		return "OTHER"
+	}
+}
+
+func normalizeL2Status(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "PASSED", "BLOCKED", "L2_SKIPPED_GUARD_OFFLINE":
+		return strings.ToUpper(strings.TrimSpace(status))
+	default:
+		return "OTHER"
+	}
 }
 
 // SetHITLPendingProvider binds a dynamic callback returning live and deferred pending HITL counts.
@@ -629,6 +768,38 @@ func (r *Registry) RenderPrometheus() string {
 		"faradaiwire_elicitation_requests_total",
 		"Total Tier 1 MCP elicitation/create attempts by outcome.",
 		r.elicitationReq.snapshot(outcomeLabels.format),
+	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_revision_operations_total",
+		"Total Tool Source revision lifecycle operations by action and outcome.",
+		r.revisionOps.snapshot(revisionOpLabels.format),
+	)
+
+	writeHistogramMetric(&b,
+		"faradaiwire_promotion_gate_duration_seconds",
+		"Latency distribution of Two-Phase Promotion Gate evaluations in seconds.",
+		defaultDurationBuckets,
+		r.promotionGate.snapshot(promotionGateLabels.format),
+	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_contract_l2_cache_total",
+		"Total tools/list AI Guard L2 delta-cache lookups by result.",
+		r.contractL2Cache.snapshot(resultLabels.format),
+	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_schema_drift_blocks_total",
+		"Total -32007 schema drift or quarantine blocks by scope.",
+		r.schemaDriftBlk.snapshot(scopeLabels.format),
+	)
+
+	writeHistogramMetric(&b,
+		"faradaiwire_cutover_duration_seconds",
+		"Latency distribution of active-session Tool Source revision cutovers in seconds.",
+		defaultDurationBuckets,
+		r.cutoverDuration.snapshot(outcomeLabels.format),
 	)
 
 	b.WriteString("# HELP faradaiwire_ws_dropped_frames_total Total WebSocket frames dropped due to full client send buffers.\n")

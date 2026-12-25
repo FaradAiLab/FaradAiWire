@@ -446,7 +446,7 @@ func (c *InboundCoordinator) ExecuteMessage(
 				"protocolVersion": mcp.NegotiateProtocolVersion(initProtoVersion),
 				"capabilities": map[string]interface{}{
 					"tools": map[string]interface{}{
-						"listChanged": false,
+						"listChanged": true,
 					},
 				},
 				"serverInfo": map[string]interface{}{
@@ -661,6 +661,36 @@ func (c *InboundCoordinator) ExecuteMessage(
 					},
 				)
 				return resolvedClientName
+			}
+
+			// ARCH-102: Server-side v2 enforcement for stale clients (Claude Desktop / Claude Code)
+			// that ignore mid-session notifications/tools/list_changed.
+			if sessionMgr != nil && toolName != "" {
+				if resolvedTarget, rErr := agentRepo.ResolveToolProtocol(effectiveAgent, toolName); rErr == nil && resolvedTarget != nil {
+					rawTool := resolvedTarget.RawToolName
+					if rawTool == "" {
+						rawTool = toolName
+					}
+					if activeRev, removed := sessionMgr.ValidateToolAvailableInActiveRevision(resolvedTarget.ProtocolID, rawTool); removed {
+						var reqID interface{}
+						if req != nil {
+							reqID = req.ID
+						}
+						if reqID != nil && cStore != nil {
+							cStore.GetAndRemove(NewCorrelationKey(clientSessionID, fmt.Sprintf("%v", reqID)))
+						}
+						errMsg := fmt.Sprintf("Tool source '%s' updated to revision %s; reconnect MCP session to refresh tool schemas", resolvedTarget.ProtocolID, activeRev)
+						errResp := mcp.NewErrorResponse(reqID, mcp.ErrToolSchemaDrift, errMsg, map[string]interface{}{
+							"tool_source_id":     resolvedTarget.ProtocolID,
+							"active_revision_id": activeRev,
+							"tool":               rawTool,
+							"action_required":    "reconnect_mcp_session",
+						})
+						respBytes, _ := json.Marshal(errResp)
+						writeMCPJSON(http.StatusOK, respBytes)
+						return resolvedClientName
+					}
+				}
 			}
 		}
 	}
@@ -924,21 +954,7 @@ func formatDirectEffectiveTools(effective []agent.ToolMetadata, agentCfg *agent.
 				rawName = t.Name
 			}
 		}
-		toolMap := map[string]interface{}{
-			"name": rawName,
-		}
-		if t.Description != "" {
-			toolMap["description"] = t.Description
-		}
-		if t.InputSchema != nil {
-			toolMap["inputSchema"] = t.InputSchema
-		} else {
-			toolMap["inputSchema"] = map[string]interface{}{
-				"type":       "object",
-				"properties": map[string]interface{}{},
-			}
-		}
-		toolsList = append(toolsList, toolMap)
+		toolsList = append(toolsList, agent.BuildWireToolMap(t, rawName))
 	}
 	return toolsList
 }

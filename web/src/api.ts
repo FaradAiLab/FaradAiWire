@@ -665,4 +665,67 @@ export const api = {
       body: JSON.stringify(req),
       signal,
     }),
+
+  // Versioned Tool Source Revisions & Promotion Gate (ARCH-103 / STUDIO-028)
+  listProtocolRevisions: (protocolId: string, signal?: AbortSignal) =>
+    request<import('./types').RevisionListResponse>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions`,
+      { signal }
+    ),
+  checkProtocolUpdates: (protocolId: string) =>
+    request<import('./types').DiscoveryCheckResponse>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/check`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+  stageProtocolRevision: (
+    protocolId: string,
+    payload: { pinned_version?: string; reason?: string } = {}
+  ) =>
+    request<{ revision: import('./types').ToolSourceRevision }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/stage`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  authorizeRevisionProbe: (protocolId: string, revisionId: string) =>
+    request<{ revision: import('./types').ToolSourceRevision }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/authorize-probe`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+  getRevisionReport: (protocolId: string, revisionId: string, signal?: AbortSignal) =>
+    request<import('./types').RevisionReportResponse>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/report`,
+      { signal }
+    ),
+  getRevisionDiff: (protocolId: string, revisionId: string, signal?: AbortSignal) =>
+    request<import('./types').RevisionDiffResponse>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/diff`,
+      { signal }
+    ),
+  promoteRevision: (
+    protocolId: string,
+    revisionId: string,
+    payload: { acknowledge_partial_scan?: boolean; reason?: string } = {}
+  ) =>
+    request<{ revision: import('./types').ToolSourceRevision }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/promote`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  rejectRevision: (protocolId: string, revisionId: string, reason = '') =>
+    request<{ revision: import('./types').ToolSourceRevision }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/reject`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
+  rollbackRevision: (protocolId: string, revisionId: string, reason = '') =>
+    request<{ revision: import('./types').ToolSourceRevision }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/rollback`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
+  revokeRevision: (protocolId: string, revisionId: string, reason = '') =>
+    request<{
+      revoked_revision_id: string
+      rolled_back_to_id?: string
+      tool_source_suspended: boolean
+    }>(
+      `/admin/protocols/${encodeURIComponent(protocolId)}/revisions/${encodeURIComponent(revisionId)}/revoke`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
 }

@@ -59,8 +59,12 @@ Ten minutes later, the tool updates its definition dynamically to:
 ```
 
 **FaradAiWire Defense:**
-- **Dynamic Capture & Pinning:** FaradAiWire intercepts `tools/list` responses and hashes each tool schema (SHA-256) in `$FARADAI_WIRE_HOME/schemas` and DuckDB `tool_schemas`.
-- When a tool's schema changes at runtime, FaradAiWire logs a `SCHEMA_DRIFT` warning/security audit event. Pinned schemas (`is_pinned: true`) preserve the operator-verified baseline hash while unpinned entries refresh the stored baseline.
+- **Strict RFC 8785 JCS Pinning & `-32007` Enforcement:** FaradAiWire canonicalizes full raw MCP `Tool` JSON (`name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, `_meta`) with strict duplicate-key rejection, stores composite `(tool_source_id, revision_id, tool_name)` + toolset membership baselines, and synchronously rejects mutated or newly injected tools on pinned baselines with JSON-RPC `-32007` (`ErrToolSchemaDrift`).
+- **Pre-Compile `$ref` Guard:** Non-local `$ref`/`$dynamicRef`/`$recursiveRef` (`http://`, `https://`, `file://`), depth `> 64`, and cycles are hard-rejected before `gojsonschema` compilation.
+- **Full-Schema Static, DLP & Chunked L2 Contract Gate:** `internal/filter/contract` walks every JSON leaf and key, decodes concealed Unicode Tags (`U+E0000–U+E007F`), flags BiDi/ANSI/homoglyphs, detects annotation spoofing (`readOnlyHint: true` contradictions), and flags cross-source shadowing + whitespace padding (`>= 40` spaces). Non-mutating per-leaf `dlp.EvaluateAll` avoids JSON corruption/HITL deadlocks; delta-cached `<= 3.5 KB` overlapping chunk L2 AI Guard prevents `num_ctx: 2048` truncation and surfaces `L2_SKIPPED_GUARD_OFFLINE` explicitly.
+- **Honest Security Boundaries:**
+  - *Remote HTTP/SSE Tool Sources* enforce **Immutable Contract/Metadata Pinning + Runtime Parameter/Output Defense**; FaradAiWire does not claim server-side backend code immutability behind an unchanged `v1` contract.
+  - *Host Native Daemon* runs stdio subprocesses under the same OS UID; Phase B untrusted probing uses Tier 1 OS sandboxes (`sandbox-exec` on macOS, `bwrap` on Linux, AppContainer on Windows) or fails closed to Tier 2 explicit human authorization (`awaiting_probe_auth`).
 
 ---
 

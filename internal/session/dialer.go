@@ -4,14 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,10 +34,20 @@ type Dialer interface {
 	Dial(ctx context.Context, proto agent.ProtocolConfig, eventCh chan<- SSEEvent, clientSessionID string, headers http.Header) *UpstreamSession
 }
 
+// UpstreamListChangedCallback is notified internally when an upstream MCP server emits
+// notifications/{tools,prompts,resources}/list_changed (suppressed from clients).
+type UpstreamListChangedCallback func(protocolID, protocolName, method string)
+
 // HTTPDialer implements Dialer using an HTTP client.
 type HTTPDialer struct {
-	client      *http.Client
-	dialTimeout time.Duration
+	client                *http.Client
+	dialTimeout           time.Duration
+	onUpstreamListChanged UpstreamListChangedCallback
+}
+
+// SetOnUpstreamListChanged binds an internal hook invoked when upstream list_changed is suppressed.
+func (d *HTTPDialer) SetOnUpstreamListChanged(cb UpstreamListChangedCallback) {
+	d.onUpstreamListChanged = cb
 }
 
 // NewHTTPDialer creates a new HTTPDialer.
@@ -225,15 +241,23 @@ func (d *HTTPDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig,
 						}
 						endpointOnce.Do(func() { close(endpointDone) })
 					} else {
-						// Forward downstream
-						select {
-						case eventCh <- SSEEvent{
-							Event:        eventName,
-							Data:         data,
-							ProtocolName: proto.Name,
-						}:
-						case <-streamCtx.Done():
-							return
+						// ARCH-102: Suppress raw upstream list_changed notifications so active sessions
+						// remain pinned to v1 until an operator-approved cutover broadcasts list_changed.
+						if method, suppressed := detectSuppressedListChangedNotification(data); suppressed {
+							if d.onUpstreamListChanged != nil {
+								d.onUpstreamListChanged(proto.ID, proto.Name, method)
+							}
+						} else {
+							// Forward downstream
+							select {
+							case eventCh <- SSEEvent{
+								Event:        eventName,
+								Data:         data,
+								ProtocolName: proto.Name,
+							}:
+							case <-streamCtx.Done():
+								return
+							}
 						}
 					}
 				}
@@ -295,8 +319,87 @@ func BuildTargetMessageURL(protoURL, backendMsgPath string) (string, error) {
 
 // StdioDialer establishes and manages local stdio subprocess MCP backends.
 type StdioDialer struct {
-	mu            sync.RWMutex
-	settingsCache *settings.Cache
+	mu                    sync.RWMutex
+	settingsCache         *settings.Cache
+	onUpstreamListChanged UpstreamListChangedCallback
+}
+
+// SetOnUpstreamListChanged binds an internal hook invoked when stdio upstream list_changed is suppressed.
+func (d *StdioDialer) SetOnUpstreamListChanged(cb UpstreamListChangedCallback) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onUpstreamListChanged = cb
+}
+
+func isSuppressedListChangedMethod(method string) bool {
+	switch strings.TrimSpace(method) {
+	case "notifications/tools/list_changed",
+		"notifications/prompts/list_changed",
+		"notifications/resources/list_changed":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectSuppressedListChangedNotification(rawJSON string) (string, bool) {
+	if !strings.Contains(rawJSON, "list_changed") {
+		return "", false
+	}
+	var env struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &env); err != nil {
+		return "", false
+	}
+	if isSuppressedListChangedMethod(env.Method) {
+		return env.Method, true
+	}
+	return "", false
+}
+
+// InitializeStdioSession performs the mandatory MCP initialize ("2025-06-18") +
+// notifications/initialized handshake on a freshly spawned stdio UpstreamSession so strict MCP
+// servers (FastMCP, official TS SDK) accept cut-over tools/call requests immediately.
+func InitializeStdioSession(ctx context.Context, upSess *UpstreamSession, timeout time.Duration) error {
+	if upSess == nil || !upSess.IsStdio() || !upSess.IsHealthy() {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	initCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	initParams, _ := json.Marshal(map[string]interface{}{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]interface{}{},
+		"clientInfo": map[string]interface{}{
+			"name":    "faradaiwire-cutover",
+			"version": "1.0.0",
+		},
+	})
+	initReq := &mcp.Request{
+		JSONRPC: "2.0",
+		ID:      "faradaiwire-init-1",
+		Method:  "initialize",
+		Params:  initParams,
+	}
+	resp, err := upSess.CallTool(initCtx, initReq)
+	if err != nil {
+		return fmt.Errorf("stdio initialize handshake failed: %w", err)
+	}
+	if resp != nil && resp.Error != nil {
+		return fmt.Errorf("stdio initialize returned error %d: %s", resp.Error.Code, resp.Error.Message)
+	}
+	notifBytes, _ := json.Marshal(&mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "notifications/initialized",
+	})
+	if err := upSess.SendNotification(notifBytes); err != nil {
+		return fmt.Errorf("stdio notifications/initialized failed: %w", err)
+	}
+	return nil
 }
 
 // NewStdioDialer creates a new StdioDialer.
@@ -359,13 +462,28 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 		}
 	}
 
+	// ARCH-105: Pre-launch SHA-256 verification for staged local binaries/scripts (fail-closed).
+	if strings.EqualFold(proto.ArtifactKind, "local") && strings.TrimSpace(proto.ArtifactDigest) != "" {
+		if err := verifyLocalArtifactSHA256(command, proto.ArtifactDigest); err != nil {
+			upSess.SetLastDialError(err)
+			upSess.SetStatus("DEGRADED")
+			upSess.procExitOnce.Do(func() { close(upSess.procExitCh) })
+			slog.Error("Staged local stdio artifact failed pre-launch SHA-256 verification",
+				slog.String("protocol", proto.Name),
+				slog.String("command", command),
+				slog.String("error", err.Error()),
+			)
+			return upSess
+		}
+	}
+
 	procCtx, procCancel := context.WithCancel(parentCtx)
 	upSess.Cancel = procCancel
 
 	cmd := exec.CommandContext(procCtx, command, args...)
 	setProcessGroup(cmd)
 	setCommandCancel(cmd)
-	cmd.Env = BuildSafeSubprocessEnv(proto.Env, false)
+	cmd.Env = BuildOfflineLauncherEnv(proto.ArtifactKind, proto.Env, false)
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -478,6 +596,13 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 					}
 				}
 			} else if isRequest && req != nil && eventCh != nil {
+				// ARCH-102: Suppress raw upstream list_changed notifications from stdio children.
+				if isSuppressedListChangedMethod(req.Method) {
+					if d.onUpstreamListChanged != nil {
+						d.onUpstreamListChanged(proto.ID, proto.Name, req.Method)
+					}
+					continue
+				}
 				// Server notification from stdio subprocess
 				select {
 				case eventCh <- SSEEvent{
@@ -712,14 +837,20 @@ func BuildSafeSubprocessEnv(protoEnv []string, expandHostRefs bool) []string {
 		}
 	}
 
-	// Append caller-specified protocol environment overrides
+	// Append caller-specified protocol environment overrides (stripping dangerous loader injection vars)
 	for _, env := range protoEnv {
 		trimmed := strings.TrimSpace(env)
 		if trimmed == "" {
 			continue
 		}
-		if expandHostRefs {
-			if k, v, ok := strings.Cut(trimmed, "="); ok {
+		if k, v, ok := strings.Cut(trimmed, "="); ok {
+			if isDangerousLoaderEnvVar(k) {
+				slog.Warn("Stripped dangerous loader environment variable from stdio subprocess",
+					slog.String("var", k),
+				)
+				continue
+			}
+			if expandHostRefs {
 				trimmed = k + "=" + expandBracedHostRefs(v)
 			}
 		}
@@ -727,6 +858,109 @@ func BuildSafeSubprocessEnv(protoEnv []string, expandHostRefs bool) []string {
 	}
 
 	return safeEnv
+}
+
+// dangerousLoaderEnvVars are stripped unconditionally from stdio subprocess environments
+// to prevent runtime code injection via Node/Python/dynamic-linker hooks.
+var dangerousLoaderEnvVars = map[string]struct{}{
+	"NODE_OPTIONS":          {},
+	"LD_PRELOAD":            {},
+	"DYLD_INSERT_LIBRARIES": {},
+	"PYTHONPATH":            {},
+}
+
+func isDangerousLoaderEnvVar(name string) bool {
+	_, blocked := dangerousLoaderEnvVars[strings.ToUpper(strings.TrimSpace(name))]
+	return blocked
+}
+
+// BuildOfflineLauncherEnv builds a sanitized, offline-hardened subprocess environment for staged
+// stdio revisions:
+//   - Always strips NODE_OPTIONS, LD_PRELOAD, DYLD_INSERT_LIBRARIES, PYTHONPATH
+//   - For pypi: forces PYTHONNOUSERSITE=1, PYTHONDONTWRITEBYTECODE=1, PYTHONSAFEPATH=1, UV_OFFLINE=1,
+//     UV_NO_SYNC=1, UV_NO_BUILD=1, UV_NO_CONFIG=1, UV_PYTHON_DOWNLOADS=never
+//   - For npm: ensures NODE_OPTIONS is unset and zero NODE_PATH reliance is required
+func BuildOfflineLauncherEnv(artifactKind string, protoEnv []string, expandHostRefs bool) []string {
+	env := BuildSafeSubprocessEnv(protoEnv, expandHostRefs)
+	if strings.EqualFold(strings.TrimSpace(artifactKind), "pypi") {
+		env = append(env,
+			"PYTHONNOUSERSITE=1",
+			"PYTHONDONTWRITEBYTECODE=1",
+			"PYTHONSAFEPATH=1",
+			"UV_OFFLINE=1",
+			"UV_NO_SYNC=1",
+			"UV_NO_BUILD=1",
+			"UV_NO_CONFIG=1",
+			"UV_PYTHON_DOWNLOADS=never",
+		)
+	}
+	return env
+}
+
+// verifyLocalArtifactSHA256 verifies a single local binary or multi-file directory against
+// expectedHex immediately before exec (fail-closed on any byte modification).
+func verifyLocalArtifactSHA256(targetPath, expectedHex string) error {
+	expected := strings.TrimSpace(expectedHex)
+	if expected == "" {
+		return nil
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return fmt.Errorf("pre-launch artifact stat failed: %w", err)
+	}
+	var actual string
+	if info.IsDir() {
+		type entry struct{ rel, hash string }
+		var entries []entry
+		if err := filepath.WalkDir(targetPath, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			rel, _ := filepath.Rel(targetPath, p)
+			if filepath.Base(rel) == ".faradaiwire-artifact.sha256" {
+				return nil
+			}
+			h, hErr := hashFileLocal(p)
+			if hErr != nil {
+				return hErr
+			}
+			entries = append(entries, entry{rel: filepath.ToSlash(rel), hash: h})
+			return nil
+		}); err != nil {
+			return fmt.Errorf("pre-launch artifact tree hash failed: %w", err)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
+		mh := sha256.New()
+		for _, e := range entries {
+			_, _ = fmt.Fprintf(mh, "%s %s\n", e.hash, e.rel)
+		}
+		actual = hex.EncodeToString(mh.Sum(nil))
+	} else {
+		actual, err = hashFileLocal(targetPath)
+		if err != nil {
+			return fmt.Errorf("pre-launch artifact hash failed: %w", err)
+		}
+	}
+	if actual != expected {
+		return fmt.Errorf("pre-launch artifact SHA-256 mismatch: expected %s, got %s", expected, actual)
+	}
+	return nil
+}
+
+func hashFileLocal(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 var blockedHostRefEnvVars = map[string]struct{}{

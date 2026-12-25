@@ -14,6 +14,8 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/schema"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -23,11 +25,13 @@ import (
 // StdioProxy wraps an MCP server command running as a subprocess via session.Dialer
 // and redirects stdin/stdout through FaradAiWire security filters.
 type StdioProxy struct {
-	cmdPath     string
-	cmdArgs     []string
-	autoRestart bool
-	pipeline    *filter.Pipeline
-	dialer      session.Dialer
+	cmdPath       string
+	cmdArgs       []string
+	targetID      string
+	autoRestart   bool
+	pipeline      *filter.Pipeline
+	dialer        session.Dialer
+	baselineStore *schema.FileBaselineStore
 
 	// Customizable I/O streams (defaults to os.Stdin, os.Stdout)
 	in    io.Reader
@@ -100,6 +104,22 @@ func (s *StdioProxy) getClientInfo() (string, string) {
 	return name, ver
 }
 
+// SetFileBaselineStore attaches a lock-free per-target JSON baseline store for inline StdioProxy
+// scan-before-pin and drift quarantine enforcement.
+func (s *StdioProxy) SetFileBaselineStore(store *schema.FileBaselineStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.baselineStore = store
+}
+
+// TargetID returns the deterministic stdio_<hash12> identifier for this StdioProxy command+args.
+func (s *StdioProxy) TargetID() string {
+	if s == nil {
+		return ""
+	}
+	return s.targetID
+}
+
 // SetSettingsCache binds the dynamic atomic operational settings cache to StdioProxy.
 func (s *StdioProxy) SetSettingsCache(c *settings.Cache) {
 	s.mu.Lock()
@@ -146,6 +166,7 @@ func NewStdioProxyWithIO(
 	return &StdioProxy{
 		cmdPath:         cmdPath,
 		cmdArgs:         cmdArgs,
+		targetID:        schema.ComputeStdioTargetID(cmdPath, cmdArgs),
 		autoRestart:     autoRestart,
 		pipeline:        pipeline,
 		in:              in,
@@ -251,10 +272,15 @@ func (s *StdioProxy) runOnce(ctx context.Context, sessionID string, linesCh <-ch
 	if sessionID != "" {
 		userCtx = context.WithValue(userCtx, filter.SessionIDContextKey, sessionID)
 	}
+	targetID := s.targetID
+	if targetID == "" {
+		targetID = schema.ComputeStdioTargetID(s.cmdPath, s.cmdArgs)
+	}
+	userCtx = types.WithToolSourceID(userCtx, targetID)
 
 	proto := agent.ProtocolConfig{
-		ID:      "stdio-child",
-		Name:    "stdio-child",
+		ID:      targetID,
+		Name:    targetID,
 		Type:    "stdio",
 		Command: s.cmdPath,
 		Args:    s.cmdArgs,
@@ -453,6 +479,17 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 		reqCtx := context.WithValue(userCtx, filter.InvocationIDContextKey, invocationID)
 		reqCtx = context.WithValue(reqCtx, filter.TraceIDContextKey, traceID)
 
+		// Enforce pinned baseline quarantine on tools/call before forwarding to child subprocess.
+		if req.Method == "tools/call" && toolName != "" {
+			if mcpErr := s.checkToolCallBaseline(reqCtx, toolName); mcpErr != nil {
+				if ctx.Err() != nil || s.runGen.Load() != myGen {
+					return
+				}
+				_ = s.writeJSON(mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data))
+				return
+			}
+		}
+
 		// Process request filters
 		filteredReq := req
 		if s.pipeline != nil {
@@ -481,6 +518,17 @@ func (s *StdioProxy) handleInboundLine(ctx context.Context, userCtx context.Cont
 			}
 			_ = s.writeJSON(errResp)
 			return
+		}
+
+		// Scan-Before-Pin & Drift Quarantine for tools/list BEFORE SchemaFilter pins anything.
+		if req.Method == "tools/list" && resp != nil && len(resp.Result) > 0 {
+			if mcpErr := s.enforceToolsListScanAndBaseline(reqCtx, sessionID, resp); mcpErr != nil {
+				if s.runGen.Load() != myGen {
+					return
+				}
+				_ = s.writeJSON(mcp.NewErrorResponse(req.ID, mcpErr.Code, mcpErr.Message, mcpErr.Data))
+				return
+			}
 		}
 
 		// Process response filters

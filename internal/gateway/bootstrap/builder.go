@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/db/duckdb"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/adaptive"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/hitl"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/limit"
@@ -29,10 +31,12 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/logger"
 	"github.com/FaradAiLab/FaradAiWire/internal/mcpconfig"
+	"github.com/FaradAiLab/FaradAiWire/internal/mcpstore"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/proxy"
+	"github.com/FaradAiLab/FaradAiWire/internal/revision"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/internal/telemetry/broker"
@@ -55,6 +59,9 @@ type Dependencies struct {
 	GuardCatalog        guard.CatalogStore
 	PolicyStore         policy.Store
 	SchemaStore         schema.Store
+	RevisionManager     *revision.Manager
+	PromotionGate       *revision.PromotionGate
+	DiscoveryEngine     *revision.DiscoveryEngine
 	SettingsStore       settings.Store
 	SettingsCache       *settings.Cache
 	Pipeline            *filter.Pipeline
@@ -196,6 +203,7 @@ func WireFilterDependencies(pipe *filter.Pipeline, cfg *config.Config, deps Filt
 		pipe.RegisterFilter(gf)
 	}
 	if gf != nil {
+		gf.SetContractScanner(contract.NewScanner())
 		if deps.GuardManager != nil {
 			gf.SetManager(deps.GuardManager)
 		}
@@ -608,6 +616,137 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		SecurityAuditLogger: combinedSecLogger,
 	})
 
+	// 12b. Initialize Versioned Tool Source Revision Registry, Promotion Gate & Zero-Egress Discovery (ARCH-100..103)
+	if dbMgr != nil && dbMgr.DB() != nil {
+		revStore := revision.NewDuckDBStore(dbMgr.DB())
+		migCtx, migCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := revStore.Migrate(migCtx); err != nil {
+			slog.Warn("Failed to migrate tool_source_revisions tables in DuckDB", slog.String("error", err.Error()))
+		} else {
+			mcpStoreRoot := filepath.Join(filepath.Dir(cfg.GetSchemasDir()), "mcp-store")
+			var stager revision.ArtifactStager
+			if ms, msErr := mcpstore.NewStore(mcpstore.StoreConfig{
+				RootDir:     mcpStoreRoot,
+				AllowStdio:  cfg.IsStdioAllowed(),
+				SSRFOptions: runtimeSSRFOpts,
+			}); msErr == nil {
+				stager = ms
+			} else {
+				slog.Warn("Failed to initialize mcp-store artifact stager", slog.String("error", msErr.Error()))
+			}
+			revMgr := revision.NewManager(revision.ManagerConfig{
+				Store:         revStore,
+				ProtocolStore: deps.ProtocolStore,
+				Stager:        stager,
+				MCPStoreRoot:  mcpStoreRoot,
+				OnActivate: func(actCtx context.Context, rev *revision.ToolSourceRevision) error {
+					if rev == nil || sessionMgr == nil {
+						return nil
+					}
+					var toolNames []string
+					for _, raw := range rev.ToolsJSON {
+						var meta struct {
+							Name string `json:"name"`
+						}
+						if err := json.Unmarshal(raw, &meta); err == nil && meta.Name != "" {
+							toolNames = append(toolNames, meta.Name)
+						}
+					}
+					var newProto *agent.ProtocolConfig
+					if rev.LaunchSpec != nil {
+						newProto = &agent.ProtocolConfig{
+							ID:             rev.ToolSourceID,
+							Name:           rev.ToolSourceID,
+							Type:           rev.LaunchSpec.Type,
+							Command:        rev.LaunchSpec.Command,
+							Args:           append([]string(nil), rev.LaunchSpec.BaseArgs...),
+							URLOrCommand:   rev.LaunchSpec.URLOrCommand,
+							ArtifactKind:   rev.ArtifactKind,
+							ArtifactDigest: rev.ArtifactDigest,
+						}
+					}
+					_, err := sessionMgr.CutoverToolSource(actCtx, session.CutoverRequest{
+						ToolSourceID:      rev.ToolSourceID,
+						RevisionID:        rev.RevisionID,
+						NewProtocol:       newProto,
+						AllowedToolNames:  toolNames,
+						RequireInitialize: true,
+					})
+					return err
+				},
+				OnSuspend: func(actCtx context.Context, toolSourceID, revokedRevID string) error {
+					if sessionMgr == nil {
+						return nil
+					}
+					_, err := sessionMgr.CutoverToolSource(actCtx, session.CutoverRequest{
+						ToolSourceID: toolSourceID,
+						RevisionID:   revokedRevID,
+						Suspended:    true,
+					})
+					return err
+				},
+			})
+			_ = revMgr.ReconcileStartup(migCtx)
+
+			// Bind Cross-Rollback & active revision launch-spec resolver into AgentRepo (ARCH-101)
+			agentRepo.SetActiveRevisionResolver(func(protocolID string) (*agent.ActiveRevisionSpec, bool) {
+				qCtx, qCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer qCancel()
+				rev, err := revStore.GetActiveRevision(qCtx, protocolID)
+				if err != nil || rev == nil {
+					if deps.ProtocolStore != nil {
+						if p, pErr := deps.ProtocolStore.Get(protocolID); pErr == nil && p != nil && strings.EqualFold(p.Status, "suspended") {
+							return &agent.ActiveRevisionSpec{Status: "suspended"}, true
+						}
+					}
+					return nil, false
+				}
+				spec := &agent.ActiveRevisionSpec{
+					RevisionID:         rev.RevisionID,
+					ArtifactDir:        rev.ArtifactDir,
+					ArtifactKind:       rev.ArtifactKind,
+					ArtifactDigest:     rev.ArtifactDigest,
+					ResolvedEntrypoint: rev.ResolvedEntrypoint,
+					Status:             "active",
+				}
+				if rev.LaunchSpec != nil {
+					spec.Type = rev.LaunchSpec.Type
+					spec.Command = rev.LaunchSpec.Command
+					spec.BaseArgs = append([]string(nil), rev.LaunchSpec.BaseArgs...)
+					spec.URLOrCommand = rev.LaunchSpec.URLOrCommand
+				}
+				return spec, true
+			})
+
+			var dlpF *dlp.DLPFilter
+			if f, ok := pipe.GetFilter("dlp").(*dlp.DLPFilter); ok {
+				dlpF = f
+			}
+			var guardF *guard.GuardFilter
+			if f, ok := pipe.GetFilter("guard").(*guard.GuardFilter); ok {
+				guardF = f
+			}
+			gate := revision.NewPromotionGate(revision.GateConfig{
+				Manager:     revMgr,
+				DLPFilter:   dlpF,
+				GuardFilter: guardF,
+				AgentRepo:   agentRepo,
+			})
+			disc := revision.NewDiscoveryEngine(revision.DiscoveryConfig{
+				Enabled:       false, // Strictly Zero-Egress default
+				AllowStdio:    cfg.IsStdioAllowed(),
+				HTTPClient:    runtimeHTTPClient,
+				Manager:       revMgr,
+				Gate:          gate,
+				ProtocolStore: deps.ProtocolStore,
+			})
+			deps.RevisionManager = revMgr
+			deps.PromotionGate = gate
+			deps.DiscoveryEngine = disc
+		}
+		migCancel()
+	}
+
 	// 13. AI Guard Model Installer
 	guardInstaller := guard.NewInstaller(guard.InstallerConfig{
 		Catalog:   deps.GuardCatalog,
@@ -644,6 +783,17 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		stdioP := proxy.NewStdioProxy(cfg.Stdio.Command, cfg.Stdio.Args, cfg.Stdio.AutoRestart, pipe)
 		if deps.SettingsCache != nil {
 			stdioP.SetSettingsCache(deps.SettingsCache)
+		}
+		if fbStore, fbErr := schema.NewFileBaselineStore(filepath.Join(cfg.GetSchemasDir(), "stdio-proxy")); fbErr == nil {
+			stdioP.SetFileBaselineStore(fbStore)
+			if deps.SchemaStore == nil {
+				deps.SchemaStore = fbStore
+				if sf, ok := pipe.GetFilter("schema_validation").(*schema.SchemaFilter); ok && sf != nil {
+					sf.SetDuckDBStore(fbStore)
+				}
+			}
+		} else {
+			slog.Warn("Failed to initialize lock-free stdio-proxy baseline store", slog.String("error", fbErr.Error()))
 		}
 		deps.StdioProxy = stdioP
 		hitlDispatcher.SetElicitationRequester(&stdioElicitationAdapter{stdio: stdioP})
@@ -765,6 +915,9 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 			PolicyStore:          deps.PolicyStore,
 			PolicyCompiler:       policyCompiler,
 			SchemaStore:          deps.SchemaStore,
+			RevisionManager:      deps.RevisionManager,
+			PromotionGate:        deps.PromotionGate,
+			DiscoveryEngine:      deps.DiscoveryEngine,
 			SettingsStore:        deps.SettingsStore,
 			SettingsCache:        deps.SettingsCache,
 			ApprovalStoreErr:     approvalStoreErr,

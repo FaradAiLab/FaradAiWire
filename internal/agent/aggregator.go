@@ -80,21 +80,7 @@ func (a *DefaultManifestAggregator) CompileToolsList(ctx context.Context, agentN
 			}
 		}
 
-		toolMap := map[string]interface{}{
-			"name": toolName,
-		}
-		if t.Description != "" {
-			toolMap["description"] = t.Description
-		}
-		if t.InputSchema != nil {
-			toolMap["inputSchema"] = t.InputSchema
-		} else {
-			toolMap["inputSchema"] = map[string]interface{}{
-				"type":       "object",
-				"properties": map[string]interface{}{},
-			}
-		}
-		toolsList = append(toolsList, toolMap)
+		toolsList = append(toolsList, BuildWireToolMap(t, toolName))
 	}
 
 	return toolsList, nil

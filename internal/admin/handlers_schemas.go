@@ -83,20 +83,42 @@ func (a *AdminServer) handlePinSchema(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload struct {
-		Pinned *bool `json:"pinned"`
+		Pinned       *bool  `json:"pinned"`
+		ToolSourceID string `json:"tool_source_id,omitempty"`
+		RevisionID   string `json:"revision_id,omitempty"`
 	}
 	if err := decodeJSON(w, r, maxSmallAdminBodyBytes, &payload); err != nil || payload.Pinned == nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "Request body must contain 'pinned' boolean")
 		return
 	}
 
-	if err := store.PinSchema(r.Context(), toolName, *payload.Pinned); err != nil {
-		if errors.Is(err, schema.ErrSchemaNotFound) {
+	if payload.ToolSourceID != "" {
+		if err := pathguard.ValidateSafeIdentifier(payload.ToolSourceID); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_IDENTIFIER", "Invalid tool_source_id: "+err.Error())
+			return
+		}
+	}
+
+	var pinErr error
+	if scoped, ok := store.(schema.ScopedStore); ok && payload.ToolSourceID != "" {
+		pinErr = scoped.PinScopedSchema(r.Context(), payload.ToolSourceID, payload.RevisionID, toolName, *payload.Pinned)
+	} else {
+		pinErr = store.PinSchema(r.Context(), toolName, *payload.Pinned)
+	}
+	if pinErr != nil {
+		if errors.Is(pinErr, schema.ErrSchemaNotFound) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Tool schema '%s' not found to pin", toolName))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", fmt.Sprintf("Failed to update pinning for tool '%s': %v", toolName, err))
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", fmt.Sprintf("Failed to update pinning for tool '%s': %v", toolName, pinErr))
 		return
+	}
+
+	// Synchronously update live SchemaFilter in-memory pin map so drift blocking takes effect immediately.
+	if pipe := a.GetPipeline(); pipe != nil {
+		if sf, ok := pipe.GetFilter("schema_validation").(*schema.SchemaFilter); ok && sf != nil {
+			sf.PinTool(payload.ToolSourceID, toolName, *payload.Pinned)
+		}
 	}
 
 	pinAction := "unpin"

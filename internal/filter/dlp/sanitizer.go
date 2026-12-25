@@ -5,7 +5,92 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
+
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
 )
+
+// Match represents a single non-mutating DLP rule detection without modifying input or triggering HITL.
+type Match struct {
+	RuleName string `json:"rule_name"`
+	Action   Action `json:"action"`
+	CWE      string `json:"cwe,omitempty"`
+	ToolName string `json:"tool_name,omitempty"`
+	JSONPath string `json:"json_path,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+}
+
+// EvaluateAll runs every compiled DLP pattern against text (plus percent-decoded and
+// Unicode-de-obfuscated variants) without mutating text, short-circuiting on the first match,
+// or invoking interactive HITL approval. Safe for JSON schema/contract inspection.
+func EvaluateAll(text string, patterns []CompiledPattern) []Match {
+	if len(patterns) == 0 || text == "" {
+		return nil
+	}
+
+	targets := CanonicalizePayload(text)
+	if deobf := contract.DeobfuscateText(text); deobf != "" && deobf != text {
+		seen := false
+		for _, t := range targets {
+			if t == deobf {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			targets = append(targets, deobf)
+		}
+	}
+
+	var matches []Match
+	matchedRules := make(map[string]struct{})
+	for i := range patterns {
+		p := &patterns[i]
+		if p.Regex == nil {
+			continue
+		}
+		if _, dup := matchedRules[p.Name]; dup {
+			continue
+		}
+		for _, target := range targets {
+			if loc := p.Regex.FindString(target); loc != "" {
+				matchedRules[p.Name] = struct{}{}
+				evidence := loc
+				if len(evidence) > 64 {
+					evidence = evidence[:64] + "..."
+				}
+				matches = append(matches, Match{
+					RuleName: p.Name,
+					Action:   p.Action,
+					CWE:      p.CWE,
+					Evidence: evidence,
+				})
+				break
+			}
+		}
+	}
+	return matches
+}
+
+// EvaluateToolsList walks every string value and object key of each raw MCP Tool definition
+// using contract.WalkToolLeaves and evaluates all DLP patterns without mutating JSON.
+func EvaluateToolsList(rawTools []map[string]interface{}, patterns []CompiledPattern) []Match {
+	if len(rawTools) == 0 || len(patterns) == 0 {
+		return nil
+	}
+	var all []Match
+	for _, rawTool := range rawTools {
+		toolName, _ := rawTool["name"].(string)
+		leaves := contract.WalkToolLeaves(rawTool)
+		for _, leaf := range leaves {
+			for _, m := range EvaluateAll(leaf.Raw, patterns) {
+				m.ToolName = toolName
+				m.JSONPath = leaf.JSONPath
+				all = append(all, m)
+			}
+		}
+	}
+	return all
+}
 
 // RedactedPlaceholder is the default replacement text for masked PII/sensitive data.
 const RedactedPlaceholder = "[REDACTED]"

@@ -47,6 +47,7 @@ security:
     burst: 100                     # Token capacity per client IP
     login_max_attempts: 5          # Failed admin auth attempts before lockout
     login_lockout_sec: 900         # Flat lockout duration in seconds
+  strict_stdio_pinning: false      # Reject unpinned runners (npx/uvx/bunx), shell wrappers (sh -c, env, node -e), and unpinned container runs
 
 # Security Filter Pipelines
 filters:

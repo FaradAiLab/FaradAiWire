@@ -26,6 +26,7 @@ func printRootUsage(out io.Writer) {
 	fmt.Fprintln(out, "Security & Policy:")
 	w = tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, "  guard\tManage neural guardrail models (list, status, install, uninstall)")
+	fmt.Fprintln(w, "  mcp\tManage Tool Source revisions and inline stdio-proxy schema baselines")
 	fmt.Fprintln(w, "  skill-audit\tScan protocols, tools, or repositories for security threats")
 	fmt.Fprintln(w, "  audit\tVerify cryptographic integrity of DuckDB and JSONL audit trails")
 	w.Flush()

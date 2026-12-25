@@ -26,16 +26,23 @@ var ErrBridgeKeyMismatch = errors.New("session bridge belongs to a different API
 
 // Manager orchestrates multi-agent client session bridges and upstream connections.
 type Manager struct {
-	repo          agent.Resolver
-	dialer        Dialer
-	bridges       map[string]*AgentSessionBridge
-	bridgesMu     sync.RWMutex
-	dialTimeout   time.Duration
-	cleanupWg     sync.WaitGroup
-	isDraining    atomic.Bool
-	bridgeSeq     atomic.Uint64
-	settingsCache *settings.Cache
-	mu            sync.RWMutex
+	repo                agent.Resolver
+	dialer              Dialer
+	bridges             map[string]*AgentSessionBridge
+	bridgesMu           sync.RWMutex
+	dialTimeout         time.Duration
+	cleanupWg           sync.WaitGroup
+	isDraining          atomic.Bool
+	bridgeSeq           atomic.Uint64
+	settingsCache       *settings.Cache
+	mu                  sync.RWMutex
+	cutoverLocksMu      sync.Mutex
+	cutoverLocks        map[string]*sync.Mutex
+	activeRevisions     map[string]string
+	activeRevisionTools map[string]map[string]bool
+	drainTimeout        time.Duration
+	drainCtx            context.Context
+	drainCancel         context.CancelFunc
 }
 
 // NewManager creates a new session Manager.
@@ -44,12 +51,25 @@ func NewManager(repo agent.Resolver, client *http.Client, dialTimeout ...time.Du
 	if len(dialTimeout) > 0 && dialTimeout[0] > 0 {
 		timeout = dialTimeout[0]
 	}
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	return &Manager{
 		repo:        repo,
 		dialer:      NewCompositeDialer(NewHTTPDialer(client, timeout), NewStdioDialer()),
 		bridges:     make(map[string]*AgentSessionBridge),
 		dialTimeout: timeout,
+		drainCtx:    drainCtx,
+		drainCancel: drainCancel,
 	}
+}
+
+func (m *Manager) drainContext() context.Context {
+	m.mu.RLock()
+	ctx := m.drainCtx
+	m.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 // SetDialer allows swapping the Dialer implementation (useful for mocking in unit tests).
@@ -342,6 +362,13 @@ func (m *Manager) RemoveBridge(clientSessionID string) {
 
 // DrainAllBridges broadcasts a shutdown event to all active bridges, terminates upstreams, and clears the registry.
 func (m *Manager) DrainAllBridges() {
+	m.mu.RLock()
+	cancel := m.drainCancel
+	m.mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+
 	m.bridgesMu.Lock()
 	bridges := make([]*AgentSessionBridge, 0, len(m.bridges))
 	for sid, b := range m.bridges {

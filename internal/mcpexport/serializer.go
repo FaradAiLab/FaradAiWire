@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 )
 
 // Export serializes a Security Profile into the requested Target Client's native MCP JSON format.
@@ -43,8 +44,10 @@ func Export(ctx context.Context, req ExportRequest) (*ExportResult, error) {
 		serverKey := AllocateServerKey(SanitizeServerKey(proto.Name, proto.ID), usedKeys)
 
 		transportMode := ""
+		var storedProto *protocol.Protocol
 		if req.Lookup != nil && strings.TrimSpace(proto.ID) != "" {
 			if stored, ok := req.Lookup(proto.ID); ok && stored != nil {
+				storedProto = stored
 				transportMode = strings.TrimSpace(stored.TransportMode)
 			}
 		}
@@ -82,7 +85,7 @@ func Export(ctx context.Context, req ExportRequest) (*ExportResult, error) {
 			claudeDenyPatterns = append(claudeDenyPatterns, sel.ClaudeDenyPatterns...)
 		}
 
-		entry, entryWarnings, err := serializeServerEntry(proto, serverKey, transportMode, client, sel)
+		entry, entryWarnings, err := serializeServerEntry(proto, storedProto, serverKey, transportMode, client, sel)
 		if err != nil {
 			return nil, fmt.Errorf("serialize server %q: %w", serverKey, err)
 		}
@@ -132,7 +135,7 @@ func Export(ctx context.Context, req ExportRequest) (*ExportResult, error) {
 	return result, nil
 }
 
-func serializeServerEntry(proto agent.ProtocolConfig, serverKey, transportMode, client string, sel SelectionOutcome) (map[string]any, []Warning, error) {
+func serializeServerEntry(proto agent.ProtocolConfig, stored *protocol.Protocol, serverKey, transportMode, client string, sel SelectionOutcome) (map[string]any, []Warning, error) {
 	entry := make(map[string]any)
 	var warnings []Warning
 
@@ -146,6 +149,23 @@ func serializeServerEntry(proto agent.ProtocolConfig, serverKey, transportMode, 
 			}
 			cmd = splitCmd
 			args = splitArgs
+		}
+		if len(proto.ExtraArgs) > 0 {
+			args = append(args, proto.ExtraArgs...)
+		}
+
+		// ARCH-101: Never emit internal $FARADAI_WIRE_HOME/mcp-store/<id>/versions/<rev>/ paths.
+		// Replace versioned stdio launch paths with canonical version-pinned spec and emit warning.
+		isVersionedStdio := containsInternalMCPStorePath(cmd, args) ||
+			(stored != nil && (stored.ActiveRevisionID != "" || stored.PinnedVersion != "" || stored.ArtifactSource != nil))
+		if isVersionedStdio {
+			cmd, args = resolveCanonicalVersionedExportCommand(cmd, args, proto.ExtraArgs, stored)
+			warnings = append(warnings, Warning{
+				Code:     WarnVersionIsolationNotEnforced,
+				Severity: SeverityWarning,
+				Server:   serverKey,
+				Message:  "Exported a canonical version-pinned stdio command instead of FaradAiWire's internal mcp-store/versions path. The native client will execute this server without FaradAiWire's staged artifact isolation, offline launcher pinning, or schema-drift enforcement.",
+			})
 		}
 
 		redArgs, argWarnings := RedactArgs(args, client, serverKey)
@@ -236,4 +256,65 @@ func deduplicateWarnings(in []Warning) []Warning {
 		out = append(out, w)
 	}
 	return out
+}
+
+func containsInternalMCPStorePath(cmd string, args []string) bool {
+	check := func(s string) bool {
+		lower := strings.ToLower(s)
+		return strings.Contains(lower, "mcp-store") && strings.Contains(lower, "versions")
+	}
+	if check(cmd) {
+		return true
+	}
+	for _, a := range args {
+		if check(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveCanonicalVersionedExportCommand(cmd string, args, extraArgs []string, stored *protocol.Protocol) (string, []string) {
+	if stored != nil && stored.ArtifactSource != nil {
+		kind := strings.ToLower(strings.TrimSpace(stored.ArtifactSource.Kind))
+		pkg := strings.TrimSpace(stored.ArtifactSource.PackageName)
+		ver := strings.TrimSpace(stored.PinnedVersion)
+		switch kind {
+		case "npm":
+			if pkg != "" {
+				spec := pkg
+				if ver != "" {
+					spec = pkg + "@" + ver
+				}
+				outArgs := append([]string{"-y", spec}, extraArgs...)
+				return "npx", outArgs
+			}
+		case "pypi":
+			if pkg != "" {
+				spec := pkg
+				if ver != "" {
+					spec = pkg + "==" + ver
+				}
+				outArgs := append([]string{spec}, extraArgs...)
+				return "uvx", outArgs
+			}
+		case "local":
+			if bp := strings.TrimSpace(stored.ArtifactSource.BinaryPath); bp != "" {
+				return bp, append([]string(nil), extraArgs...)
+			}
+		}
+	}
+
+	// Fallback: strip any mcp-store/versions args and fall back to stored.Command/Args if clean
+	if stored != nil && stored.Command != "" && !containsInternalMCPStorePath(stored.Command, stored.Args) {
+		outArgs := append(append([]string(nil), stored.Args...), extraArgs...)
+		return stored.Command, outArgs
+	}
+	cleanArgs := make([]string, 0, len(args))
+	for _, a := range args {
+		if !containsInternalMCPStorePath(a, nil) {
+			cleanArgs = append(cleanArgs, a)
+		}
+	}
+	return cmd, cleanArgs
 }

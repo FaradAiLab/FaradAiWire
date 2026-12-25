@@ -133,3 +133,29 @@ func TestRegistry_ConcurrentSafety(t *testing.T) {
 		t.Fatalf("expected 800 concurrent request increments, got:\n%s", out)
 	}
 }
+
+func TestRegistry_RevisionAndSupplyChainMetrics(t *testing.T) {
+	reg := NewRegistry()
+	reg.ObserveRevisionOperation("promote", "ok")
+	reg.ObserveRevisionOperation("revoke", "suspended")
+	reg.ObservePromotionGate("PASSED", "L2_SKIPPED_GUARD_OFFLINE", 40*time.Millisecond)
+	reg.ObserveContractL2Cache("hit")
+	reg.ObserveContractL2Cache("miss")
+	reg.ObserveSchemaDriftBlock("stdio_proxy")
+	reg.ObserveCutoverDuration("ok", 15*time.Millisecond)
+
+	out := reg.RenderPrometheus()
+	for _, want := range []string{
+		`faradaiwire_revision_operations_total{action="promote",outcome="ok"} 1`,
+		`faradaiwire_revision_operations_total{action="revoke",outcome="suspended"} 1`,
+		`faradaiwire_promotion_gate_duration_seconds_count{l2_status="L2_SKIPPED_GUARD_OFFLINE",verdict="PASSED"} 1`,
+		`faradaiwire_contract_l2_cache_total{result="hit"} 1`,
+		`faradaiwire_contract_l2_cache_total{result="miss"} 1`,
+		`faradaiwire_schema_drift_blocks_total{scope="stdio_proxy"} 1`,
+		`faradaiwire_cutover_duration_seconds_count{outcome="ok"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected metric %q in output:\n%s", want, out)
+		}
+	}
+}

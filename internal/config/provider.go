@@ -555,6 +555,7 @@ type SecurityConfig struct {
 	SSRFProtection     SSRFProtectionConfig `yaml:"ssrf_protection"`
 	APIKeysPath        string               `yaml:"api_keys_path"`
 	RateLimiting       HTTPRateLimitConfig  `yaml:"rate_limiting"`
+	StrictStdioPinning bool                 `yaml:"strict_stdio_pinning"`
 }
 
 // HTTPRateLimitConfig defines HTTP ingress rate limiting and brute force defense parameters.

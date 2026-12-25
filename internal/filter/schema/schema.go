@@ -15,6 +15,7 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -32,22 +33,32 @@ type schemaWriteTask struct {
 	relPath    string
 	data       []byte
 	toolRecord *ToolSchemaRecord
+	toolsetRec *ToolsetBaselineRecord
 	done       chan struct{}
 }
 
-// SchemaFilter implements parameter schema validation and baseline drift protection.
+// pinnedToolDigest records the authoritative pinned digests for a tool.
+type pinnedToolDigest struct {
+	contractDigest string
+	inputHash      string
+}
+
+// SchemaFilter implements parameter schema validation, external $ref SSRF/LFI guarding,
+// scoped baselines, and fail-closed -32007 drift enforcement for pinned tools/toolsets.
 type SchemaFilter struct {
 	enabled         bool
 	schemasDir      string // Optional directory for static pre-configured schemas
 	dynamicCapture  bool   // Capture schemas dynamically from tools/list response
-	baselinePinning bool   // Pin first-seen tool schemas and update on changes
+	baselinePinning bool   // Pin first-seen tool schemas and track changes
 
-	schemaCache        map[string]json.RawMessage      // tool_name -> raw JSON schema
-	schemaCacheLower   map[string]json.RawMessage      // strings.ToLower(tool_name) -> raw JSON schema
-	compiledCache      map[string]*gojsonschema.Schema // tool_name -> precompiled JSON schema
-	compiledCacheLower map[string]*gojsonschema.Schema // strings.ToLower(tool_name) -> precompiled JSON schema
-	schemaBaselines    map[string]string               // tool_name -> sha256 hex string
-	duckdbStore        Store                           // Optional persistent DuckDB storage
+	schemaCache        map[string]json.RawMessage      // scopedKey -> raw JSON schema
+	schemaCacheLower   map[string]json.RawMessage      // lower scopedKey -> raw JSON schema
+	compiledCache      map[string]*gojsonschema.Schema // scopedKey -> precompiled JSON schema
+	compiledCacheLower map[string]*gojsonschema.Schema // lower scopedKey -> precompiled JSON schema
+	schemaBaselines    map[string]string               // scopedKey -> contract/schema sha256 hex string
+	pinnedTools        map[string]pinnedToolDigest     // scopedKey -> pinned contract+input digest
+	pinnedToolsets     map[string]map[string]struct{}  // toolSourceID -> allowed tool names
+	duckdbStore        Store                           // Optional persistent DuckDB / file storage
 	mu                 sync.RWMutex
 	agentRepo          agent.Resolver // Optional per-agent enforcement mode resolver (SEC-023)
 	repoMu             sync.RWMutex
@@ -60,11 +71,143 @@ type SchemaFilter struct {
 	droppedWrites atomic.Int64
 }
 
-// SetDuckDBStore configures the DuckDB persistence store for tool schemas.
+func makeScopedKey(toolSourceID, toolName string) string {
+	src := strings.TrimSpace(toolSourceID)
+	if src == "" {
+		return toolName
+	}
+	return src + "\x00" + toolName
+}
+
+// SetDuckDBStore configures the persistence store for tool schemas and synchronously hydrates
+// pinned tool and toolset baselines into memory for zero-I/O hot-path enforcement.
 func (s *SchemaFilter) SetDuckDBStore(store Store) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.duckdbStore = store
+	s.mu.Unlock()
+	if store != nil {
+		s.hydratePinnedFromStore(store)
+	}
+}
+
+func (s *SchemaFilter) hydratePinnedFromStore(store Store) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	records, err := store.ListSchemas(ctx)
+	if err == nil {
+		s.mu.Lock()
+		for _, rec := range records {
+			src := rec.ToolSourceID
+			if src == "" {
+				src = rec.ProtocolID
+			}
+			key := makeScopedKey(src, rec.ToolName)
+			digest := rec.ContractDigest
+			if digest == "" {
+				digest = rec.SHA256Hash
+			}
+			if rec.IsPinned && digest != "" {
+				s.pinnedTools[key] = pinnedToolDigest{
+					contractDigest: digest,
+					inputHash:      rec.SHA256Hash,
+				}
+				if src != "" {
+					s.pinnedTools[rec.ToolName] = s.pinnedTools[key]
+				}
+			}
+			if len(rec.SchemaJSON) > 0 && ValidateSchemaSafety(rec.SchemaJSON) == nil {
+				s.schemaCache[key] = rec.SchemaJSON
+				s.schemaCacheLower[strings.ToLower(key)] = rec.SchemaJSON
+				if src != "" {
+					if _, exists := s.schemaCache[rec.ToolName]; !exists {
+						s.schemaCache[rec.ToolName] = rec.SchemaJSON
+						s.schemaCacheLower[strings.ToLower(rec.ToolName)] = rec.SchemaJSON
+					}
+				}
+				if compiled, cErr := gojsonschema.NewSchema(gojsonschema.NewStringLoader(string(rec.SchemaJSON))); cErr == nil {
+					s.compiledCache[key] = compiled
+					s.compiledCacheLower[strings.ToLower(key)] = compiled
+					if src != "" {
+						if _, exists := s.compiledCache[rec.ToolName]; !exists {
+							s.compiledCache[rec.ToolName] = compiled
+							s.compiledCacheLower[strings.ToLower(rec.ToolName)] = compiled
+						}
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	if scoped, ok := store.(ScopedStore); ok {
+		if baselines, bErr := scoped.ListToolsetBaselines(ctx); bErr == nil {
+			s.mu.Lock()
+			for _, b := range baselines {
+				if !b.IsPinned {
+					continue
+				}
+				set := make(map[string]struct{}, len(b.ToolNames))
+				for _, name := range b.ToolNames {
+					set[name] = struct{}{}
+				}
+				s.pinnedToolsets[b.ToolSourceID] = set
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// PinTool pins or unpins a tool's current cached baseline digest in memory so subsequent
+// tools/list mutations fail closed with ErrToolSchemaDrift (-32007).
+func (s *SchemaFilter) PinTool(toolSourceID, toolName string, pinned bool) {
+	if s == nil {
+		return
+	}
+	key := makeScopedKey(toolSourceID, toolName)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !pinned {
+		delete(s.pinnedTools, key)
+		if toolSourceID != "" {
+			delete(s.pinnedTools, toolName)
+		}
+		return
+	}
+	digest := s.schemaBaselines[key]
+	if digest == "" {
+		digest = s.schemaBaselines[toolName]
+	}
+	if digest != "" {
+		s.pinnedTools[key] = pinnedToolDigest{contractDigest: digest, inputHash: digest}
+	}
+}
+
+// PinToolset pins the exact set of permitted tool names for toolSourceID in memory so
+// newly injected tools fail closed with ErrToolSchemaDrift (-32007).
+func (s *SchemaFilter) PinToolset(toolSourceID string, toolNames []string) {
+	if s == nil {
+		return
+	}
+	set := make(map[string]struct{}, len(toolNames))
+	for _, n := range toolNames {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	s.pinnedToolsets[strings.TrimSpace(toolSourceID)] = set
+	s.mu.Unlock()
+}
+
+// UnpinToolset removes the in-memory toolset pin for toolSourceID.
+func (s *SchemaFilter) UnpinToolset(toolSourceID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.pinnedToolsets, strings.TrimSpace(toolSourceID))
+	s.mu.Unlock()
 }
 
 // GetDuckDBStore returns the configured DuckDB persistence store.
@@ -134,6 +277,8 @@ func NewSchemaFilter(enabled bool, schemasDir string, dynamicCapture bool, basel
 		compiledCache:      make(map[string]*gojsonschema.Schema),
 		compiledCacheLower: make(map[string]*gojsonschema.Schema),
 		schemaBaselines:    make(map[string]string),
+		pinnedTools:        make(map[string]pinnedToolDigest),
+		pinnedToolsets:     make(map[string]map[string]struct{}),
 		writeChan:          make(chan schemaWriteTask, 512),
 		doneChan:           make(chan struct{}),
 	}
@@ -278,6 +423,19 @@ func (s *SchemaFilter) persistTask(task schemaWriteTask) {
 		}
 	}
 
+	if task.toolsetRec != nil {
+		s.mu.RLock()
+		store := s.duckdbStore
+		s.mu.RUnlock()
+		if scoped, ok := store.(ScopedStore); ok && scoped != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := scoped.SaveToolsetBaseline(ctx, task.toolsetRec); err != nil {
+				slog.Warn("Failed to persist toolset baseline to DuckDB", slog.String("tool_source_id", task.toolsetRec.ToolSourceID), slog.String("error", err.Error()))
+			}
+			cancel()
+		}
+	}
+
 	if task.relPath == "" || len(task.data) == 0 || s.schemasDir == "" {
 		return
 	}
@@ -327,6 +485,11 @@ func (s *SchemaFilter) LoadSchemasFromDisk() error {
 			content, err := os.ReadFile(filePath)
 			if err != nil {
 				slog.Error("Failed to read schema file", slog.String("path", filePath), slog.String("error", err.Error()))
+				continue
+			}
+
+			if err := ValidateSchemaSafety(content); err != nil {
+				slog.Warn("Rejected unsafe schema file on disk", slog.String("tool", toolName), slog.String("error", err.Error()))
 				continue
 			}
 
@@ -394,15 +557,30 @@ func (s *SchemaFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mc
 		return nil, mcp.NewError(mcp.ErrInvalidParams, "Failed to parse tool call params: "+err.Error(), nil)
 	}
 
+	toolSourceID := types.GetToolSourceID(ctx)
+	scoped := makeScopedKey(toolSourceID, callParams.Name)
+	lowerScoped := strings.ToLower(scoped)
 	lowerName := strings.ToLower(callParams.Name)
 	s.mu.RLock()
-	compiled, hasCompiled := s.compiledCache[callParams.Name]
-	if !hasCompiled && lowerName != "" {
-		compiled, hasCompiled = s.compiledCacheLower[lowerName]
+	compiled, hasCompiled := s.compiledCache[scoped]
+	if !hasCompiled && lowerScoped != "" {
+		compiled, hasCompiled = s.compiledCacheLower[lowerScoped]
 	}
-	schemaRaw, exists := s.schemaCache[callParams.Name]
-	if !exists && lowerName != "" {
-		schemaRaw, exists = s.schemaCacheLower[lowerName]
+	if !hasCompiled && toolSourceID != "" {
+		compiled, hasCompiled = s.compiledCache[callParams.Name]
+		if !hasCompiled && lowerName != "" {
+			compiled, hasCompiled = s.compiledCacheLower[lowerName]
+		}
+	}
+	schemaRaw, exists := s.schemaCache[scoped]
+	if !exists && lowerScoped != "" {
+		schemaRaw, exists = s.schemaCacheLower[lowerScoped]
+	}
+	if !exists && toolSourceID != "" {
+		schemaRaw, exists = s.schemaCache[callParams.Name]
+		if !exists && lowerName != "" {
+			schemaRaw, exists = s.schemaCacheLower[lowerName]
+		}
 	}
 	s.mu.RUnlock()
 
@@ -425,12 +603,17 @@ func (s *SchemaFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mc
 	if hasCompiled && compiled != nil {
 		result, err = compiled.Validate(documentLoader)
 	} else {
+		if safetyErr := ValidateSchemaSafety(schemaRaw); safetyErr != nil {
+			return nil, mcp.NewError(mcp.ErrSchemaValidation, "Unsafe JSON Schema rejected: "+safetyErr.Error(), map[string]interface{}{
+				"tool": callParams.Name,
+			})
+		}
 		schemaLoader := gojsonschema.NewStringLoader(string(schemaRaw))
 		if cSchema, cErr := gojsonschema.NewSchema(schemaLoader); cErr == nil {
 			s.mu.Lock()
-			s.compiledCache[callParams.Name] = cSchema
-			if lowerName != "" {
-				s.compiledCacheLower[lowerName] = cSchema
+			s.compiledCache[scoped] = cSchema
+			if lowerScoped != "" {
+				s.compiledCacheLower[lowerScoped] = cSchema
 			}
 			s.mu.Unlock()
 			result, err = cSchema.Validate(documentLoader)
@@ -473,47 +656,176 @@ func (s *SchemaFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mc
 }
 
 type mcpToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name         string          `json:"name"`
+	Title        string          `json:"title,omitempty"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"inputSchema"`
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
 }
 
-type toolsListResponse struct {
-	Tools []mcpToolDefinition `json:"tools"`
+type rawToolsListResponse struct {
+	Tools []json.RawMessage `json:"tools"`
 }
 
 type preparedTool struct {
-	name        string
-	inputSchema json.RawMessage
-	hashStr     string
+	name           string
+	toolSourceID   string
+	scopedKey      string
+	rawTool        json.RawMessage
+	inputSchema    json.RawMessage
+	inputHashStr   string
+	contractDigest string
 }
 
-// FilterResponse captures schemas, compares signatures, and offloads baseline file updates to the write-behind worker.
+// FilterResponse validates schema safety (blocking external $ref SSRF/LFI), enforces
+// pinned tool and toolset baselines (-32007 ErrToolSchemaDrift), captures schemas,
+// and offloads persistence to the write-behind worker.
 func (s *SchemaFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mcp.Response, *mcp.Error) {
 	if !s.enabled || resp.Result == nil {
 		return resp, nil
 	}
 
 	// Try to unmarshal to see if it is a tools/list response
-	var listResp toolsListResponse
-	if err := json.Unmarshal(resp.Result, &listResp); err != nil || len(listResp.Tools) == 0 {
+	var rawList rawToolsListResponse
+	if err := json.Unmarshal(resp.Result, &rawList); err != nil || len(rawList.Tools) == 0 {
 		return resp, nil
 	}
 
-	// Pre-process normalization and SHA-256 hash calculations OUTSIDE mutex lock
-	prepared := make([]preparedTool, 0, len(listResp.Tools))
-	for _, tool := range listResp.Tools {
-		normalizedSchema, err := normalizeJSON(tool.InputSchema)
-		if err != nil {
-			slog.ErrorContext(ctx, "Error normalizing schema for tool", slog.String("tool", tool.Name), slog.String("error", err.Error()))
+	ctxToolSourceID := strings.TrimSpace(types.GetToolSourceID(ctx))
+
+	// Pre-process safety checks, RFC 8785 JCS canonicalization, and SHA-256 digests OUTSIDE mutex lock
+	prepared := make([]preparedTool, 0, len(rawList.Tools))
+	parsedDefs := make([]mcpToolDefinition, 0, len(rawList.Tools))
+	toolDigests := make(map[string]string, len(rawList.Tools))
+	toolNames := make([]string, 0, len(rawList.Tools))
+
+	for _, rawTool := range rawList.Tools {
+		var tool mcpToolDefinition
+		if err := json.Unmarshal(rawTool, &tool); err != nil || strings.TrimSpace(tool.Name) == "" {
 			continue
 		}
-		hash := sha256.Sum256(normalizedSchema)
+
+		// P0 Security Guard: reject external/non-local $ref SSRF/LFI, excessive depth, or cycles
+		// before gojsonschema ever touches inputSchema or outputSchema.
+		if len(tool.InputSchema) > 0 {
+			if err := ValidateSchemaSafety(tool.InputSchema); err != nil {
+				slog.WarnContext(ctx, "Rejected unsafe tool inputSchema in tools/list",
+					slog.String("tool", tool.Name),
+					slog.String("error", err.Error()),
+				)
+				return nil, mcp.NewError(
+					mcp.ErrSchemaValidation,
+					fmt.Sprintf("Security Alert: Unsafe JSON Schema rejected for tool '%s': %v", tool.Name, err),
+					map[string]interface{}{"tool": tool.Name},
+				)
+			}
+		}
+		if len(tool.OutputSchema) > 0 {
+			if err := ValidateSchemaSafety(tool.OutputSchema); err != nil {
+				slog.WarnContext(ctx, "Rejected unsafe tool outputSchema in tools/list",
+					slog.String("tool", tool.Name),
+					slog.String("error", err.Error()),
+				)
+				return nil, mcp.NewError(
+					mcp.ErrSchemaValidation,
+					fmt.Sprintf("Security Alert: Unsafe outputSchema rejected for tool '%s': %v", tool.Name, err),
+					map[string]interface{}{"tool": tool.Name},
+				)
+			}
+		}
+
+		contractDigest, err := ComputeToolDigest(rawTool)
+		if err != nil {
+			slog.WarnContext(ctx, "Rejected malformed/duplicate-key tool definition in tools/list",
+				slog.String("tool", tool.Name),
+				slog.String("error", err.Error()),
+			)
+			return nil, mcp.NewError(
+				mcp.ErrSchemaValidation,
+				fmt.Sprintf("Security Alert: Invalid tool definition rejected for tool '%s': %v", tool.Name, err),
+				map[string]interface{}{"tool": tool.Name},
+			)
+		}
+
+		inputHashStr := contractDigest
+		if len(tool.InputSchema) > 0 {
+			normalizedSchema, err := NormalizeJSON(tool.InputSchema)
+			if err != nil {
+				slog.ErrorContext(ctx, "Error normalizing schema for tool", slog.String("tool", tool.Name), slog.String("error", err.Error()))
+				continue
+			}
+			hash := sha256.Sum256(normalizedSchema)
+			inputHashStr = hex.EncodeToString(hash[:])
+		}
+
+		protoID := ctxToolSourceID
+		if protoID == "" && strings.Contains(tool.Name, "__") {
+			parts := strings.SplitN(tool.Name, "__", 2)
+			protoID = parts[0]
+		}
+
+		scopedKey := makeScopedKey(ctxToolSourceID, tool.Name)
 		prepared = append(prepared, preparedTool{
-			name:        tool.Name,
-			inputSchema: tool.InputSchema,
-			hashStr:     hex.EncodeToString(hash[:]),
+			name:           tool.Name,
+			toolSourceID:   protoID,
+			scopedKey:      scopedKey,
+			rawTool:        rawTool,
+			inputSchema:    tool.InputSchema,
+			inputHashStr:   inputHashStr,
+			contractDigest: contractDigest,
 		})
+		parsedDefs = append(parsedDefs, tool)
+		toolDigests[tool.Name] = contractDigest
+		toolNames = append(toolNames, tool.Name)
+	}
+
+	if len(prepared) == 0 {
+		return resp, nil
+	}
+
+	// Synchronous fail-closed drift verification for pinned tools and pinned toolsets (SEC-063).
+	// Runs BEFORE mutating any cache, baseline, disk file, or DuckDB row.
+	var driftedTools []string
+	var addedTools []string
+	s.mu.RLock()
+	pinnedSet, hasPinnedToolset := s.pinnedToolsets[ctxToolSourceID]
+	for _, pt := range prepared {
+		if pinned, isPinned := s.pinnedTools[pt.scopedKey]; isPinned {
+			if pinned.contractDigest != pt.contractDigest && (pinned.inputHash == "" || pinned.inputHash != pt.inputHashStr || pinned.contractDigest != pinned.inputHash) {
+				driftedTools = append(driftedTools, pt.name)
+			}
+		} else if pt.toolSourceID != "" {
+			if pinned, isPinned := s.pinnedTools[makeScopedKey(pt.toolSourceID, pt.name)]; isPinned {
+				if pinned.contractDigest != pt.contractDigest && (pinned.inputHash == "" || pinned.inputHash != pt.inputHashStr || pinned.contractDigest != pinned.inputHash) {
+					driftedTools = append(driftedTools, pt.name)
+				}
+			}
+		}
+		if hasPinnedToolset {
+			if _, ok := pinnedSet[pt.name]; !ok {
+				addedTools = append(addedTools, pt.name)
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(driftedTools) > 0 || len(addedTools) > 0 {
+		slog.WarnContext(ctx, "Security Alert: Pinned MCP tool contract/toolset drift detected; blocking tools/list response",
+			slog.String("tool_source_id", ctxToolSourceID),
+			slog.Any("drifted_tools", driftedTools),
+			slog.Any("added_tools", addedTools),
+		)
+		recordSchemaAudit(ctx, "schema_drift:"+ctxToolSourceID)
+		metrics.Default().ObserveSchemaDriftBlock("gateway")
+		return nil, mcp.NewError(
+			mcp.ErrToolSchemaDrift,
+			fmt.Sprintf("Security Alert: MCP tool contract drift detected (drifted: %v, unapproved new tools: %v)", driftedTools, addedTools),
+			map[string]interface{}{
+				"tool_source_id": ctxToolSourceID,
+				"drifted_tools":  driftedTools,
+				"added_tools":    addedTools,
+			},
+		)
 	}
 
 	var writeTasks []schemaWriteTask
@@ -526,34 +838,45 @@ func (s *SchemaFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (
 
 	compiledUpdates := make(map[string]*gojsonschema.Schema, len(prepared))
 	for _, pt := range prepared {
+		if len(pt.inputSchema) == 0 {
+			continue
+		}
 		if compiled, cErr := gojsonschema.NewSchema(gojsonschema.NewStringLoader(string(pt.inputSchema))); cErr == nil {
-			compiledUpdates[pt.name] = compiled
+			compiledUpdates[pt.scopedKey] = compiled
 		}
 	}
+
+	now := time.Now().UTC()
 
 	// Acquire mutex strictly for in-memory cache/baseline updates
 	s.mu.Lock()
 	for _, pt := range prepared {
-		var protoID string
-		if strings.Contains(pt.name, "__") {
-			parts := strings.SplitN(pt.name, "__", 2)
-			protoID = parts[0]
-		}
 		toolRec := &ToolSchemaRecord{
-			ToolName:    pt.name,
-			ProtocolID:  protoID,
-			SchemaJSON:  pt.inputSchema,
-			SHA256Hash:  pt.hashStr,
-			FirstSeenAt: time.Now().UTC(),
-			LastSeenAt:  time.Now().UTC(),
+			ToolName:       pt.name,
+			ProtocolID:     pt.toolSourceID,
+			ToolSourceID:   pt.toolSourceID,
+			RevisionID:     DefaultRevisionID,
+			SchemaJSON:     pt.inputSchema,
+			RawToolJSON:    pt.rawTool,
+			SHA256Hash:     pt.inputHashStr,
+			ContractDigest: pt.contractDigest,
+			FirstSeenAt:    now,
+			LastSeenAt:     now,
 		}
 
 		if s.baselinePinning {
-			baselineHash, hasBaseline := s.schemaBaselines[pt.name]
+			baselineHash, hasBaseline := s.schemaBaselines[pt.scopedKey]
 			if hasBaseline {
-				if baselineHash != pt.hashStr {
-					slog.InfoContext(ctx, "Tool schema update/drift detected, updating stored baseline", slog.String("tool", pt.name), slog.String("baseline_hash", baselineHash), slog.String("new_hash", pt.hashStr))
-					s.schemaBaselines[pt.name] = pt.hashStr
+				if baselineHash != pt.contractDigest {
+					slog.InfoContext(ctx, "Tool schema update/drift detected, updating stored baseline",
+						slog.String("tool", pt.name),
+						slog.String("baseline_hash", baselineHash),
+						slog.String("new_hash", pt.contractDigest),
+					)
+					s.schemaBaselines[pt.scopedKey] = pt.contractDigest
+					if ctxToolSourceID != "" {
+						s.schemaBaselines[pt.name] = pt.contractDigest
+					}
 					writeTasks = append(writeTasks, schemaWriteTask{
 						relPath:    toolFileRel(pt.name),
 						data:       pt.inputSchema,
@@ -561,8 +884,11 @@ func (s *SchemaFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (
 					})
 				}
 			} else {
-				s.schemaBaselines[pt.name] = pt.hashStr
-				slog.InfoContext(ctx, "Pinned baseline schema for tool", slog.String("tool", pt.name), slog.String("hash", pt.hashStr))
+				s.schemaBaselines[pt.scopedKey] = pt.contractDigest
+				if ctxToolSourceID != "" {
+					s.schemaBaselines[pt.name] = pt.contractDigest
+				}
+				slog.InfoContext(ctx, "Pinned baseline schema for tool", slog.String("tool", pt.name), slog.String("hash", pt.contractDigest))
 				writeTasks = append(writeTasks, schemaWriteTask{
 					relPath:    toolFileRel(pt.name),
 					data:       pt.inputSchema,
@@ -577,22 +903,35 @@ func (s *SchemaFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (
 			})
 		}
 
-		lower := strings.ToLower(pt.name)
-		s.schemaCache[pt.name] = pt.inputSchema
-		s.schemaCacheLower[lower] = pt.inputSchema
-		if compiled, ok := compiledUpdates[pt.name]; ok {
-			s.compiledCache[pt.name] = compiled
-			s.compiledCacheLower[lower] = compiled
+		lowerScoped := strings.ToLower(pt.scopedKey)
+		s.schemaCache[pt.scopedKey] = pt.inputSchema
+		s.schemaCacheLower[lowerScoped] = pt.inputSchema
+		if compiled, ok := compiledUpdates[pt.scopedKey]; ok {
+			s.compiledCache[pt.scopedKey] = compiled
+			s.compiledCacheLower[lowerScoped] = compiled
 		} else {
-			delete(s.compiledCache, pt.name)
-			delete(s.compiledCacheLower, lower)
+			delete(s.compiledCache, pt.scopedKey)
+			delete(s.compiledCacheLower, lowerScoped)
 		}
 	}
 	s.mu.Unlock()
 
+	if s.baselinePinning || s.dynamicCapture {
+		writeTasks = append(writeTasks, schemaWriteTask{
+			toolsetRec: &ToolsetBaselineRecord{
+				ToolSourceID:  ctxToolSourceID,
+				RevisionID:    DefaultRevisionID,
+				ToolsetDigest: ComputeToolsetDigest(toolDigests),
+				ToolNames:     toolNames,
+				FirstSeenAt:   now,
+				LastSeenAt:    now,
+			},
+		})
+	}
+
 	// Marshal aggregate mcp_tools.json OUTSIDE lock
-	if s.schemasDir != "" && len(listResp.Tools) > 0 {
-		if mcpToolsJSON, err := json.MarshalIndent(listResp.Tools, "", "  "); err == nil {
+	if s.schemasDir != "" && len(parsedDefs) > 0 {
+		if mcpToolsJSON, err := json.MarshalIndent(parsedDefs, "", "  "); err == nil {
 			writeTasks = append(writeTasks, schemaWriteTask{
 				relPath: "mcp_tools.json",
 				data:    mcpToolsJSON,
@@ -626,6 +965,8 @@ func (s *SchemaFilter) ClearBaselines() {
 	s.compiledCache = make(map[string]*gojsonschema.Schema)
 	s.compiledCacheLower = make(map[string]*gojsonschema.Schema)
 	s.schemaBaselines = make(map[string]string)
+	s.pinnedTools = make(map[string]pinnedToolDigest)
+	s.pinnedToolsets = make(map[string]map[string]struct{})
 	s.mu.Unlock()
 
 	if s.schemasDir != "" {
@@ -643,13 +984,9 @@ func (s *SchemaFilter) ClearBaselines() {
 	slog.Info("Pinned baselines and cache cleared on disk and in-memory")
 }
 
-// NormalizeJSON produces a deterministic canonical JSON representation for hashing.
+// NormalizeJSON produces a deterministic canonical RFC 8785 (JCS) JSON representation for hashing.
 func NormalizeJSON(raw json.RawMessage) ([]byte, error) {
-	var obj interface{}
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, err
-	}
-	return json.Marshal(obj)
+	return CanonicalizeJCS(raw)
 }
 
 func normalizeJSON(raw json.RawMessage) ([]byte, error) {

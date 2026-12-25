@@ -1123,7 +1123,7 @@ func TestGuardFilter_FilterResponse_SemanticDeepInspection_BlocksIndirectInjecti
 	}
 }
 
-func TestGuardFilter_FilterResponse_SkipToolsList(t *testing.T) {
+func TestGuardFilter_FilterResponse_SkipNonToolControlAndInspectToolsList(t *testing.T) {
 	callCount := 0
 	mgr := &mockGuardManager{}
 	mgr.running.Store(true)
@@ -1133,10 +1133,24 @@ func TestGuardFilter_FilterResponse_SkipToolsList(t *testing.T) {
 	}
 
 	gf := NewFilter(FilterConfig{}, mgr)
-	// MCP tools/list response
-	toolsListResp := &mcp.Response{
+
+	// 1. Non-tool control responses (e.g. ping / initialize) still skip L2 with zero calls.
+	pingResp := &mcp.Response{
 		JSONRPC: "2.0",
 		ID:      1,
+		Result:  json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{}}`),
+	}
+	if _, mcpErr := gf.FilterResponse(context.Background(), pingResp); mcpErr != nil {
+		t.Fatalf("unexpected error on control response: %v", mcpErr)
+	}
+	if callCount != 0 {
+		t.Errorf("expected zero inspection calls on non-tool control response, got %d", callCount)
+	}
+
+	// 2. MCP tools/list responses ARE inspected (SEC-065) and cached by digest on repeat calls.
+	toolsListResp := &mcp.Response{
+		JSONRPC: "2.0",
+		ID:      2,
 		Result:  json.RawMessage(`{"tools":[{"name":"test_tool","description":"test tool description"}]}`),
 	}
 
@@ -1147,8 +1161,14 @@ func TestGuardFilter_FilterResponse_SkipToolsList(t *testing.T) {
 	if filtered == nil {
 		t.Fatal("expected non-nil response")
 	}
-	if callCount != 0 {
-		t.Errorf("expected zero inspection calls on tools/list response, got %d", callCount)
+	if callCount != 1 {
+		t.Errorf("expected 1 contract inspection call on first tools/list response, got %d", callCount)
+	}
+	if _, mcpErr := gf.FilterResponse(context.Background(), toolsListResp); mcpErr != nil {
+		t.Fatalf("unexpected error on cached tools/list response: %v", mcpErr)
+	}
+	if callCount != 1 {
+		t.Errorf("expected cached tools/list to skip redundant L2 inference (still 1 call), got %d", callCount)
 	}
 }
 

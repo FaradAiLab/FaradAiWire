@@ -17,6 +17,18 @@ security:
     enabled: true
     block_private_ips: false        # Allow local/Docker bridge MCPs; cloud metadata (169.254.169.254) stays blocked
     allowed_domains: []
+  strict_stdio_pinning: false       # Reject unpinned runners (npx/uvx/bunx), shell/interpreter wrappers, and unpinned docker run tags
+
+# Versioned Tool Source Revision Defaults (Zero-Egress)
+# Per-source overrides live in protocols/<id>.json update_policy
+# update_check:
+#   enabled: false                  # Zero-Egress default: zero outbound polling on startup or idle
+#   poll_interval_minutes: 60       # Opt-in discovery only (stages & scans; never auto-promotes)
+# retention:
+#   archived_revisions: 2           # Retain 1 active + <=1 staged + N archived on disk
+# cutover:
+#   drain_timeout_sec: 30           # Wait for in-flight v1 tool calls before closing displaced upstream
+# strict_promotion: false           # If true, L2_SKIPPED_GUARD_OFFLINE fails closed even with partial-scan ack
 
 # Gateway Security Filter Pipelines
 filters:

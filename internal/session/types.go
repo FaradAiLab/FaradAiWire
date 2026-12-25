@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
@@ -86,6 +87,85 @@ type UpstreamSession struct {
 	pendingCalls   map[string]chan *mcp.Response
 	procExitCh     chan struct{}
 	procExitOnce   sync.Once
+
+	// Graceful cutover drain state (ARCH-102)
+	inFlight   atomic.Int64
+	draining   atomic.Bool
+	drainMu    sync.Mutex
+	drainDone  chan struct{}
+	drainClose sync.Once
+}
+
+// ErrSessionDraining indicates the upstream session is draining after a revision cutover and
+// no longer admits new tool calls.
+var ErrSessionDraining = errors.New("upstream session is draining for revision cutover")
+
+// InFlightCount returns the number of currently active tool calls executing on this upstream.
+func (u *UpstreamSession) InFlightCount() int64 {
+	if u == nil {
+		return 0
+	}
+	return u.inFlight.Load()
+}
+
+func (u *UpstreamSession) beginInFlight() bool {
+	if u == nil || u.draining.Load() {
+		return false
+	}
+	u.inFlight.Add(1)
+	// Re-check after increment to avoid racing with DrainAndClose observing inFlight==0
+	if u.draining.Load() {
+		u.endInFlight()
+		return false
+	}
+	return true
+}
+
+func (u *UpstreamSession) endInFlight() {
+	if u == nil {
+		return
+	}
+	rem := u.inFlight.Add(-1)
+	if rem == 0 && u.draining.Load() {
+		u.drainMu.Lock()
+		ch := u.drainDone
+		u.drainMu.Unlock()
+		if ch != nil {
+			u.drainClose.Do(func() { close(ch) })
+		}
+	}
+}
+
+// DrainAndClose stops admitting new calls, waits up to timeout for all in-flight calls to finish
+// cleanly on the outgoing revision, and then closes stdin and reaps the subprocess group.
+func (u *UpstreamSession) DrainAndClose(ctx context.Context, timeout time.Duration) {
+	if u == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	u.drainMu.Lock()
+	if u.drainDone == nil {
+		u.drainDone = make(chan struct{})
+	}
+	doneCh := u.drainDone
+	u.draining.Store(true)
+	if u.inFlight.Load() <= 0 {
+		u.drainClose.Do(func() { close(doneCh) })
+	}
+	u.drainMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-doneCh:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	u.Close()
 }
 
 // ProcExitCh returns a read-only channel that is closed when the stdio subprocess exits and has been reaped.
@@ -206,6 +286,11 @@ var ErrSubprocessTerminated = fmt.Errorf("mcp subprocess terminated unexpectedly
 
 // CallTool executes a tool call against a local stdio subprocess synchronously via stdin/stdout.
 func (u *UpstreamSession) CallTool(ctx context.Context, req *mcp.Request) (*mcp.Response, error) {
+	if !u.beginInFlight() {
+		return nil, ErrSessionDraining
+	}
+	defer u.endInFlight()
+
 	// Reject calls immediately if process has already terminated
 	if u.procExitCh != nil {
 		select {
@@ -284,6 +369,11 @@ func (u *UpstreamSession) IsStreamableHTTP() bool {
 // CallToolHTTP executes a tool call against a Streamable HTTP backend via direct JSON-RPC POST.
 // It injects configured upstream credentials (AuthToken + Headers) and strips client tokens.
 func (u *UpstreamSession) CallToolHTTP(ctx context.Context, httpClient *http.Client, req *mcp.Request) (*mcp.Response, error) {
+	if !u.beginInFlight() {
+		return nil, ErrSessionDraining
+	}
+	defer u.endInFlight()
+
 	u.mu.RLock()
 	targetURL := u.URLOrCommand
 	authToken := u.AuthToken
@@ -617,6 +707,12 @@ func (b *AgentSessionBridge) RegisterAlias(name, id string) {
 
 // SetUpstreamWithAlias associates an upstream session by canonical ID and registers a name alias.
 func (b *AgentSessionBridge) SetUpstreamWithAlias(id, name string, up *UpstreamSession) {
+	_ = b.SwapUpstreamWithAlias(id, name, up)
+}
+
+// SwapUpstreamWithAlias atomically replaces the upstream session for id (and alias name) and returns
+// the displaced *UpstreamSession (if any) so cutover can drain and close it without leaks.
+func (b *AgentSessionBridge) SwapUpstreamWithAlias(id, name string, up *UpstreamSession) *UpstreamSession {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.Upstreams == nil {
@@ -626,14 +722,38 @@ func (b *AgentSessionBridge) SetUpstreamWithAlias(id, name string, up *UpstreamS
 	if canonicalKey == "" {
 		canonicalKey = name
 	}
+	var prev *UpstreamSession
 	if canonicalKey != "" {
-		b.Upstreams[canonicalKey] = up
+		prev = b.Upstreams[canonicalKey]
+		if up == nil {
+			delete(b.Upstreams, canonicalKey)
+		} else {
+			b.Upstreams[canonicalKey] = up
+		}
 	}
 	if name != "" && id != "" {
 		if b.NameToID == nil {
 			b.NameToID = make(map[string]string)
 		}
 		b.NameToID[name] = id
+	}
+	return prev
+}
+
+// SendListChangedNotification pushes a best-effort JSON-RPC notifications/tools/list_changed
+// notification onto the bridge's downstream SSE channel after an operator-approved cutover.
+func (b *AgentSessionBridge) SendListChangedNotification() bool {
+	if b == nil || b.EventCh == nil {
+		return false
+	}
+	select {
+	case b.EventCh <- SSEEvent{
+		Event: "message",
+		Data:  `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`,
+	}:
+		return true
+	default:
+		return false
 	}
 }
 

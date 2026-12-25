@@ -30,6 +30,7 @@ type adoptOptions struct {
 	rollback             bool
 	dryRun               bool
 	yes                  bool
+	allowUnpinned        bool
 	workspace            bool
 	servers              string
 	probeTimeout         time.Duration

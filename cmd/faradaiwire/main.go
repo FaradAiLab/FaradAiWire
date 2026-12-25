@@ -293,6 +293,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		dryRun := fs.Bool("dry-run", false, "Preview planned adoption changes without mutating files on disk")
 		yes := fs.Bool("yes", false, "Automatically accept all adoption prompts without interactive confirmation")
 		fs.BoolVar(yes, "y", false, "Alias for --yes")
+		allowUnpinned := fs.Bool("allow-unpinned", false, "Allow importing unpinned npx/uvx/bunx stdio servers with unpinned_legacy warning")
 		workspace := fs.Bool("workspace", false, "Also scan workspace-local ./.cursor/mcp.json (confirm untrusted workspace commands carefully)")
 		servers := fs.String("servers", "", "Comma-separated list of MCP server names to adopt (default: all discovered)")
 		probeTimeout := fs.Duration("probe-timeout", 0, "Override per-server MCP tool discovery probe timeout (e.g. 10s)")
@@ -329,6 +330,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			rollback:             *rollback,
 			dryRun:               *dryRun,
 			yes:                  *yes,
+			allowUnpinned:        *allowUnpinned,
 			workspace:            *workspace,
 			servers:              *servers,
 			probeTimeout:         *probeTimeout,
@@ -391,6 +393,9 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "audit":
 		return executeAuditCommand(args[1:], stdout, stderr)
+
+	case "mcp":
+		return executeMCPCommand(args[1:], stdout, stderr)
 
 	case "skill-audit":
 		opts, err := parseAuditArgsV2(args[1:])

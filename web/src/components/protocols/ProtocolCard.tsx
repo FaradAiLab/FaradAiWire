@@ -1,17 +1,18 @@
 import React from 'react'
-import { Terminal, Globe, Sliders, Trash2, Pencil } from 'lucide-react'
+import { Terminal, Globe, Sliders, Trash2, Pencil, GitBranch } from 'lucide-react'
 import { ProtocolItem } from '../../types'
 import { Badge } from '../ui/Badge'
 
 export interface ProtocolCardProps {
   protocol: ProtocolItem
   onOpenDrawer: (p: ProtocolItem) => void
+  onOpenRevisions?: (p: ProtocolItem) => void
   onEdit: (p: ProtocolItem) => void
   onDelete: (id: string, name: string) => void
 }
 
 export const ProtocolCard: React.FC<ProtocolCardProps> = React.memo(
-  ({ protocol, onOpenDrawer, onEdit, onDelete }) => {
+  ({ protocol, onOpenDrawer, onOpenRevisions, onEdit, onDelete }) => {
     const allowedCount = protocol.allowed_tools?.length ?? 0
     const isStdio = protocol.type === 'stdio'
 
@@ -64,6 +65,19 @@ export const ProtocolCard: React.FC<ProtocolCardProps> = React.memo(
           </button>
 
           <div className="flex items-center gap-1.5">
+            {onOpenRevisions && (
+              <button
+                type="button"
+                onClick={() => onOpenRevisions(protocol)}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-surface hover:bg-surface/80 border border-subtle text-[11px] font-mono text-primary hover:text-accent-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
+                title="View Versioned Revisions, Contract Diff & Promotion Gate"
+                aria-label={`Revisions for ${protocol.name}`}
+              >
+                <GitBranch className="w-3.5 h-3.5 text-accent-primary" />
+                <span>Revisions</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onEdit(protocol)}
