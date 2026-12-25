@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
 	"github.com/FaradAiLab/FaradAiWire/internal/transport"
 )
@@ -32,33 +33,69 @@ const (
 // safeBuffer provides a thread-safe bounded bytes.Buffer wrapper for concurrent subprocess stdio
 // with an optional line-by-line progress callback (triggered on \n or \r).
 type safeBuffer struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	lineAcc bytes.Buffer
-	onLine  func(string)
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	tailAcc  bytes.Buffer
+	onLine   func(string)
+	redactor *protocol.LineRedactor
+}
+
+func newSafeBuffer(env []string, onLine func(string)) *safeBuffer {
+	return &safeBuffer{
+		onLine:   onLine,
+		redactor: protocol.NewLineRedactor(env),
+	}
+}
+
+func (s *safeBuffer) ensureRedactorLocked() *protocol.LineRedactor {
+	if s.redactor == nil {
+		s.redactor = protocol.NewLineRedactor(nil)
+	}
+	return s.redactor
+}
+
+func (s *safeBuffer) compactBufLocked() {
+	if s.buf.Len() > maxSafeBufferBytes*2 {
+		tail := append([]byte(nil), s.buf.Bytes()[s.buf.Len()-maxSafeBufferBytes:]...)
+		s.buf.Reset()
+		s.buf.Write(tail)
+	}
+}
+
+func (s *safeBuffer) compactTailAccLocked() {
+	if s.tailAcc.Len() > maxSafeBufferBytes*2 {
+		tail := append([]byte(nil), s.tailAcc.Bytes()[s.tailAcc.Len()-maxSafeBufferBytes:]...)
+		s.tailAcc.Reset()
+		s.tailAcc.Write(tail)
+	}
 }
 
 func (s *safeBuffer) Write(p []byte) (n int, err error) {
 	var completed []string
 
 	s.mu.Lock()
-	n, err = s.buf.Write(p)
-	// Keep retention amortized O(1) by compacting back down to the tail limit when doubled.
-	if s.buf.Len() > maxSafeBufferBytes*2 {
-		tail := append([]byte(nil), s.buf.Bytes()[s.buf.Len()-maxSafeBufferBytes:]...)
-		s.buf.Reset()
-		s.buf.Write(tail)
-	}
-	if s.onLine != nil {
-		for _, b := range p {
-			if b == '\n' || b == '\r' {
-				if line := strings.TrimSpace(s.lineAcc.String()); line != "" {
-					completed = append(completed, line)
+	redactor := s.ensureRedactorLocked()
+	n = len(p)
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			if rawLine := s.tailAcc.String(); rawLine != "" {
+				redacted := redactor.RedactLine(rawLine)
+				s.buf.WriteString(redacted)
+				if s.onLine != nil {
+					if trimmed := strings.TrimSpace(redacted); trimmed != "" {
+						if len(trimmed) > maxSafeLineBytes {
+							trimmed = trimmed[:maxSafeLineBytes]
+						}
+						completed = append(completed, trimmed)
+					}
 				}
-				s.lineAcc.Reset()
-			} else if s.lineAcc.Len() < maxSafeLineBytes {
-				s.lineAcc.WriteByte(b)
 			}
+			s.buf.WriteByte(b)
+			s.tailAcc.Reset()
+			s.compactBufLocked()
+		} else {
+			s.tailAcc.WriteByte(b)
+			s.compactTailAccLocked()
 		}
 	}
 	cb := s.onLine
@@ -69,15 +106,26 @@ func (s *safeBuffer) Write(p []byte) (n int, err error) {
 			cb(line)
 		}
 	}
-	return n, err
+	return n, nil
 }
 
 func (s *safeBuffer) FlushPending() {
 	s.mu.Lock()
+	redactor := s.ensureRedactorLocked()
 	var line string
-	if s.onLine != nil {
-		line = strings.TrimSpace(s.lineAcc.String())
-		s.lineAcc.Reset()
+	if rawLine := s.tailAcc.String(); rawLine != "" {
+		redacted := redactor.RedactLine(rawLine)
+		s.buf.WriteString(redacted)
+		if s.onLine != nil {
+			if trimmed := strings.TrimSpace(redacted); trimmed != "" {
+				if len(trimmed) > maxSafeLineBytes {
+					trimmed = trimmed[:maxSafeLineBytes]
+				}
+				line = trimmed
+			}
+		}
+		s.tailAcc.Reset()
+		s.compactBufLocked()
 	}
 	cb := s.onLine
 	s.mu.Unlock()
@@ -90,10 +138,15 @@ func (s *safeBuffer) FlushPending() {
 func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.buf.Len() > maxSafeBufferBytes {
-		return string(s.buf.Bytes()[s.buf.Len()-maxSafeBufferBytes:])
+	redactor := s.ensureRedactorLocked()
+	out := s.buf.String()
+	if s.tailAcc.Len() > 0 {
+		out += redactor.RedactLine(s.tailAcc.String())
 	}
-	return s.buf.String()
+	if len(out) > maxSafeBufferBytes {
+		return out[len(out)-maxSafeBufferBytes:]
+	}
+	return out
 }
 
 // UpstreamHTTPError represents a structured diagnostic error returned when an upstream MCP server
@@ -714,8 +767,8 @@ func ProbeStdio(ctx context.Context, req StdioProbeRequest) ([]map[string]interf
 		return nil, fmt.Errorf("failed to open stdout pipe: %w", err)
 	}
 
-	stderrBuf := safeBuffer{onLine: req.OnProgress}
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newSafeBuffer(req.Env, req.OnProgress)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
@@ -743,7 +796,7 @@ func ProbeStdio(ctx context.Context, req StdioProbeRequest) ([]map[string]interf
 		return nil, fmt.Errorf("failed to write initialize request: %w", err)
 	}
 
-	if err := awaitStdioInitialize(ctx, scanner, trimmedCmd, &stderrBuf); err != nil {
+	if err := awaitStdioInitialize(ctx, scanner, trimmedCmd, stderrBuf); err != nil {
 		return nil, err
 	}
 
@@ -764,7 +817,7 @@ func ProbeStdio(ctx context.Context, req StdioProbeRequest) ([]map[string]interf
 			return nil, fmt.Errorf("failed to write tools/list request: %w", err)
 		}
 
-		pageTools, nextCursor, err := awaitStdioToolsListPage(ctx, scanner, trimmedCmd, &stderrBuf)
+		pageTools, nextCursor, err := awaitStdioToolsListPage(ctx, scanner, trimmedCmd, stderrBuf)
 		if err != nil {
 			return nil, err
 		}

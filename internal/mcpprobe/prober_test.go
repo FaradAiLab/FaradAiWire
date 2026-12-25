@@ -449,3 +449,35 @@ func TestExtractJSONFromSSEOrDirect(t *testing.T) {
 		})
 	}
 }
+
+func TestSafeBuffer_RedactsSecretsBeforeEmitAndString(t *testing.T) {
+	var emitted []string
+	sb := newSafeBuffer([]string{"CUSTOM_OPAQUE_TOKEN=superopaque9988"}, func(line string) {
+		emitted = append(emitted, line)
+	})
+
+	input := strings.Join([]string{
+		"connect postgres://alice:pgpass42@db.local:5432/app",
+		"Authorization: Bearer topsecretbearer123",
+		"opaque=superopaque9988",
+		"-----BEGIN EC PRIVATE KEY-----",
+		"MHcCAQEEIPEMBODYSECRET12345",
+		"-----END EC PRIVATE KEY-----",
+		"all done",
+	}, "\n") + "\n"
+
+	if _, err := sb.Write([]byte(input)); err != nil {
+		t.Fatalf("sb.Write: %v", err)
+	}
+	sb.FlushPending()
+
+	combined := strings.Join(emitted, "\n") + "\n" + sb.String()
+	for _, secret := range []string{"pgpass42", "topsecretbearer123", "superopaque9988", "MHcCAQEEIPEMBODYSECRET12345"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("safeBuffer leaked secret %q:\nemitted=%v\nstring=%s", secret, emitted, sb.String())
+		}
+	}
+	if !strings.Contains(strings.Join(emitted, "\n"), "all done") {
+		t.Fatalf("expected non-secret line 'all done' to be emitted, got %v", emitted)
+	}
+}

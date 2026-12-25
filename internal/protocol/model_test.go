@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -220,5 +221,85 @@ func TestRedactURLCredentials(t *testing.T) {
 				t.Fatalf("RedactURLCredentials(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMaskEnvString_DBAndURICredentials(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		input     string
+		mustHide  string
+		wantExact string
+	}{
+		{"POSTGRES_URL", "POSTGRES_URL=postgres://alice:supersecret99@db.local:5432/app", "supersecret99", ""},
+		{"DATABASE_URL", "DATABASE_URL=postgresql://admin:dbpass123@localhost/prod", "dbpass123", ""},
+		{"REDIS_URL", "REDIS_URL=redis://:redissecret@localhost:6379/0", "redissecret", ""},
+		{"MONGO_URI", "MONGO_URI=mongodb+srv://u:mongopass@cluster.example.net/db", "mongopass", ""},
+		{"generic inline userinfo", "MY_ENDPOINT=https://user:inlinepass@api.example.com/v1", "inlinepass", ""},
+		{"benign TZ preserved", "TZ=UTC", "", "TZ=UTC"},
+		{"benign SLACK_TEAM_ID preserved", "SLACK_TEAM_ID=T01234567", "", "SLACK_TEAM_ID=T01234567"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := MaskEnvString(tc.input)
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("MaskEnvString(%q) = %q, want %q", tc.input, got, tc.wantExact)
+			}
+			if tc.mustHide != "" && strings.Contains(got, tc.mustHide) {
+				t.Fatalf("MaskEnvString(%q) leaked secret %q in %q", tc.input, tc.mustHide, got)
+			}
+		})
+	}
+}
+
+func TestLineRedactor_ThreeLayerRedaction(t *testing.T) {
+	t.Parallel()
+
+	env := []string{
+		"MY_CUSTOM_TOKEN=xy98z76q54opaque",
+		"POSTGRES_URL=postgres://bob:pgsecret77@localhost:5432/db",
+		"TZ=UTC",
+	}
+	r := NewLineRedactor(env)
+
+	lines := []string{
+		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+		"found token faw_live_1234567890abcdef and ghp_abcdefghijklmnopqrstuv",
+		"raw custom literal: xy98z76q54opaque",
+		"url leak: postgres://bob:pgsecret77@localhost:5432/db",
+		"-----BEGIN RSA PRIVATE KEY-----",
+		"MIIEowIBAAKCAQEAv1234567890BASE64SECRETBODY",
+		"SECONDSECRETBODYLINE9876543210",
+		"-----END RSA PRIVATE KEY-----",
+		"normal log line after PEM block with TZ=UTC",
+	}
+
+	var out []string
+	for _, l := range lines {
+		out = append(out, r.RedactLine(l))
+	}
+	joined := strings.Join(out, "\n")
+
+	leaks := []string{
+		"eyJhbGciOiJIUzI1NiJ9",
+		"faw_live_1234567890abcdef",
+		"ghp_abcdefghijklmnopqrstuv",
+		"xy98z76q54opaque",
+		"pgsecret77",
+		"MIIEowIBAAKCAQEAv1234567890BASE64SECRETBODY",
+		"SECONDSECRETBODYLINE9876543210",
+	}
+	for _, leak := range leaks {
+		if strings.Contains(joined, leak) {
+			t.Errorf("LineRedactor leaked %q in output:\n%s", leak, joined)
+		}
+	}
+	if !strings.Contains(out[len(out)-1], "normal log line after PEM block with TZ=UTC") {
+		t.Errorf("expected post-PEM normal line to be preserved, got %q", out[len(out)-1])
 	}
 }

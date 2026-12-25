@@ -443,13 +443,14 @@ func MaskEnvString(envStr string) string {
 	key := parts[0]
 	val := parts[1]
 
-	keyUpper := strings.ToUpper(key)
-	isSensitive := strings.Contains(keyUpper, "TOKEN") ||
-		strings.Contains(keyUpper, "SECRET") ||
-		strings.Contains(keyUpper, "KEY") ||
-		strings.Contains(keyUpper, "PASS") ||
-		strings.Contains(keyUpper, "AUTH") ||
-		strings.Contains(keyUpper, "CREDENTIAL")
+	isSensitive := isSensitiveEnvKeyName(key)
+	if !isSensitive && strings.Contains(val, "://") {
+		if u, err := url.Parse(strings.TrimSpace(val)); err == nil && u.User != nil {
+			if _, hasPW := u.User.Password(); hasPW {
+				isSensitive = true
+			}
+		}
+	}
 
 	if !isSensitive || val == "" {
 		return envStr
