@@ -33,6 +33,9 @@ Selecting **Configure** on any profile card opens **Profile Studio** with four d
 
 Every profile save archives the prior configuration snapshot under `agents/<name>/archive/`. Click **Snapshot Rollback History** on any profile card (or inside Profile Studio) to inspect versioned timestamps (`GET /admin/agents/archives`) and restore a prior state atomically (`POST /admin/agents/rollback`) without dropping active SSE sessions.
 
+> [!IMPORTANT]
+> **Cross-Rollback Invariant (`Profile Tool Source Binding`):** Security Profiles store only binding overrides (`ExtraArgs`, profile `Env`, credentials, tool allowlists, and `tool_governance`) referencing a global `tool_source_id`. Rolling back a profile snapshot restores only those profile-level settings—every referenced Tool Source continues resolving against its **current global `active` revision**, preventing pruned, obsolete, or `revoked` revisions from being resurrected.
+
 ---
 
 ## Client Connection & Direct Native Export
@@ -40,5 +43,5 @@ Every profile save archives the prior configuration snapshot under `agents/<name
 - **Universal Client Config Modal:** Generates ready-to-paste `faradaiwire connect` or SSE/Streamable HTTP snippets scoped to the chosen Security Profile.
 - **Direct Native MCP Export (`POST /admin/agents/{name}/export`):** Serializes the profile's attached Tool Sources directly into native MCP JSON for `claude-code`, `claude-desktop`, `cursor`, `cursor-workspace`, `windsurf`, `cline`, `roo-code`, `antigravity`, or `generic`:
   - Emits dynamic `[KEY_NAME]` secret placeholders rather than plaintext secrets.
-  - Emits explicit **Lossy Export Warnings** whenever gateway policies (DLP, AI Guard, HITL, rate/loop limits) or tool allowlists cannot be represented natively (plus companion `.claude/settings.json` `permissions.deny` rules with `merge_hazard: true` for Claude Code).
+  - Emits explicit **Lossy Export Warnings** whenever gateway policies (DLP, AI Guard, HITL, rate/loop limits) or tool allowlists cannot be represented natively (`SECURITY_POLICIES_EXCLUDED`, `VERSION_ISOLATION_NOT_ENFORCED_BY_CLIENT` — internal `mcp-store/` paths are never exported, plus companion `.claude/settings.json` `permissions.deny` rules with `merge_hazard: true` for Claude Code).
   - Available both in Profile Studio and via CLI (`faradaiwire export`). See [`faradaiwire export`](/docs/wire/05-cli-reference/export/).

@@ -21,6 +21,7 @@ FaradAiWire uses YAML for its primary configuration file (`config.yaml`). The fi
 listen_port: 19410                 # Ingress Proxy port (Fail-Closed Bearer Auth)
 # admin_host: "127.0.0.1"          # Admin Console host (default 127.0.0.1; non-loopback requires an active Admin key in keys/api_keys.json)
 admin_port: 19415                  # Admin Console & REST API port (Loopback by default)
+# admin_public_url: ""             # Optional externally reachable http/https URL for Deferred HITL -32005 approval_url hints (no userinfo/query/fragment)
 agents_dir: "~/.faradaiwire/agents"       # Directory containing per-agent Security Profiles
 protocols_dir: "~/.faradaiwire/protocols" # Directory containing upstream Tool Source definitions
 mode: "sse"                        # Default proxy transport mode
@@ -48,6 +49,7 @@ security:
     login_max_attempts: 5          # Failed admin auth attempts before lockout
     login_lockout_sec: 900         # Flat lockout duration in seconds
   strict_stdio_pinning: false      # Reject unpinned runners (npx/uvx/bunx), shell wrappers (sh -c, env, node -e), and unpinned container runs
+  require_admin_auth_on_loopback: false # Opt-in: enforce Admin key auth even on 127.0.0.1:19415 (override: FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK)
 
 # Security Filter Pipelines
 filters:
@@ -67,7 +69,7 @@ filters:
     enabled: true
     schemas_dir: "~/.faradaiwire/schemas" # Directory for pinned baseline schemas
     dynamic_capture: true          # Intercept tools/list responses to cache schemas
-    baseline_pinning: true         # Track a baseline per tool and log schema changes (changes are not blocked)
+    baseline_pinning: true         # Pin RFC 8785 JCS contract/toolset baselines; reject drift on pinned tools with -32007
 
   # Sensitive data loss prevention (PII, credentials, and files)
   dlp:
@@ -96,7 +98,7 @@ filters:
     enabled: true
     discovery:
       mode: "auto"                 # "auto", "ollama", "docker", or "custom"
-      ollama_url: "http://127.0.0.1:11434"
+      ollama_url: "http://127.0.0.1:11434" # Auto-defaults to http://host.docker.internal:11434 inside containers (/.dockerenv or /run/.containerenv)
       docker_url: "http://127.0.0.1:8088"
       custom_url: ""               # Custom OpenAI-compatible URL
     max_payload_length: 128        # Fast-path promotion threshold (chars)

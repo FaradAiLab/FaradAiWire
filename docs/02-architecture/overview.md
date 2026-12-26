@@ -32,7 +32,7 @@ graph TD
             
             subgraph DeepPath ["Deep Path (15-40ms)"]
                 D_Guard["Local AI Guard\n(Ollama / Docker / Custom HTTP)"]
-                D_HITL["Human-in-the-Loop Interceptor\n(Admin WebSocket/CLI/Webhook)"]
+                D_HITL["Human-in-the-Loop Interceptor\n(MCP Elicitation / WebSocket / Deferred / Webhook)"]
             end
 
             Telemetry["Embedded DuckDB Analytics & Structured JSONL Audit"]
@@ -71,7 +71,7 @@ To maintain $<1\text{ ms}$ average latency overhead across high-frequency agent 
 The core security engine is decoupled from HTTP, SSE, and Stdio transport details:
 - **Transport Adapters:** Handle frame serialization, SSE keep-alives, and process piping.
 - **Filter Pipeline Interface:** Receives canonical in-memory request/response structs (`pkg/mcp.Request` and `pkg/mcp.Response`), plus unified bidirectional `SecurityFilter` components (`ExecuteRequest` / `ExecuteResponse`), ensuring filters can be tested deterministically with zero network I/O.
-- **Upstream Dispatcher:** Dispatches approved calls to remote servers via SSRF-safe HTTP clients or local subprocesses with OS-level process group isolation (`syscall.Setpgid`).
+- **Upstream Dispatcher:** Dispatches approved calls to remote servers via SSRF-safe HTTP clients or local subprocesses with OS-level process group isolation (`syscall.Setpgid`). Local `stdio` sessions enforce per-call timeouts with MCP `notifications/cancelled`, non-blocking `stdin` writes, fail-closed `initialize` handshakes with singleflight redialing, `auto_restart` replay, and a bounded 3-layer secret-redacted `stderr` writer.
 
 ---
 

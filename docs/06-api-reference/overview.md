@@ -8,7 +8,7 @@ description: "Contract specifications for Admin REST APIs, JSON-RPC 2.0 Ingress 
 FaradAiWire exposes two distinct networking interfaces governed by physical port segregation:
 
 1. **Proxy Ingress API (Port 19410):** Streamed JSON-RPC 2.0 interface (`/sse`, `/message`, `/mcp`, plus `GET/HEAD /health`) for AI agents (Claude Code, Cursor, Windsurf, custom SDKs), authenticated with `Authorization: Bearer faw_live_...`.
-2. **Admin REST & WebSocket API (Port 19415):** Administrative control plane (`/admin/*`, `/ws`) for configuration management, Security Profiles, schema inspection, AI Guard lifecycle, live telemetry, and Web Console UI, authenticated via `Authorization: Bearer` (Admin role key from `keys/api_keys.json`) or `faw_admin_session` `HttpOnly` cookie on non-loopback binds.
+2. **Admin REST & WebSocket API (Port 19415):** Administrative control plane (`/admin/*`, `/ws`) for configuration management, Security Profiles, Tool Source revisions & Promotion Gate, HTTP Skill Security Audit, schema inspection, AI Guard lifecycle, live telemetry, and Web Console UI. Authenticated via `Authorization: Bearer` (`Admin`-role key from `keys/api_keys.json`) or ephemeral-key-signed `faw_admin_session` `HttpOnly; SameSite=Lax` cookie on non-loopback binds—or on loopback when opt-in `security.require_admin_auth_on_loopback: true` is enabled.
 
 ---
 

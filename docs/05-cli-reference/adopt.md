@@ -30,6 +30,7 @@ faradaiwire adopt [flags]
 | **`--yes` (`-y`)** | `false` | Accept interactive confirmation prompts automatically (e.g. non-interactive CI/scripting). |
 | **`--workspace`** | `false` | Also scan workspace-local `./.cursor/mcp.json` (inspect untrusted repo commands carefully before confirming). |
 | **`--servers <list>`** | All discovered | Comma-separated subset of server names to adopt. |
+| **`--allow-unpinned`** | `false` | Allow importing unpinned `npx`/`uvx`/`bunx` stdio servers with an `unpinned_legacy` warning (rejected when `security.strict_stdio_pinning: true`). |
 | **`--probe-timeout <duration>`** | Gateway setting or `5s` | Override per-server MCP tool discovery probe timeout (e.g. `10s`). |
 | **`--backup-dir <path>`** | `~/.faradaiwire/backups` | Directory for pre-adoption client configuration backups (supports `~/`). |
 | **`--protocols-dir <path>`** | `~/.faradaiwire/protocols` | Directory for imported Tool Source definitions (supports `~/`). |
@@ -43,6 +44,7 @@ faradaiwire adopt [flags]
 - Custom `--agents-dir` runs resolve `<parent>/wire.duckdb` by default, falling back to `<parent>/data/wire.duckdb` only if that legacy file already exists on disk.
 - Discovered remote MCP URLs are validated against `security.ssrf_protection` before probing or importing (aborting with exit code `1` in both live and `--dry-run` modes).
 - Sensitive values embedded in stdio command arguments and remote URLs (userinfo credentials, sensitive query parameters such as `?api_key=` / `?token=`, `--api-key`, `--token`, `--*-token`, `--secret`, `Authorization` headers, `KEY=secret`) are redacted in stdout discovery output.
+- **Supply-Chain Pinning:** By default, `adopt` follows the Pin & Stage workflow for local stdio Tool Sources. Pass `--allow-unpinned` only for legacy setups when `security.strict_stdio_pinning` is `false`.
 
 ---
 

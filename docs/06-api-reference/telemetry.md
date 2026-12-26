@@ -13,7 +13,7 @@ FaradAiWire provides comprehensive, tamper-evident audit logging for every MCP t
 
 Telemetry is recorded across two synchronized local stores:
 1. **Structured JSONL File (`~/.faradaiwire/logs/faradai_audit.jsonl`):** Append-only newline-delimited JSON stream (`JSONLAuditLine` envelopes chained after an initial `segment_header` anchor line) for SIEM ingestion, `jq` parsing, or `tail -f`.
-2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, `security_audit_logs`, and `mcp_session_clients`) for microsecond SQL queries, cold-miss client identity recovery across daemon restarts, and Web Console reporting.
+2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, `security_audit_logs`, `mcp_session_clients`, `hitl_approvals`, and `mcp_toolset_baselines`) for microsecond SQL queries, cold-miss client identity recovery across daemon restarts, deferred approval grants, pinned toolset drift tracking, and Web Console reporting.
 
 ```mermaid
 graph LR
@@ -133,14 +133,14 @@ Limits are live-tunable through runtime settings (no restart):
 
 Every entry in JSONL, `tool_audit_logs`, `tool_audit_responses`, and `security_audit_logs` is chained using length-prefixed `v2` canonical hashing (including canonical `session_id` and `client_name` / `client_version` in `tool_audit_logs`, and `session_id` / `client_name` in `security_audit_logs`; pre-auth `401` and Admin Console mutations leave them empty, while `tool_audit_responses` pairs strictly by invocation `id`). Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256 (`v2-hmac`).
 
-- **CLI:** `faradaiwire audit verify` (see [`faradaiwire audit`](/docs/wire/05-cli-reference/audit/)).
+- **CLI:** `faradaiwire audit verify` (see [`faradaiwire audit verify`](/docs/wire/05-cli-reference/audit-verify/)).
 - **Live:** `GET /admin/audit/verify` verifies DuckDB tables and the JSONL hash chain in-process. When no custom path is configured, both `faradaiwire audit verify` and `GET /admin/audit/verify` default to `~/.faradaiwire/logs/faradai_audit.jsonl`, returning `valid: true` (`segments_checked: 0`) cleanly on a fresh gateway before any log files are created.
 
 ---
 
 ## Provenance & Security Audit Events
 
-- Tool-call records capture ingress attribution (authenticated key / agent) and 4-channel HITL provenance for human approvals. Repeated `429` rate-limit rejections are aggregated rather than logged individually.
+- Tool-call records capture ingress attribution (authenticated key / agent) and 4-channel HITL provenance (`mcp_elicitation`, `web_ws`, `web_rest_deferred`, `webhook`) for human approvals. Repeated `429` rate-limit rejections are aggregated rather than logged individually.
 - Control-plane actions (admin logins, key create/revoke, Bearer lockouts, settings changes) are written to a separate `security_audit_logs` DuckDB table with verified admin actor attribution. Query them via `GET /admin/security-audit-logs`.
 
 ---
@@ -153,5 +153,5 @@ Every entry in JSONL, `tool_audit_logs`, `tool_audit_responses`, and `security_a
 
 ## Structured Runtime Logging
 
-Runtime logs use `slog`. Select the level with `logging.level` in `config.yaml` (`debug|info|warn|error`) or `FARADAI_WIRE_LOG_LEVEL`. Contextual `slog` handlers and HTTP access logs attach canonical `session_id` and `trace_id` attributes automatically while scrubbing query strings, and stdio MCP subprocess stderr is routed to a dedicated sink.
+Runtime logs use `slog`. Select the level with `logging.level` in `config.yaml` (`debug|info|warn|error`) or `FARADAI_WIRE_LOG_LEVEL`. Contextual `slog` handlers and HTTP access logs attach canonical `session_id` and `trace_id` attributes automatically while scrubbing query strings. Stdio MCP subprocess `stderr` is drained continuously by a bounded, rate-limited writer with **3-layer secret redaction** (secret/URL-credential regexes, multi-line PEM block scrubbing, and sensitive env-value masking), emitted at `slog.Debug` with a ~50-line masked ring buffer flushed on startup failure or unexpected exit.
 

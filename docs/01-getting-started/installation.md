@@ -52,7 +52,7 @@ A zero-dependency POSIX shell script that uses TLS 1.2+, prefers Homebrew on mac
 curl -fsSL https://raw.githubusercontent.com/FaradAiLab/FaradAiWire/main/install.sh | sh
 ```
 
-You can pin a specific release with `FARADAI_WIRE_VERSION=v0.1.8`.
+You can pin a specific release with `FARADAI_WIRE_VERSION=v0.1.10`.
 
 ---
 
@@ -64,7 +64,7 @@ Run in a PowerShell terminal (requires PowerShell 5.1+):
 irm https://raw.githubusercontent.com/FaradAiLab/FaradAiWire/main/install.ps1 | iex
 ```
 
-The script enforces TLS 1.2, verifies the downloaded archive against `checksums.txt` (SHA-256), stops any running `faradaiwire` process before replacing the binary, installs `faradaiwire.exe` to `%LOCALAPPDATA%\Programs\faradaiwire` (`$env:LOCALAPPDATA\Programs\faradaiwire`), and appends it to your User `PATH`. Pin a specific release with `$env:FARADAI_WIRE_VERSION = "v0.1.8"`.
+The script enforces TLS 1.2, verifies the downloaded archive against `checksums.txt` (SHA-256), stops any running `faradaiwire` process before replacing the binary, installs `faradaiwire.exe` to `%LOCALAPPDATA%\Programs\faradaiwire` (`$env:LOCALAPPDATA\Programs\faradaiwire`), and appends it to your User `PATH`. Pin a specific release with `$env:FARADAI_WIRE_VERSION = "v0.1.10"`.
 
 ---
 
@@ -73,14 +73,14 @@ The script enforces TLS 1.2, verifies the downloaded archive against `checksums.
 Pre-compiled release archives (`faradaiwire_<version>_<os>_<arch>.tar.gz` / `.zip`, including `linux_amd64`, `linux_arm64`, `darwin_amd64`, `darwin_arm64`, and `windows_amd64`) with standalone executables and SHA-256 checksums:
 
 1. Visit [GitHub Releases](https://github.com/FaradAiLab/FaradAiWire/releases).
-2. Download the archive matching your version and architecture (e.g. `faradaiwire_0.1.8_darwin_arm64.tar.gz` or `faradaiwire_0.1.8_linux_arm64.tar.gz`).
+2. Download the archive matching your version and architecture (e.g. `faradaiwire_0.1.10_darwin_arm64.tar.gz` or `faradaiwire_0.1.10_linux_arm64.tar.gz`).
 3. Verify the checksum:
    ```bash
    shasum -a 256 -c checksums.txt
    ```
 4. Extract and place in your executable `PATH`:
    ```bash
-   tar -xzf faradaiwire_0.1.8_darwin_arm64.tar.gz
+   tar -xzf faradaiwire_0.1.10_darwin_arm64.tar.gz
    sudo mv faradaiwire /usr/local/bin/
    ```
 
@@ -126,17 +126,17 @@ git clone https://github.com/FaradAiLab/FaradAiWire.git && cd FaradAiWire
 docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
-1. **Get the admin key and Magic Link.** On first start a `faw_live_...` Admin Bootstrap Key is generated (only its masked prefix appears in logs):
+1. **Get the admin key and Magic Link.** On first start a `faw_live_...` Admin Bootstrap Key is generated (only its masked prefix appears in logs). Pass `--port 19425` to match the host port mapped in `deploy/docker/docker-compose.yml`:
 
    ```bash
-   docker exec faradaiwire faradaiwire token
+   docker exec faradaiwire faradaiwire token --port 19425
    ```
 
-   Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...`) or paste the key into the Web Console unlock dialog. If you mapped a different host port (e.g. `-p 19425:19415`), add `--port 19425`. Rotate with `faradaiwire token --rotate`.
+   Open the printed Magic Link (`http://127.0.0.1:19425/admin/dashboard?token=...`) or paste the key into the Web Console unlock dialog. Rotate with `faradaiwire token --rotate --port 19425`.
 
-2. **Register upstreams and connect agents.** In the Web Console (**Tool Sources → Custom Tool Source**) add Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers. Point agents at `http://127.0.0.1:19410/sse/<profile>` (or `http://faradaiwire:19410/sse/<profile>` from other containers) with `Authorization: Bearer <agent-key>`.
+2. **Register upstreams and connect agents.** In the Web Console (**Tool Sources → Custom Tool Source**) add Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers. Create an `Agent` API key and point host agents at `http://127.0.0.1:19420/sse/<profile>` (or `http://faradaiwire:19410/sse/<profile>` from other containers) with `Authorization: Bearer <agent-key>`.
 
-3. **Optional AI Guard.** By default the gateway reaches Ollama on the host (`FARADAI_WIRE_GUARD_OLLAMA_URL=http://host.docker.internal:11434`). To also start the bundled FaradAiGuard sidecar:
+3. **Optional AI Guard.** Inside containers, FaradAiWire automatically detects the container runtime and defaults Ollama discovery to `http://host.docker.internal:11434`. To also start the bundled FaradAiGuard sidecar:
 
    ```bash
    docker compose -f deploy/docker/docker-compose.yml --profile guard up -d --build
@@ -146,7 +146,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 
 | Item | Value |
 | :--- | :--- |
-| Ports | `19410` (ingress), `19415` (admin); published on `127.0.0.1` only by default |
+| Ports (Compose) | Host `127.0.0.1:19420 -> 19410` (ingress), `127.0.0.1:19425 -> 19415` (admin) |
 | Persistent data | Named volume `faradaiwire_data` mounted at `/data` (`FARADAI_WIRE_HOME=/data`: config, keys, agents, DuckDB, logs) |
 | User | Non-root UID `10001` |
 | Health check | `GET /health` on the ingress port |
@@ -157,7 +157,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 > [!WARNING]
 > For remote or multi-user exposure, change the port bindings in `docker-compose.yml` only behind TLS termination (Caddy, Nginx, or a cloud load balancer) in front of `:19410` and `:19415`.
 
-For the full reference, see [`deploy/docker/README.md`](https://github.com/FaradAiLab/FaradAiWire/blob/main/deploy/docker/README.md).
+For the full **feature support matrix** (what works, what is partial, and what is disabled in Docker), reverse proxy setup, and `FARADAI_WIRE_ADMIN_PUBLIC_URL`, see the [Docker Deployment & Capabilities Guide](/docs/wire/01-getting-started/docker/) and [`deploy/docker/README.md`](https://github.com/FaradAiLab/FaradAiWire/blob/main/deploy/docker/README.md).
 
 ---
 

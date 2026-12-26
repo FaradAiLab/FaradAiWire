@@ -35,11 +35,11 @@ FaradAiWire acts as an **in-line Policy Enforcement Point (PEP)**, inspecting, s
 | Capability | Execution Layer | Latency SLA | Description |
 | :--- | :--- | :--- | :--- |
 | **Assistant Prefill Guard** | Fast Path (In-Memory) | $<0.1\text{ ms}$ | Neutralizes sockpuppeting and conversational prefill hijacking attempts. |
-| **Runtime JSON Schema Pinning** | Fast Path (In-Memory) | $<0.3\text{ ms}$ | Pins first-seen tool schemas and alerts or blocks runtime schema drift and tool poisoning. |
+| **Runtime JSON Schema Pinning** | Fast Path (In-Memory) | $<0.3\text{ ms}$ | Pins RFC 8785 JCS tool schemas and toolsets; blocks runtime schema drift and unapproved tool injection (`-32007`) alongside versioned Tool Source revisions. |
 | **Data Loss Prevention (DLP)** | Fast Path (Regex Engine) | $<0.5\text{ ms}$ | Identifies credentials, private keys, and PII; applies `block` or grammatical `mask` redaction. |
 | **Loop & Rate Protection** | Fast Path (Sliding Window) | $<0.1\text{ ms}$ | Token-bucket rate limiting and consecutive duplicate tool call detection (`max_repeat`). |
 | **AI Guard (Prompt Injection Defense)** | Deep Path (Local AI Guard) | $15\text{--}40\text{ ms}$ | Optional semantic scoring via local AI Guard models (Laya MLX Guard, Qwen3Guard, Granite Guardian, Liquid AI d1, Perplexity Decider Flash, Mica). |
-| **Human-In-The-Loop (HITL)** | Intercept Layer | Interactive | Halts destructive tool actions (`write_to_db`, `send_email`) for CLI or webhook operator confirmation. |
+| **Human-In-The-Loop (HITL)** | Intercept Layer | Interactive | Zero-OS approval for destructive tool actions via MCP Elicitation, Web Console `/ws`, Deferred Approval (`-32005`), or Webhook. |
 | **Tamper-Evident Telemetry** | Async Logger | Non-blocking | Structured JSONL audit logging and embedded DuckDB analytics with zero remote telemetry egress. |
 
 ---
@@ -63,8 +63,9 @@ The open-source FaradAiWire Core binary is 100% offline-first and contains zero 
 
 - ⚡ **[Quickstart Guide](/docs/wire/01-getting-started/quickstart/):** Launch the gateway and run your first verified tool call in under 5 minutes.
 - 📦 **[Installation](/docs/wire/01-getting-started/installation/):** Homebrew, curl shell installer, PowerShell, or building from source.
+- 🐳 **[Docker Deployment](/docs/wire/01-getting-started/docker/):** HTTP/SSE-only containerized gateway setup, port mappings, and feature support matrix.
 - 🤖 **[Agent Integration](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, Windsurf, or custom LLM runners.
 - 🛡️ **[Security Filters](/docs/wire/03-security-filters/overview/):** Configure DLP, Neural Prompt Guard, and Schema Validation.
-- 🖥️ **[Web Console & Policy Packs](/docs/wire/08-web-console/overview/):** Navigate [Profile Studio](/docs/wire/08-web-console/profile-studio/), Snapshot Rollback, 10 built-in [Policy Packs](/docs/wire/08-web-console/policy-packs/), and Live DLP Sandbox.
-- 📖 **[CLI Reference](/docs/wire/05-cli-reference/overview/):** Master `faradaiwire run`, `adopt`, `export`, `doctor`, `skill-audit`, `audit verify`, and `guard`.
+- 🖥️ **[Web Console & Policy Packs](/docs/wire/08-web-console/overview/):** Navigate [Profile Studio](/docs/wire/08-web-console/profile-studio/), Snapshot Rollback, 10 built-in [Policy Packs](/docs/wire/08-web-console/policy-packs/), Live DLP Sandbox, and Skill Audit (`#skill-audit`).
+- 📖 **[CLI Reference](/docs/wire/05-cli-reference/overview/):** Master `faradaiwire run`, `adopt`, `export`, `mcp`, `doctor`, `skill-audit`, `audit verify`, and `guard`.
 

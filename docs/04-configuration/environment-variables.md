@@ -15,7 +15,7 @@ Settings are resolved in the following order (highest precedence first):
 
 1. **CLI Flags** (e.g. `--port 9000`, `--host 0.0.0.0`, `--admin-host 0.0.0.0`, `--admin-port 19415`)
 2. **Configuration File** (`config.yaml` or `~/.faradaiwire/config.yaml`) for explicit host/port bindings (`listen_host`, `admin_host`, `listen_port`, `admin_port` — leave commented out when using env overrides)
-3. **Environment Variables** (also takes precedence over `config.yaml` for `FARADAI_WIRE_ALLOW_STDIO`, `FARADAI_WIRE_ALLOW_LOCAL_TARGETS`, `FARADAI_WIRE_LOG_LEVEL`, and `FARADAI_WIRE_GUARD_*_URL`)
+3. **Environment Variables** (also takes precedence over `config.yaml` for `FARADAI_WIRE_ALLOW_STDIO`, `FARADAI_WIRE_ALLOW_LOCAL_TARGETS`, `FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK`, `FARADAI_WIRE_LOG_LEVEL`, and `FARADAI_WIRE_GUARD_*_URL`)
 4. **Hardcoded Defaults** (defined in Go package `internal/config`)
 
 > [!NOTE]
@@ -28,10 +28,13 @@ Settings are resolved in the following order (highest precedence first):
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | **`AGENT_API_KEY`** | *(None)* | Optional client-side MCP Ingress Bearer token override for `faradaiwire connect` (scrubbed from child MCP subprocesses). |
-| **`ADMIN_API_KEY`** | *(None)* | Optional client-side Admin Bearer token for remote HTTPS CLI commands (`faradaiwire adopt`, `faradaiwire guard`). Server Admin auth uses `keys/api_keys.json` exclusively (`faradaiwire token [--rotate]`). |
+| **`ADMIN_API_KEY`** | *(None)* | Optional client-side Admin Bearer token for remote HTTPS CLI commands (`faradaiwire adopt`, `faradaiwire guard`, `faradaiwire mcp`, `faradaiwire export`). Server Admin auth uses `keys/api_keys.json` exclusively (`faradaiwire token [--rotate]`). |
+| **`FARADAIWIRE_ADMIN_URL`** | `http://127.0.0.1:19415` | Default Admin API base URL for `faradaiwire mcp` revision commands when `--admin-url` is omitted (non-loopback hosts require `https://`). |
+| **`FARADAIWIRE_ADMIN_TOKEN`** | *(None)* | Optional client-side Admin token fallback (below `ADMIN_API_KEY`) for `faradaiwire mcp`. Distinct from legacy server-side `FARADAI_WIRE_ADMIN_TOKEN`, which is ignored. |
 | **`GATEWAY_ID`** | *(Empty)* | Optional unique node identifier recorded in status/telemetry when set. |
 | **`FARADAI_WIRE_HOST`** | `127.0.0.1` | Network interface address to bind Ingress listeners (`0.0.0.0` for containers). |
 | **`FARADAI_WIRE_ADMIN_HOST`** | `127.0.0.1` | Network interface address for the Admin Console listener (`admin_host` / `--admin-host` takes higher precedence). |
+| **`FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK`** | `false` | Overrides `security.require_admin_auth_on_loopback`. When `true`, enforces Admin key authentication even on `127.0.0.1` / `localhost` / `::1` and fails fast on startup if no active Admin key exists. |
 | **`FARADAI_WIRE_HOME`** | `~/.faradaiwire` | Data directory for runtime state, DuckDB analytics database, and pinned schemas. |
 | **`FARADAI_WIRE_ALLOW_LOCAL_TARGETS`**| `false` | When set to `true`, permits upstream MCP targets on loopback/private IPs (disables SSRF block). |
 | **`FARADAI_WIRE_ENV`** | `production` | Set to `development` to relax local SSRF checks (use `FARADAI_WIRE_LOG_LEVEL=debug` for verbose logs). |
@@ -43,7 +46,7 @@ Settings are resolved in the following order (highest precedence first):
 | **`FARADAI_WIRE_ADMIN_PUBLIC_URL`** | *(None)* | Optional externally reachable HTTPS Admin Console base URL included in deferred HITL `-32005` `approval_url` responses (must be `http`/`https` without userinfo, query, or fragment). |
 | **`FARADAI_WIRE_CONNECT_TIMEOUT_SEC`** | `660` | Per-POST timeout (seconds) for `faradaiwire connect` bridge requests (defaults to max `guard.hitl_timeout_sec` 600s + 60s buffer). |
 | **`FARADAI_WIRE_GUARDS_DIR`** | `~/.faradaiwire/guards` | Base directory for installed AI Guard model artifacts used by `faradaiwire guard`. |
-| **`FARADAI_WIRE_GUARD_OLLAMA_URL`** / **`FARADAI_WIRE_GUARD_DOCKER_URL`** | *(auto-discovery)* | Override AI Guard discovery endpoints for Ollama (`http://127.0.0.1:11434`) and the FaradAiGuard Docker sidecar (`http://127.0.0.1:8088`). |
+| **`FARADAI_WIRE_GUARD_OLLAMA_URL`** / **`FARADAI_WIRE_GUARD_DOCKER_URL`** | *(auto-discovery)* | Override AI Guard discovery endpoints for Ollama (`http://127.0.0.1:11434` on native hosts; automatically `http://host.docker.internal:11434` inside containers) and the FaradAiGuard Docker sidecar (`http://127.0.0.1:8088`). |
 | **`FARADAI_WIRE_DEFAULT_AGENT`** | *(None)* | Optional fallback Security Profile name when connecting without an explicit URL segment. |
 | **`FARADAI_WIRE_NO_BANNER`** | `false` | Set `true` to suppress the terminal startup banner (also suppressed when `CI=true` / `GITHUB_ACTIONS=true`, and colors disabled when `NO_COLOR` is set). |
 | **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic (`FARADAI_WIRE_PORT` is also honored and takes precedence over `LISTEN_PORT`). |

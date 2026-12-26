@@ -35,7 +35,7 @@ make run
 
 When started, FaradAiWire prints the startup banner and binds its physical listeners:
 ```text
-FaradAiWire v0.1.8
+FaradAiWire v0.1.10
 ├── Ingress Proxy   : http://127.0.0.1:19410 (MCP SSE / Stdio)
 ├── Admin Console   : http://127.0.0.1:19415
 ├── Bootstrap Key   : faw_live_•••• (recover full key & Magic Link: faradaiwire token)
@@ -66,7 +66,7 @@ Expected JSON response:
 ```json
 {
   "status": "healthy",
-  "version": "v0.1.8",
+  "version": "v0.1.10",
   "uptime_sec": 12,
   "allow_stdio": true,
   "filters": {
@@ -158,6 +158,10 @@ Open the Web Console in your browser:
 You can view:
 - **Verdict breakdown:** Allowed, Masked, Audit, Pending, and Blocked counts.
 - **Audit stream:** Tamper-evident log entries recording the exact rule triggered (`sensitive_files`), timestamp, client agent, and target tool.
+- **Underlying log file:** Inspect entries directly in `~/.faradaiwire/logs/faradai_audit.jsonl`:
+  ```bash
+  tail -f ~/.faradaiwire/logs/faradai_audit.jsonl | jq .
+  ```
 
 ---
 
@@ -168,15 +172,12 @@ FaradAiWire requires **no OS notification permissions or terminal prompts** on m
 1. **Inline IDE Elicitation (Tier 1):** Prompts directly inside MCP `2025-06-18` clients that advertise `capabilities.elicitation`.
 2. **Web Console Modal (Tier 2):** Opens the live approval modal when the Admin Console (`http://127.0.0.1:19415/admin/dashboard`) is open in a browser.
 3. **Deferred Approval (Tier 3):** Returns JSON-RPC `-32005` (`PENDING`) with an `approval_id` valid for 5 minutes. Approve it in the Web Console or via `POST /admin/guards/hitl/respond`, then let the agent retry the exact same tool call to consume its single-use grant.
-- **Underlying log file:** Inspect entries directly in `~/.faradaiwire/logs/faradai_audit.jsonl`:
-  ```bash
-  tail -f ~/.faradaiwire/logs/faradai_audit.jsonl | jq .
-  ```
 
 ---
 
 ## Next Steps
 
+- 🐳 **[Docker Deployment](/docs/wire/01-getting-started/docker/):** Run the HTTP/SSE-only containerized gateway with a full feature support matrix.
 - 🤖 **[Configure Your Agent](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, or Windsurf.
 - 🛡️ **[Enable AI Guard](/docs/wire/03-security-filters/prompt-guard/):** Add local Laya MLX Guard, Qwen3Guard, or Granite Guardian inference.
 - ⚙️ **[Customize DLP Rules](/docs/wire/04-configuration/config-yaml/):** Add regex patterns for internal tokens or proprietary database identifiers.

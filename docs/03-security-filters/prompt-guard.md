@@ -30,7 +30,8 @@ graph TD
     Decide -->|"guarded_block, critical tool or default_action=block"| B2["Block -32004"]
     Decide -->|"guarded_hitl"| H
     H -->|"approved"| Allow
-    H -->|"denied / timeout / no dispatcher"| B3["Block -32000"]
+    H -->|"deferred timeout"| D3["Return -32005 (PENDING)"]
+    H -->|"denied / no channel"| B3["Block -32000"]
     L2 -->|"benign"| Allow
 ```
 
@@ -48,7 +49,7 @@ graph TD
    - Human-approved calls pass (Human Supremacy rule). The override is recorded in the audit metadata.
    - Critical tools and models with `default_action: block` are blocked with `-32004`.
    - `guarded_block` blocks with `-32004`.
-   - `guarded_hitl` asks the operator through the dual-channel HITL dispatcher. Approval lets the call through, a denial, timeout or missing dispatcher blocks with `-32000`.
+   - `guarded_hitl` escalates through the **Zero-OS Three-Tier HITL dispatcher** (Tier 1 MCP Elicitation → Tier 2 Web Console `/ws` Modal → Tier 3 Deferred Approval `-32005` `PENDING`). Approval lets the call through, timeout escalates to `-32005` (when Admin is enabled), and denial or missing channel blocks with `-32000`.
 
 `strict_always_hitl` skips the model and always requires human approval before the tool runs.
 
@@ -57,6 +58,10 @@ graph TD
 Responses are scanned only when a tool name is known for the request, so `tools/list` and other static responses are skipped. The same L1 rules run on the result, then the L2 model inspects the output. Any threat is blocked with `-32006`. Responses never go through HITL.
 
 For tools on the fast path, short responses (under 256 characters and not natural-language-like) skip the model.
+
+### Contract Inspection (`tools/list` L2 Gate)
+
+Beyond runtime `tools/call` and response checks, AI Guard supports `InspectionKindContract` evaluations used by the Tool Source Promotion Gate and inline `stdio-proxy` scan-before-pin checks. Long tool definitions are evaluated in delta-cached overlapping chunks (`<= 3.5 KB`) so prompts never silently truncate; when no L2 engine is online, the gate surfaces `L2_SKIPPED_GUARD_OFFLINE` explicitly rather than pretending a semantic scan passed.
 
 ## Order and scope
 
@@ -91,7 +96,7 @@ All values are configurable.
 | :--- | :--- | :--- |
 | `enabled` | `true` in the generated config | Adds the filter to the pipeline. |
 | `discovery.mode` | `auto` | How the inference provider is found. |
-| `discovery.ollama_url` | `http://127.0.0.1:11434` | Ollama endpoint. |
+| `discovery.ollama_url` | `http://127.0.0.1:11434` (auto `http://host.docker.internal:11434` in containers) | Ollama endpoint. |
 | `discovery.docker_url` | `http://127.0.0.1:8088` | Docker sidecar endpoint. |
 | `discovery.custom_url` | empty | Custom OpenAI-compatible endpoint. |
 | `max_payload_length` | `128` | Fast-path calls with arguments longer than this (and above `min_word_count`) are promoted to the model. |
@@ -127,7 +132,8 @@ An agent can set a tool governance mode per tool (`autonomous`, `guarded_block`,
 | :--- | :--- |
 | `-32004` | An L1 block rule matched, or a threat was hard-blocked on the request path. |
 | `-32006` | A threat or L1 block rule matched in a tool response (indirect injection). |
-| `-32000` | Human approval was denied, timed out, or the dispatcher is unavailable. |
+| `-32000` | Human approval was denied, or failed closed with no approval channel available. |
+| `-32005` | Escalated to Tier 3 Deferred Approval (`PENDING`); retry identically after approval to consume the single-use grant. |
 
 ```json
 {
@@ -156,5 +162,5 @@ An agent can set a tool governance mode per tool (`autonomous`, `guarded_block`,
 - **Guard seems inactive.** Run `faradaiwire doctor` and `faradaiwire guard status` to check that a provider was discovered and the engine is running. Without a running engine only L1 applies.
 - **Too many false positives.** Raise the threshold score, add safe tools to `fast_path_tools`, or set the tool to `autonomous` for that agent.
 - **A dangerous tool is not blocked.** Add it to `critical_blocks`, or set `guarded_block` for that tool.
-- **Approval prompts time out.** Increase the HITL timeout (`filters.hitl.timeout_seconds`).
+- **Approval prompts time out.** Increase `guard.hitl_timeout_sec` (`10`–`600`s) in **Settings → Guard** / `PUT /admin/settings` (overrides YAML `filters.hitl.timeout_seconds`).
 - **Start a local engine.** MLX (Apple Silicon): `faradaiwire guard install laya-mlx && faradaiwire guard activate laya-mlx`. Ollama: `ollama pull hf.co/faradailab/guard-qwen3guard`. Docker sidecar (FaradAiGuard): `docker run -d -p 8088:8088 ghcr.io/faradailab/farad-ai-guard:qwen3guard`.

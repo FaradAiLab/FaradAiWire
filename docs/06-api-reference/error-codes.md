@@ -38,7 +38,7 @@ The codes below are the constants defined in `pkg/mcp/protocol.go`. The detail p
 | **`-32004`** | `ErrDLPViolation` | Sensitive data pattern or guard rule blocked the call | [DLP](/docs/wire/03-security-filters/dlp/), [Guard](/docs/wire/03-security-filters/prompt-guard/) |
 | **`-32005`** | `ErrHITLApprovalRequired` | Execution paused pending deferred human approval (`PENDING` verdict); retry identically after approval to consume single-use grant | [HITL](/docs/wire/03-security-filters/hitl/), [DLP](/docs/wire/03-security-filters/dlp/), [Guard](/docs/wire/03-security-filters/prompt-guard/) |
 | **`-32006`** | `ErrIndirectInjection` | Indirect prompt injection detected in a tool response | [Guard](/docs/wire/03-security-filters/prompt-guard/) (response path) |
-| **`-32007`** | `ErrToolSchemaDrift` | Defined for tool schema poisoning. The Schema Validation filter currently logs drift and does not return this code. | Reserved |
+| **`-32007`** | `ErrToolSchemaDrift` | Pinned tool contract mutated or unapproved tool injected (RFC 8785 JCS / toolset baseline violation) | [Schema Validation](/docs/wire/03-security-filters/schema-validation/), Tool Source Revisions |
 | **`-32008`** | `ErrLoopDetected` | Same tool called with identical arguments more than `max_repeat` times inside the window | [Loop Protection](/docs/wire/03-security-filters/loop-protection/) |
 | **`-32009`** | `ErrRateLimitExceeded` | Tool-call token bucket is empty | [Rate Limiting](/docs/wire/03-security-filters/rate-limiting/) |
 | **`-32010`** | `ErrSSRFBlocked` | Outbound upstream target or redirect blocked by SSRF egress policy | Upstream Forwarder / Dialer / Dispatcher |
@@ -66,6 +66,8 @@ FaradAiWire also enforces standard JSON-RPC 2.0 specification errors:
 When developing autonomous LLM agents or prompt scaffolding, guide the model's behavior based on error codes:
 
 - **Upon `-32004` (DLP Blocked):** Prompt the LLM: *"Your previous tool call was blocked because it contained credentials. Strip the secret and retry without exposing sensitive data."*
+- **Upon `-32005` (Deferred Approval Pending):** Surface the `approval_id` (and `approval_url` if provided) to the user and instruct the agent: *"This action requires human approval. Once approved, retry the exact same tool call once."*
+- **Upon `-32007` (Tool Schema Drift):** Halt calls to that tool and alert the operator: *"The tool definition mutated or an unapproved tool appeared against a pinned baseline. Review the revision diff in FaradAiWire before proceeding."*
 - **Upon `-32008` (Loop Detected):** Prompt the LLM: *"You are repeating the same tool call without progress. Change your approach or ask the user for clarification."*
 - **Upon `-32000` (HITL denied or timed out):** Prompt the LLM: *"The human operator refused authorization for this destructive action. Do not attempt to retry this tool."*
 

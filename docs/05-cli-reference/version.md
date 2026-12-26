@@ -20,7 +20,7 @@ faradaiwire version [-h | --help]
 ## Sample Output
 
 ```text
-FaradAiWire Security Gateway v0.1.8
+FaradAiWire Security Gateway v0.1.10
 ```
 
 > [!NOTE]

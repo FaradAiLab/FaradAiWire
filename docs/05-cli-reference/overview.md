@@ -23,6 +23,7 @@ Core Commands:
 
 Security & Policy:
   guard        Manage neural guardrail models (list, status, install, uninstall)
+  mcp          Manage Tool Source revisions and inline stdio-proxy schema baselines
   skill-audit  Scan local directories or remote Git repositories for security threats
   audit        Audit log tooling (audit verify checks DuckDB & JSONL hash chains)
 
@@ -38,6 +39,7 @@ Diagnostics:
 - [`faradaiwire export`](/docs/wire/05-cli-reference/export/)
 - [`faradaiwire token`](/docs/wire/05-cli-reference/token/)
 - [`faradaiwire doctor`](/docs/wire/05-cli-reference/doctor/)
+- [`faradaiwire mcp`](/docs/wire/05-cli-reference/mcp/)
 - [`faradaiwire skill-audit`](/docs/wire/05-cli-reference/audit/)
 - [`faradaiwire audit verify`](/docs/wire/05-cli-reference/audit-verify/)
 - [`faradaiwire guard`](/docs/wire/05-cli-reference/guard/)
@@ -47,7 +49,7 @@ Diagnostics:
 
 ## Configuration Auto-Discovery
 
-Config-aware commands (`run`, `adopt`, `export`, `token`, `doctor`, `audit verify`, `guard`) accept `-config <path>` / `--config <path>` (`connect`, `skill-audit`, and `version` do not take `--config`). When `--config` is explicitly provided, missing files or invalid YAML fail closed with exit code `1` (never falling back to default paths). When omitted, FaradAiWire searches uniformly across config-aware commands:
+Config-aware commands (`run`, `adopt`, `export`, `token`, `doctor`, `audit verify`, `guard`, `mcp approve-baseline`) accept `-config <path>` / `--config <path>` (`connect`, `skill-audit`, `mcp` revision subcommands, and `version` do not take `--config`). When `--config` is explicitly provided, missing files or invalid YAML fail closed with exit code `1` (never falling back to default paths). When omitted, FaradAiWire searches uniformly across config-aware commands:
 1. `$FARADAI_WIRE_HOME/config.yaml` (Defaults to `~/.faradaiwire/config.yaml`)
 2. `./config.yaml` (Current working directory fallback; `connect` ignores CWD `./config.yaml` to prevent IDE workspace hijacking)
 

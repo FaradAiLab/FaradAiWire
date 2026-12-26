@@ -74,7 +74,8 @@ To prevent chronic false positives on source code, SQL docs, and agent manifests
 
 - **Skill Clustering:** Discovers `SKILL.md`, `.aisop/workflow.aisop.json`, `.cursorrules`, `.mdc`, `.claude/commands/*.md`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `mcp.json` / `.mcp.json`, grouping files under their owning `Skill` cluster and routing root out-of-skill files under `_shared`. Single-file scans use the file basename.
 - **3-Context Segmentation & Normalization:** Distinguishes source code, Markdown fenced code blocks, and Markdown prose (reducing prose/table/comment false positives while always scanning prose and comments for `prompt_injection`, `unicode_steganography`, and secrets), joins backslash/call-split multi-line payloads, and applies RFC 3986 URL canonicalization. Inline `# faradaiwire-ignore` comments are never honored.
-- **Bounded Reads & Symlink Containment:** Enforces a **2 MiB per-file limit** (replacing legacy 64 KiB scanner truncation) and resolves symlinks safely (`EvalSymlinks` + `filepath.Rel`). Oversized, unreadable, or root-escaping files populate `unscanned_files[]` and force verdict `INCOMPLETE`.
+- **Bounded Reads, Finding Caps & Symlink Containment:** Enforces a **2 MiB per-file limit** (replacing legacy 64 KiB scanner truncation) and resolves symlinks safely (`EvalSymlinks` + `filepath.Rel`). Oversized, unreadable, or root-escaping files populate `unscanned_files[]` and force verdict `INCOMPLETE`. Findings are capped at **`100` per file** and **`500` per target** (`issues_truncated: true`) across both CLI and HTTP while continuing severity evaluation past the cap: any dropped finding `>= fail_on` forces `FAILED`, and any dropped finding `< fail_on` fails closed to `INCOMPLETE`.
+- **HTTP API & Web Console:** The same engine powers the Admin Console **Skill Audit (`#skill-audit`)** tab and HTTP endpoints (`GET /admin/skill-audit/rules`, `POST /admin/skill-audit`, `POST /admin/skill-audit/archive`) for inline `files[]`, raw `.zip` uploads, and (when `git` is installed) remote URLs. See [Admin REST API — HTTP Skill Security Audit API](/docs/wire/06-api-reference/admin-endpoints/#11-http-skill-security-audit-api).
 - **Isolated Remote Sandbox:** `file://` URLs are rejected cleanly (use a local path instead). `http(s)` targets undergo pre-clone DNS/IP SSRF blocking (`localhost`, RFC1918, link-local, `169.254.169.254`), run `git` with hardened non-interactive/no-hook/no-symlink flags and GitHub `/tree/<ref>/<subdir>` sparse-checkout, abort downloads exceeding **25 MiB** via process-group termination, and delete the ephemeral scratch workspace in `defer`.
 
 ---
@@ -144,6 +145,7 @@ Exit Code: 2
           "manifest": "SKILL.md",
           "verdict": "PASSED",
           "scanned_files_count": 2,
+          "scanned_files": ["SKILL.md", "handler.py"],
           "issues": [],
           "unscanned_files": []
         }

@@ -87,6 +87,7 @@ By design, `faradaiwire export` **never emits raw plaintext secrets** into stdou
 2. **Review warnings before applying:**
    Check stderr (CLI) or the warnings panel (Studio UI) for:
    - `SECURITY_POLICIES_EXCLUDED`: FaradAiWire runtime policies are not portable to native client JSON.
+   - `VERSION_ISOLATION_NOT_ENFORCED_BY_CLIENT`: Exported configs emit the canonical version-pinned package spec or original binary path—never ephemeral `$FARADAI_WIRE_HOME/mcp-store/<id>/versions/<rev>/` paths—so native clients do not enforce FaradAiWire's immutable store isolation.
    - `UNSUPPORTED_TRANSPORT_OMITTED`: Remote SSE/HTTP servers omitted for `claude-desktop` (configure those in Claude Desktop **Settings → Connectors**).
    - `SELECTED_TOOLS_UNSUPPORTED` / `UNCATALOGED_ALLOWLIST_FAIL_OPEN` / `DENYLIST_UPSTREAM_DRIFT`: Per-tool restrictions could not be exported natively or rely on denylists.
 

@@ -9,13 +9,14 @@ All endpoints documented here are hosted on FaradAiWire's **Admin Console Port (
 
 ### Authentication & CSRF Protections
 
-- **Bearer & Session Authentication:** Server-side Admin authentication uses active `role: "Admin"` keys in `keys/api_keys.json` (`faradaiwire token [--rotate]`) exclusively. On non-loopback interfaces, protected `/admin`, `/api`, and `/ws` endpoints require an `Admin` Bearer token or `faw_admin_session` `HttpOnly` cookie (`/admin/dashboard`, `/admin/assets/*`, `/admin/auth/session`, and `/admin/auth/logout` remain reachable for login). Even on loopback, an explicit `Authorization: Bearer` header carrying an `Agent` (or legacy `Developer`) key is rejected with `403 ADMIN_ROLE_REQUIRED`.
-- **Session Lifecycle:**
-  - `POST /admin/auth/session`: Exchanges `{"token":"faw_admin_..."}` for an `HttpOnly`, `SameSite=Strict` `faw_admin_session` cookie (subject to F8 brute-force lockout: `429 TOO_MANY_ATTEMPTS` with `Retry-After` after `login_max_attempts` failures).
+- **Bearer & Session Authentication:** Server-side Admin authentication uses active `role: "Admin"` keys in `keys/api_keys.json` (`faradaiwire token [--rotate]`) exclusively. On non-loopback interfaces—or on loopback when `security.require_admin_auth_on_loopback: true` / `FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK=true` is enabled (fail-fast startup check if no active Admin key exists)—protected `/admin`, `/api`, and `/ws` endpoints require an `Admin` Bearer token or `faw_admin_session` `HttpOnly` cookie (`/admin/dashboard`, `/admin/assets/*`, `/admin/auth/session`, and `/admin/auth/logout` remain reachable for login). Even on unauthenticated loopback, an explicit `Authorization: Bearer` header carrying an `Agent` (or legacy `Developer`) key is rejected with `403 ADMIN_ROLE_REQUIRED`.
+- **Session Lifecycle & Ephemeral Signing Key:**
+  - `POST /admin/auth/session`: Exchanges `{"token":"faw_admin_..."}` for an `HttpOnly`, `SameSite=Lax` `faw_admin_session` cookie (subject to F8 brute-force lockout: `429 TOO_MANY_ATTEMPTS` with `Retry-After` after `login_max_attempts` failures).
+  - Cookies are HMAC-signed using a **32-byte ephemeral CSPRNG key held strictly in process memory** bound to the Admin key record. Offline reads of `keys/api_keys.json` cannot forge session cookies; restarting the daemon invalidates active browser sessions, and `faradaiwire token --rotate` invalidates them immediately without restart.
   - `POST /admin/auth/logout`: Clears the `faw_admin_session` cookie (`200 OK`).
 - **Admin Key Lifecycle:** `GET /admin/api-keys` and `GET /admin/api-keys/{id}` redact `raw_key` on `Admin` keys while returning `prefix`; `POST /admin/api-keys` always mints `role: "Agent"` ingress keys; `DELETE /admin/api-keys` / `DELETE /admin/api-keys/{id}` rejects `Admin` keys with `403 ADMIN_KEY_CLI_ONLY`.
 - **CSRF & Origin Enforcement:** Cross-site browser requests (`Sec-Fetch-Site: cross-site` or disallowed `Origin`) are rejected with `403 Forbidden`. Setting `security.cors_allowed_origins: ["*"]` does not disable Origin validation for CSRF or WebSocket upgrades.
-- **JSON Content-Type:** Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) must use `Content-Type: application/json` (otherwise rejected with `415 Unsupported Media Type`).
+- **Content-Type Validation:** Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) must use `Content-Type: application/json`, except `POST /admin/skill-audit/archive`, which accepts raw `application/zip` (with printable-ASCII `X-Archive-Filename`, allowed in CORS). `multipart/form-data` remains rejected to preserve CSRF defenses; unsupported media types return `415 Unsupported Media Type`.
 
 ---
 
@@ -33,7 +34,7 @@ curl -s http://127.0.0.1:19415/admin/status
 ```json
 {
   "status": "Ready",
-  "version": "v0.1.8",
+  "version": "v0.1.10",
   "gateway_id": "faradaiwire-gw-local-01",
   "transport_mode": "sse",
   "ingress_port": 19410,
@@ -46,6 +47,12 @@ curl -s http://127.0.0.1:19415/admin/status
   "guard_model": "Laya MLX Guard",
   "guard_endpoint": "http://127.0.0.1:11434",
   "guard_latency_ms": 16.4,
+  "guard_discovery": {
+    "mode": "auto",
+    "ollama_url": "http://127.0.0.1:11434",
+    "docker_url": "http://127.0.0.1:8088",
+    "custom_url": ""
+  },
   "active_filters": ["prefill_block", "rate_limiting", "loop_protection", "schema_validation", "dlp", "guard", "hitl"],
   "config": {
     "prefill_block": true,
@@ -193,9 +200,9 @@ Supported optional fields: `enabled`, `mode` (`auto` | `ollama` | `docker` | `cu
 
 ### Model Catalog, Lifecycle & HITL Endpoints
 - `GET /admin/guards/status`: Runtime status, PID, and health of the active AI Guard process.
-- `GET /admin/guards/models` & `GET /admin/guards/models/{id}`: List catalog entries or inspect a single AI Guard model.
+- `GET /admin/guards/models` & `GET /admin/guards/models/{id}`: List catalog entries (object response includes `{"models": [...], "discovery": {...}}` with redacted URLs) or inspect a single AI Guard model.
 - `POST /admin/guards/models/{id}/install`, `GET /admin/guards/models/{id}/progress`, & `DELETE /admin/guards/models/{id}`: Trigger, monitor, or uninstall local model artifacts.
-- `POST /admin/guards/models/{id}/connect`: Verify and bind an external Ollama, Docker, or vLLM AI Guard endpoint.
+- `POST /admin/guards/models/{id}/connect`: Verify and bind an external Ollama, Docker, or vLLM AI Guard endpoint (validates `endpoint_url`; returns `400 INVALID_ENDPOINT_URL` on invalid URLs).
 - `POST /admin/guards/models/{id}/activate`, `POST /admin/guards/models/{id}/deactivate`, & `POST /admin/guards/models/deactivate`: Zero-downtime hot-swap or return to L1-only mode.
 - `POST|PUT /admin/guards/models/{id}/policy`: Configure `default_action` (`hitl` / `block`) and `critical_tools`.
 - `GET /admin/guards/hitl/pending` & `POST /admin/guards/hitl/respond`: Inspect and resolve pending `live` (`call_id`) and `deferred` (`approval_id`) HITL approvals (`404` if missing, `409` if already resolved/expired).
@@ -211,10 +218,14 @@ Authenticated WebSocket channel (never opened while `AuthGateModal` is locked) f
 All routes below are served on the Admin port and follow the same authentication rules as above.
 
 ### `GET /admin/metrics`
-Zero-dependency OpenMetrics / Prometheus text exposition (`text/plain; version=0.0.4`). Series include `faradaiwire_requests_total`, `faradaiwire_filter_duration_seconds`, `faradaiwire_upstream_duration_seconds`, `faradaiwire_guard_duration_seconds`, `faradaiwire_guard_fallback_total`, `faradaiwire_guard_load_shed_total`, `faradaiwire_telemetry_dropped_events_total`, `faradaiwire_http_responses_total`, `faradaiwire_rate_limit_rejections_total`, `faradaiwire_auth_failures_total`, `faradaiwire_active_sessions`, `faradaiwire_correlation_entries`, and `faradaiwire_process_uptime_seconds`.
+Zero-dependency OpenMetrics / Prometheus text exposition (`text/plain; version=0.0.4`). Series include:
+- **Core Pipeline & HTTP:** `faradaiwire_requests_total`, `faradaiwire_filter_duration_seconds`, `faradaiwire_upstream_duration_seconds`, `faradaiwire_guard_duration_seconds`, `faradaiwire_guard_fallback_total`, `faradaiwire_guard_load_shed_total`, `faradaiwire_telemetry_dropped_events_total`, `faradaiwire_http_responses_total`, `faradaiwire_rate_limit_rejections_total`, `faradaiwire_auth_failures_total`, `faradaiwire_active_sessions`, `faradaiwire_correlation_entries`, `faradaiwire_process_uptime_seconds`.
+- **Zero-OS HITL & WebSocket:** `faradaiwire_hitl_decisions_total`, `faradaiwire_elicitation_requests_total`, `faradaiwire_hitl_pending_approvals` (`kind="live"|"deferred"`), `faradaiwire_ws_dropped_frames_total`.
+- **Tool Source Revisions & Contract Gate:** `faradaiwire_revision_operations_total`, `faradaiwire_promotion_gate_duration_seconds`, `faradaiwire_contract_l2_cache_total`, `faradaiwire_schema_drift_blocks_total`, `faradaiwire_cutover_duration_seconds`.
+- **HTTP Skill Security Audit:** `faradaiwire_skill_audit_total`, `faradaiwire_skill_audit_duration_seconds`, `faradaiwire_skill_audit_busy_total`.
 
 ### `GET /admin/readyz`
-Readiness probe. Returns `200` with `"status": "healthy"`, or `503` when `draining` (graceful shutdown) or `degraded` (DuckDB unhealthy or any dropped telemetry events).
+Readiness probe. Returns `200` with `"status": "healthy"`, or `503` when `draining` (graceful shutdown) or `degraded` (DuckDB unhealthy, `approval_store` unhealthy, or any dropped telemetry events).
 
 ```json
 {
@@ -225,7 +236,8 @@ Readiness probe. Returns `200` with `"status": "healthy"`, or `503` when `draini
     "jsonl_writer": {"status": "healthy", "dropped": 0},
     "event_broker": {"status": "healthy", "dropped": 0},
     "dropped_events": {"status": "healthy", "duckdb": 0, "broker": 0, "jsonl": 0, "total": 0},
-    "guard": {"status": "healthy", "guard_latency_ms": 16.4}
+    "guard": {"status": "healthy", "guard_latency_ms": 16.4},
+    "approval_store": {"status": "healthy"}
   }
 }
 ```
@@ -323,3 +335,59 @@ When `client` is `claude-code` and per-tool restrictions exist, `companion_files
   - `GET/POST /admin/policy-packs`, `GET/PUT/DELETE /admin/policy-packs/{id}`
   - `POST /admin/policy-packs/recommend`, `POST /admin/policy-packs/preview`
   - `POST /admin/policies/preview`, `POST /admin/policies/simulate` (tests candidate payloads against active or selected Policy Packs & DLP rules).
+
+---
+
+## 10. Versioned Tool Source Revisions & Promotion Gate
+
+All revision lifecycle mutations execute through the `:19415` Admin API (also wrapped by [`faradaiwire mcp`](/docs/wire/05-cli-reference/mcp/)). Remote HTTP/SSE Tool Sources support Layer A contract revisions in all modes; Layer B local `stdio` staging/discovery fails closed with `400 STDIO_DISABLED` when `allow_stdio=false` (Docker mode).
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /admin/protocols/{id}/revisions` | List all revisions (`active`, `staged`, `archived`, `rejected`, `revoked`, `failed`) for a Tool Source. |
+| `POST /admin/protocols/{id}/revisions/check` | Run an on-demand Zero-Egress update check (`429 FLAPPING_COOLDOWN` on rapid retries). |
+| `POST /admin/protocols/{id}/revisions/stage` | Stage an immutable revision (`pinned_version`, `reason`) without activating it (`409 DIGEST_REVOKED` if denylisted). |
+| `POST /admin/protocols/{id}/revisions/{rev}/authorize-probe` | Authorize a Tier 2 manual probe for an `awaiting_probe_auth` revision. |
+| `GET /admin/protocols/{id}/revisions/{rev}/report` | Fetch unified Phase A (supply-chain) + Phase B (contract/DLP/AI Guard) scan reports. |
+| `GET /admin/protocols/{id}/revisions/{rev}/diff` | Fetch side-by-side `ContractDiff` and Schema Widening alerts. |
+| `POST /admin/protocols/{id}/revisions/{rev}/promote` | Promote a scanned revision to `active` with graceful in-flight call draining and cutover. Optional JSON body: `{"acknowledge_partial_scan": true, "reason": "..."}`. |
+| `POST /admin/protocols/{id}/revisions/{rev}/reject` | Reject and purge a staged revision from disk while preserving DuckDB audit records. |
+| `POST /admin/protocols/{id}/revisions/{rev}/rollback` | Roll back immediately to an archived revision (`404 NO_ROLLBACK_TARGET` if none exists). |
+| `POST /admin/protocols/{id}/revisions/{rev}/revoke` | Permanently revoke a revision (auto-rollback or suspend fail-closed, purge artifact, denylist digest). |
+
+**Notable error responses:** `400 STDIO_DISABLED` (Layer B in Docker), `409 DIGEST_REVOKED`, `409 PROMOTION_BLOCKED`, `428 PARTIAL_SCAN_ACK_REQUIRED` (L2 AI Guard was offline; retry with `acknowledge_partial_scan: true` unless `strict_promotion` is enabled), `429 FLAPPING_COOLDOWN`, `404 NO_ROLLBACK_TARGET`.
+
+---
+
+## 11. HTTP Skill Security Audit API
+
+Exposes `SkillSecurityAudit` v2 purely in Go on the Admin port (`:19415`), powering the Web Console **Skill Audit (`#skill-audit`)** tab and automated CI/CD or simulator callers.
+
+### `GET /admin/skill-audit/rules`
+Returns the active and intentionally excluded static rule catalog plus runtime capabilities:
+```json
+{
+  "capabilities": {
+    "remote_git": true,
+    "encrypted_zip": false
+  }
+}
+```
+In minimal Docker images without `git`, `remote_git` is `false`.
+
+### `POST /admin/skill-audit` (`application/json`)
+Scans either a remote Git repository URL or inline uploaded files (mutually exclusive):
+- **Remote URL:** `{"url": "https://github.com/org/repo/tree/main/skill"}` (`http://` / `https://` only; SSRF-checked; returns `501 REMOTE_AUDIT_UNAVAILABLE` if `git` is absent).
+- **Inline files:** `{"files": [{"path": "SKILL.md", "content": "..."}]}` (limits: **`4 MiB`** JSON wire size, **`100`** files, **`2 MiB`** per file).
+- **Optional fields:** `fail_on` (`info` | `warning` | `high` | `critical`, default `high`), `disabled_rules` (`string[]`), `timeout_seconds` (`1`–`60`, default `30`).
+
+### `POST /admin/skill-audit/archive` (`application/zip`)
+Accepts a raw unencrypted `.zip` **Upload Envelope** stream (never `multipart/form-data`) with an optional printable-ASCII `X-Archive-Filename` header.
+- **Limits:** `10 MiB` compressed upload, `25 MiB` streamed decompressed content, `500` entries, `> 0` regular files, `Store`/`Deflate` compression only.
+- Encrypted outer archives are rejected with **`422 ENCRYPTED_ARCHIVE_UNSUPPORTED`**; nested archives are left unextracted and flagged as `HIGH opaque_archive`.
+
+### Operational Safeguards & Status Codes
+- **Bounded pre-body concurrency gate:** Allows **`4` active scans + `8` waiters (`2s`)** acquired *before* reading the request body; saturation returns **`503 SKILL_AUDIT_BUSY`** with `Retry-After: 2`.
+- **Body deadline:** `15s` read deadline (`408 REQUEST_TIMEOUT`).
+- **Other errors:** `403 SSRF_BLOCKED`, `413 PAYLOAD_TOO_LARGE` / `ARCHIVE_UNCOMPRESSED_LIMIT` / `FILE_TOO_LARGE`, `422 UNSUPPORTED_ARCHIVE_COMPRESSION`, `501 REMOTE_AUDIT_UNAVAILABLE`, `504 AUDIT_TIMEOUT`.
+- **Telemetry:** Every scan records metadata-only entries in `security_audit_logs` (ephemeral temp-dir paths and credentials are scrubbed).

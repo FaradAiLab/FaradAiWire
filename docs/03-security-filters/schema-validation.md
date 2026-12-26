@@ -21,13 +21,14 @@ flowchart TD
         L["tools/list response"] --> N["Normalize inputSchema and SHA-256 hash"]
         N --> BP{"baseline_pinning?"}
         BP -->|"yes, no baseline"| P1["Pin hash, log 'Pinned baseline', queue write"]
-        BP -->|"yes, hash differs"| P2["Log drift, REPLACE baseline, queue write"]
+        BP -->|"yes, hash differs (pinned)"| P2["Reject with -32007, preserve baseline"]
+        BP -->|"yes, hash differs (unpinned)"| P2B["Log drift, refresh baseline, queue write"]
         BP -->|"yes, hash equal"| P3["No write"]
         BP -->|"no"| DC{"dynamic_capture?"}
         DC -->|"yes"| P4["Queue write of schema file"]
         DC -->|"no"| P5["No write"]
         P1 --> C["Update in-memory schema cache"]
-        P2 --> C
+        P2B --> C
         P3 --> C
         P4 --> C
         P5 --> C
@@ -128,7 +129,7 @@ The pipeline records every block as a `BLOCKED` audit event with `filter_name = 
 | Symptom | Likely cause | Action |
 |---|---|---|
 | Log: `No JSON Schema cached for tool, skipping validation` | No `tools/list` has been seen for that tool through the gateway | Have the client call `tools/list` first, or place `<tool>.json` in `schemas_dir` and restart |
-| Valid calls rejected with `-32002` after an upstream upgrade | Cached schema is stale (for example loaded from disk) | Re-run `tools/list`; with `baseline_pinning: true` the baseline is refreshed. Otherwise clear baselines (below) |
+| Valid calls rejected with `-32002` or `-32007` after an upstream upgrade | Cached or pinned schema/toolset baseline differs from the upgraded tool | For pinned Tool Sources, review and promote the new revision via [`faradaiwire mcp`](/docs/wire/05-cli-reference/mcp/) (or Web Console). For inline stdio proxies, run `faradaiwire mcp approve-baseline <target-id>`. For unpinned legacy caches, clear baselines via `POST /admin/schemas/clear` |
 | `JSON Schema validation engine error` | Cached schema is malformed | Inspect `<schemas_dir>/<tool>.json`; delete it and re-list tools |
 | No files appear in `schemas_dir` | `schemas_dir` empty, both flags `false`, directory not writable, or write queue saturated | Check config, permissions and log lines `Failed to write schema file` / `Write-behind buffer saturated` |
 | Filter not active | `enabled: false` or section missing | Set `filters.schema_validation.enabled: true` and reload |
