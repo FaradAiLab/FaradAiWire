@@ -806,3 +806,99 @@ func TestGuardEndpoints_DeactivateNonActiveModel_PreservesActiveRunningModel(t *
 		t.Fatalf("expected laya-mlx to remain active, got %+v", active)
 	}
 }
+
+func TestGuardDiscovery_ExposedAndRedacted(t *testing.T) {
+	t.Setenv("FARADAI_WIRE_GUARD_OLLAMA_URL", "http://host.docker.internal:11434")
+	t.Setenv("FARADAI_WIRE_GUARD_DOCKER_URL", "http://user:secret@faradai-guard:8088")
+
+	server, _, cleanup := setupTestAdminServerWithGuards(t)
+	defer cleanup()
+	handler := server.Handler()
+
+	// 1. GET /admin/guards/models includes discovery with env overrides and redacted credentials
+	req := httptest.NewRequest(http.MethodGet, "/admin/guards/models", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from /admin/guards/models, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var modelsResp struct {
+		Models    []guard.Model     `json:"models"`
+		Discovery map[string]string `json:"discovery"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &modelsResp); err != nil {
+		t.Fatalf("failed to decode /admin/guards/models response: %v", err)
+	}
+	if modelsResp.Discovery["ollama_url"] != "http://host.docker.internal:11434" {
+		t.Fatalf("expected discovery.ollama_url=http://host.docker.internal:11434, got %q", modelsResp.Discovery["ollama_url"])
+	}
+	if modelsResp.Discovery["docker_url"] != "http://user:xxxxx@faradai-guard:8088" {
+		t.Fatalf("expected redacted discovery.docker_url, got %q", modelsResp.Discovery["docker_url"])
+	}
+
+	// 2. GET /admin/status includes guard_discovery
+	statusReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from /admin/status, got %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+
+	var statusResp struct {
+		GuardDiscovery map[string]string `json:"guard_discovery"`
+	}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("failed to decode /admin/status response: %v", err)
+	}
+	if statusResp.GuardDiscovery["ollama_url"] != "http://host.docker.internal:11434" {
+		t.Fatalf("expected guard_discovery.ollama_url=http://host.docker.internal:11434, got %q", statusResp.GuardDiscovery["ollama_url"])
+	}
+	if statusResp.GuardDiscovery["docker_url"] != "http://user:xxxxx@faradai-guard:8088" {
+		t.Fatalf("expected redacted guard_discovery.docker_url, got %q", statusResp.GuardDiscovery["docker_url"])
+	}
+}
+
+func TestGuardEndpoints_ConnectModel_ValidationAndOllamaSuccess(t *testing.T) {
+	server, cat, cleanup := setupTestAdminServerWithGuards(t)
+	defer cleanup()
+	handler := server.Handler()
+
+	// 1. Metadata IP is rejected with 400 INVALID_ENDPOINT_URL
+	req := httptest.NewRequest(http.MethodPost, "/admin/guards/models/qwen3guard/connect", strings.NewReader(`{"runtime_type":"ollama","endpoint_url":"http://169.254.169.254"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for metadata IP, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "INVALID_ENDPOINT_URL") {
+		t.Fatalf("expected INVALID_ENDPOINT_URL error code, got %s", rec.Body.String())
+	}
+
+	// 2. Valid mock Ollama server succeeds with 200 OK
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"hf.co/faradailab/guard-qwen3guard:latest"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockOllama.Close()
+
+	body := `{"runtime_type":"ollama","endpoint_url":"` + mockOllama.URL + `","context_window":2048}`
+	req = httptest.NewRequest(http.MethodPost, "/admin/guards/models/qwen3guard/connect", strings.NewReader(body))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for valid mock Ollama endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	active, err := cat.GetActive(context.Background())
+	if err != nil {
+		t.Fatalf("failed to query active model: %v", err)
+	}
+	if active == nil || active.ID != "qwen3guard" || active.EndpointURL != mockOllama.URL {
+		t.Fatalf("expected active qwen3guard with endpoint %s, got %+v", mockOllama.URL, active)
+	}
+}

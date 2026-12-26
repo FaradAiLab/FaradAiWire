@@ -10,6 +10,7 @@ import {
   AuditQuerySummary,
   HITLApprovalRequest,
   GuardModel,
+  GuardDiscoveryConfig,
   GuardProcessStatus,
   GuardInstallProgress,
   GuardThreatAction,
@@ -531,7 +532,8 @@ export const api = {
     request<{ pending: HITLApprovalRequest[] }>('/admin/guards/hitl/pending', { signal }),
 
   // Security Guards & Zero-Downtime Hot-Swap
-  getGuardModels: (signal?: AbortSignal) => request<{ models: GuardModel[] }>('/admin/guards/models', { signal }),
+  getGuardModels: (signal?: AbortSignal) =>
+    request<{ models: GuardModel[]; discovery?: GuardDiscoveryConfig }>('/admin/guards/models', { signal }),
   getGuardModel: (id: string, signal?: AbortSignal) => request<GuardModel>(`/admin/guards/models/${id}`, { signal }),
   installGuardModel: (id: string) =>
     request<{ status: string; model_id: string; message: string }>(`/admin/guards/models/${id}/install`, {

@@ -11,9 +11,11 @@ import {
   Globe,
 } from 'lucide-react'
 import { api } from '../api'
+import { GuardDiscoveryConfig } from '../types'
 
 interface GuardConnectionModalProps {
   isOpen: boolean
+  discovery?: GuardDiscoveryConfig | null
   onClose: () => void
   onSuccess: (msg: string) => void
 }
@@ -31,6 +33,7 @@ interface ProbeResultState {
 
 export const GuardConnectionModal: React.FC<GuardConnectionModalProps> = ({
   isOpen,
+  discovery,
   onClose,
   onSuccess,
 }) => {
@@ -43,6 +46,17 @@ export const GuardConnectionModal: React.FC<GuardConnectionModalProps> = ({
   const [isSaving, setIsSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const nextMode = discovery?.mode
+    setMode(
+      nextMode === 'ollama' || nextMode === 'docker' || nextMode === 'custom' ? nextMode : 'auto'
+    )
+    setOllamaURL(discovery?.ollama_url?.trim() || 'http://127.0.0.1:11434')
+    setDockerURL(discovery?.docker_url?.trim() || 'http://127.0.0.1:8088')
+    setCustomURL(discovery?.custom_url?.trim() || '')
+  }, [isOpen, discovery])
 
   useEffect(() => {
     if (!isOpen) return

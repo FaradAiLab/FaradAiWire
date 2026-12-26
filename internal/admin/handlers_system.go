@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -32,6 +33,15 @@ type HostResources struct {
 // defaultCgroupBasePath defines the canonical Linux cgroup filesystem mount point.
 var defaultCgroupBasePath = "/sys/fs/cgroup"
 
+const maxOllamaPSResponseBytes = 256 * 1024
+
+var ollamaRSSHTTPClient = &http.Client{
+	Timeout: 300 * time.Millisecond,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // handleHostResources serves real-time host hardware metrics for the Web Console KV Profiler and Host Telemetry Bar.
 // Endpoint: GET /admin/host/resources
 func (a *AdminServer) handleHostResources(w http.ResponseWriter, r *http.Request) {
@@ -40,16 +50,21 @@ func (a *AdminServer) handleHostResources(w http.ResponseWriter, r *http.Request
 		activeModel, _ = cat.GetActive(r.Context())
 	}
 
-	res := collectHostResources(defaultCgroupBasePath, activeModel)
+	_, ollamaURL, _, _ := a.effectiveGuardDiscovery()
+	res := collectHostResourcesWithOllamaURL(defaultCgroupBasePath, activeModel, ollamaURL)
 	writeJSON(w, http.StatusOK, res)
 }
 
 // collectHostResources samples cgroup/OS memory, swap, CPU load, and AI Guard engine RSS.
 func collectHostResources(cgroupRoot string, activeModel *guard.Model) HostResources {
+	return collectHostResourcesWithOllamaURL(cgroupRoot, activeModel, "")
+}
+
+func collectHostResourcesWithOllamaURL(cgroupRoot string, activeModel *guard.Model, ollamaBaseURL string) HostResources {
 	total, avail, used, isCgroup := resolveMemory(cgroupRoot)
 	swapTotal, swapUsed := resolveSwap()
 	cpuPct := resolveCPU()
-	ollamaRSS := resolveOllamaRSS(activeModel)
+	ollamaRSS := resolveOllamaRSSWithURL(activeModel, ollamaBaseURL)
 
 	return HostResources{
 		TotalBytes:     total,
@@ -231,33 +246,49 @@ func resolveCPU() float64 {
 // resolveOllamaRSS queries Ollama /api/ps to inspect active runner RSS memory,
 // falling back to active model catalog RAM requirement if unreachable.
 func resolveOllamaRSS(activeModel *guard.Model) uint64 {
-	client := &http.Client{Timeout: 300 * time.Millisecond}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
+	return resolveOllamaRSSWithURL(activeModel, "")
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:11434/api/ps", nil)
-	if err == nil {
-		resp, err := client.Do(req)
+func resolveOllamaRSSWithURL(activeModel *guard.Model, ollamaBaseURL string) uint64 {
+	baseURL := "http://127.0.0.1:11434"
+	if activeModel != nil && activeModel.RuntimeType == "ollama" && strings.TrimSpace(activeModel.EndpointURL) != "" {
+		baseURL = activeModel.EndpointURL
+	} else if strings.TrimSpace(ollamaBaseURL) != "" {
+		baseURL = ollamaBaseURL
+	}
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+
+	if validateGuardURL(baseURL) == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/ps", nil)
 		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var psResp struct {
-					Models []struct {
-						Size     uint64 `json:"size"`
-						SizeVRAM uint64 `json:"size_vram"`
-					} `json:"models"`
-				}
-				if err := json.NewDecoder(resp.Body).Decode(&psResp); err == nil && len(psResp.Models) > 0 {
-					totalRSS := uint64(0)
-					for _, m := range psResp.Models {
-						if m.Size > 0 {
-							totalRSS += m.Size
-						} else if m.SizeVRAM > 0 {
-							totalRSS += m.SizeVRAM
-						}
+			resp, err := ollamaRSSHTTPClient.Do(req)
+			if err == nil {
+				defer func() {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+				}()
+				if resp.StatusCode == http.StatusOK {
+					var psResp struct {
+						Models []struct {
+							Size     uint64 `json:"size"`
+							SizeVRAM uint64 `json:"size_vram"`
+						} `json:"models"`
 					}
-					if totalRSS > 0 {
-						return totalRSS
+					if err := json.NewDecoder(io.LimitReader(resp.Body, maxOllamaPSResponseBytes)).Decode(&psResp); err == nil && len(psResp.Models) > 0 {
+						totalRSS := uint64(0)
+						for _, m := range psResp.Models {
+							if m.Size > 0 {
+								totalRSS += m.Size
+							} else if m.SizeVRAM > 0 {
+								totalRSS += m.SizeVRAM
+							}
+						}
+						if totalRSS > 0 {
+							return totalRSS
+						}
 					}
 				}
 			}

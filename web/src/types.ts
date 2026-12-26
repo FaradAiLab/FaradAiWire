@@ -1,3 +1,10 @@
+export interface GuardDiscoveryConfig {
+  mode?: 'auto' | 'ollama' | 'docker' | 'custom' | string
+  ollama_url?: string
+  docker_url?: string
+  custom_url?: string
+}
+
 export interface GatewayStatus {
   version?: string
   status: string
@@ -14,6 +21,7 @@ export interface GatewayStatus {
     model?: string
     active?: boolean
   }
+  guard_discovery?: GuardDiscoveryConfig
   guard_model?: string
   guard_endpoint?: string
   guard_latency_ms?: number

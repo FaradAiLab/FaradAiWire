@@ -85,7 +85,10 @@ func (a *AdminServer) handleListGuardModels(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, models)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"models": models})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"models":    models,
+		"discovery": a.guardDiscoveryPayload(),
+	})
 }
 
 // handleGetGuardModel retrieves a single guard model specification (GET /admin/guards/models/{id}).

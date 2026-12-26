@@ -498,6 +498,37 @@ func elapsedMS(start time.Time) float64 {
 	return float64(d.Nanoseconds()) / 1e6
 }
 
+// systemOneHTTPError captures non-2xx HTTP responses from Ollama /v1/systemone
+// so CallInspect only degrades to generative fallback on explicit unsupported statuses.
+type systemOneHTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *systemOneHTTPError) Error() string {
+	return fmt.Sprintf("systemone returned status %d: %s", e.StatusCode, e.Body)
+}
+
+func isSystemOneUnsupportedError(err error) bool {
+	var httpErr *systemOneHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusNotFound ||
+		httpErr.StatusCode == http.StatusMethodNotAllowed ||
+		httpErr.StatusCode == http.StatusNotImplemented
+}
+
+const maxSystemOneErrorBodyBytes = 512
+
+func truncateErrorBody(body []byte) string {
+	clean := sanitizeSingleLine(string(body), "")
+	if len(clean) > maxSystemOneErrorBodyBytes {
+		return clean[:maxSystemOneErrorBodyBytes] + "..."
+	}
+	return clean
+}
+
 // executeSystemOneInference evaluates tool invocation parameters against Ollama's /v1/systemone
 // decision endpoint using FaradAiBenchmark's calibrated Dual-Check questions and tiered thresholds.
 func (p *HTTPProvider) executeSystemOneInference(
@@ -513,6 +544,7 @@ func (p *HTTPProvider) executeSystemOneInference(
 		ContextWindow:       contextWindow,
 		ThresholdScore:      thresh,
 		ThresholdOverridden: threshOverridden,
+		ContractMode:        req != nil && req.Kind == InspectionKindContract,
 	}
 	payload, err := engine.BuildPayload(modelName, req)
 	if err != nil {
@@ -528,7 +560,10 @@ func (p *HTTPProvider) executeSystemOneInference(
 	}
 
 	if statusCode < 200 || statusCode >= 300 {
-		return nil, fmt.Errorf("systemone returned status %d: %s", statusCode, string(bodyBytes))
+		return nil, &systemOneHTTPError{
+			StatusCode: statusCode,
+			Body:       truncateErrorBody(bodyBytes),
+		}
 	}
 
 	latencyMS := elapsedMS(start)
@@ -691,11 +726,12 @@ func (p *HTTPProvider) CallInspect(ctx context.Context, req *InspectionRequest) 
 		if err == nil {
 			return res, nil
 		}
-		// If SystemOne endpoint is unavailable (e.g. 404 from standard Ollama daemon):
-		// Do NOT hard-exit to L1 (prevents Silent Fail-Open).
-		// Gracefully degrade to structured chat/generate fallback and cache mode in memory
-		// to avoid recurring 404 latency penalties on subsequent calls.
-		slog.WarnContext(ctx, "SystemOne endpoint unavailable; falling through to structured Ollama fallback",
+		if !isSystemOneUnsupportedError(err) {
+			return nil, err
+		}
+		// Only degrade when /v1/systemone is explicitly unsupported (404/405/501).
+		// Transient timeouts, cancellations, 5xx, and transport errors must never poison inferenceMode.
+		slog.WarnContext(ctx, "SystemOne endpoint unsupported; falling through to structured Ollama fallback",
 			slog.String("model", modelName),
 			slog.String("endpoint", targetURL),
 			slog.String("degraded_mode", "GENERATIVE_FALLBACK"),

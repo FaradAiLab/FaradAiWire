@@ -56,7 +56,7 @@ func parseModelsFromJSON(data []byte) []string {
 	return results
 }
 
-// ProbeAndVerify probes an external inference endpoint, tests reachability within 400ms SLA,
+// ProbeAndVerify probes an external inference endpoint, tests reachability within 2s SLA,
 // and queries available models to verify whether the target guard model is loaded.
 func ProbeAndVerify(ctx context.Context, targetURL string, runtimeType string, expectedModel string, customClient ...*http.Client) (*ProbeResult, error) {
 	start := time.Now()
@@ -75,11 +75,14 @@ func ProbeAndVerify(ctx context.Context, targetURL string, runtimeType string, e
 		client = customClient[0]
 	} else {
 		client = &http.Client{
-			Timeout: 400 * time.Millisecond,
+			Timeout: 2 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
 	// Determine probe endpoints based on runtimeType

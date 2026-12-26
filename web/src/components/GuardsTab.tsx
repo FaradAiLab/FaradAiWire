@@ -12,7 +12,7 @@ import {
   X,
   Plus,
 } from 'lucide-react'
-import { GuardModel, GuardProcessStatus, GuardThreatAction } from '../types'
+import { GuardModel, GuardDiscoveryConfig, GuardProcessStatus, GuardThreatAction } from '../types'
 import { getAdminConsoleHost } from '../constants'
 import { api } from '../api'
 import { HostTelemetryBar } from './HostTelemetryBar'
@@ -285,6 +285,7 @@ const ActionPolicyModal: React.FC<ActionPolicyModalProps> = ({ model, onClose, o
 // -----------------------------------------------------------------------------
 interface ModelCardProps {
   model: GuardModel
+  discovery?: GuardDiscoveryConfig | null
   isBusy: boolean
   onOpenConnect: (model: GuardModel) => void
   onDeactivate: (modelId: string) => void
@@ -292,8 +293,12 @@ interface ModelCardProps {
 }
 
 const ModelCard = memo<ModelCardProps>(
-  ({ model, isBusy, onOpenConnect, onDeactivate, onConfigurePolicy }) => {
+  ({ model, discovery, isBusy, onOpenConnect, onDeactivate, onConfigurePolicy }) => {
     const isActive = model.is_active
+    const fallbackEndpoint =
+      model.runtime_type === 'docker'
+        ? discovery?.docker_url?.trim() || 'http://127.0.0.1:8088'
+        : discovery?.ollama_url?.trim() || 'http://127.0.0.1:11434'
 
     // Formatted accuracy and FP rates
     const accuracyPct = (model.benchmark_accuracy * 100).toFixed(1)
@@ -385,7 +390,7 @@ const ModelCard = memo<ModelCardProps>(
             <>
               <div className="flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-xs font-mono font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 min-w-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
-                <span className="truncate">Connected: {model.endpoint_url || '127.0.0.1:11434'}</span>
+                <span className="truncate">Connected: {model.endpoint_url || fallbackEndpoint}</span>
               </div>
               <button
                 type="button"
@@ -442,6 +447,7 @@ ModelCard.displayName = 'ModelCard'
 // -----------------------------------------------------------------------------
 export const GuardsTab: React.FC = () => {
   const [models, setModels] = useState<GuardModel[]>([])
+  const [guardDiscovery, setGuardDiscovery] = useState<GuardDiscoveryConfig | null>(null)
   const [guardStatus, setGuardStatus] = useState<GuardProcessStatus | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [isActionPending, setIsActionPending] = useState(false)
@@ -462,10 +468,11 @@ export const GuardsTab: React.FC = () => {
   const loadData = useCallback(async (signal?: AbortSignal) => {
     try {
       const [modelsRes, statusRes] = await Promise.all([
-        api.getGuardModels(signal).catch(() => ({ models: [] })),
+        api.getGuardModels(signal).catch(() => ({ models: [], discovery: undefined })),
         api.getGuardStatus(signal).catch(() => null),
       ])
       setModels(modelsRes.models || [])
+      setGuardDiscovery(modelsRes.discovery || null)
       setGuardStatus(statusRes)
       setActionError(null)
     } catch (err: unknown) {
@@ -658,7 +665,10 @@ export const GuardsTab: React.FC = () => {
                       {activeModel.runtime_type === 'ollama' ? 'Ollama Local' : 'Docker Sidecar'}
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-mono text-muted bg-canvas border border-subtle">
-                      {activeModel.endpoint_url || 'http://127.0.0.1:11434'}
+                      {activeModel.endpoint_url ||
+                        (activeModel.runtime_type === 'docker'
+                          ? guardDiscovery?.docker_url?.trim() || 'http://127.0.0.1:8088'
+                          : guardDiscovery?.ollama_url?.trim() || 'http://127.0.0.1:11434')}
                     </span>
                   </>
                 ) : (
@@ -811,6 +821,7 @@ export const GuardsTab: React.FC = () => {
               <ModelCard
                 key={model.id}
                 model={model}
+                discovery={guardDiscovery}
                 isBusy={isActionPending}
                 onOpenConnect={(m) => setConnectTargetModel(m)}
                 onDeactivate={handleDeactivate}
@@ -836,6 +847,7 @@ export const GuardsTab: React.FC = () => {
       {connectTargetModel && (
         <ModelConnectModal
           model={connectTargetModel}
+          discovery={guardDiscovery}
           isBusy={isActionPending}
           onClose={() => setConnectTargetModel(null)}
           onConnect={handleConnect}

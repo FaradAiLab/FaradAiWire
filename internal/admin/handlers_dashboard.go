@@ -35,6 +35,28 @@ func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	web.Handler().ServeHTTP(w, r)
 }
 
+func (a *AdminServer) effectiveGuardDiscovery() (mode, ollamaURL, dockerURL, customURL string) {
+	var d config.DiscoveryConfig
+	if cfg := a.Config(); cfg != nil {
+		d = cfg.Filters.Guard.Discovery
+	}
+	mode = strings.TrimSpace(d.Mode)
+	if mode == "" {
+		mode = "auto"
+	}
+	return mode, d.GetEffectiveOllamaURL(), d.GetEffectiveDockerURL(), strings.TrimSpace(d.CustomURL)
+}
+
+func (a *AdminServer) guardDiscoveryPayload() map[string]interface{} {
+	mode, ollamaURL, dockerURL, customURL := a.effectiveGuardDiscovery()
+	return map[string]interface{}{
+		"mode":       mode,
+		"ollama_url": redactURLCredentials(ollamaURL),
+		"docker_url": redactURLCredentials(dockerURL),
+		"custom_url": redactURLCredentials(customURL),
+	}
+}
+
 func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := a.Config()
 	mgr := a.guardManager
@@ -142,7 +164,8 @@ func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"model":      guardModel,
 			"active":     guardStatus == "active",
 		},
-		"config": configResp,
+		"guard_discovery": a.guardDiscoveryPayload(),
+		"config":          configResp,
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -231,11 +254,7 @@ func (a *AdminServer) handleGuardProbe(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 400*time.Millisecond)
 	defer cancel()
 
-	var dockerURL, ollamaURL string
-	if cfg := a.Config(); cfg != nil {
-		dockerURL = cfg.Filters.Guard.Discovery.GetEffectiveDockerURL()
-		ollamaURL = cfg.Filters.Guard.Discovery.GetEffectiveOllamaURL()
-	}
+	_, ollamaURL, dockerURL, _ := a.effectiveGuardDiscovery()
 	probeRes := guardprobe.ProbeWithDiscovery(ctx, customURL, dockerURL, ollamaURL)
 	probeRes.ConfiguredURL = redactURLCredentials(probeRes.ConfiguredURL)
 

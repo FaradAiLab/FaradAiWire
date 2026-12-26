@@ -586,6 +586,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({ status, onRefresh }) =
 
       <GuardConnectionModal
         isOpen={isGuardModalOpen}
+        discovery={status?.guard_discovery}
         onClose={() => setIsGuardModalOpen(false)}
         onSuccess={(msg) => {
           setActionMessage({ type: 'success', text: msg })

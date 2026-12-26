@@ -149,3 +149,59 @@ func TestHostResources_OllamaRSS_Fallback(t *testing.T) {
 		t.Errorf("expected non-zero RSS from either live Ollama or active model fallback")
 	}
 }
+
+func TestHostResources_UsesConfiguredOllamaURL(t *testing.T) {
+	const expectedSize uint64 = 123456789
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ps" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"size":123456789}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockOllama.Close()
+
+	t.Setenv("FARADAI_WIRE_GUARD_OLLAMA_URL", mockOllama.URL)
+
+	server := NewAdminServer(AdminDependencies{})
+	handler := server.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/host/resources", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200 OK, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	var res HostResources
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("failed to decode response JSON: %v", err)
+	}
+	if res.OllamaRSSBytes != expectedSize {
+		t.Errorf("expected OllamaRSSBytes=%d from configured Ollama URL, got %d", expectedSize, res.OllamaRSSBytes)
+	}
+}
+
+func TestResolveOllamaRSS_DoesNotFollowRedirects(t *testing.T) {
+	var redirectTargetHit bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"size":999999}]}`))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/ps", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	if rss := resolveOllamaRSSWithURL(nil, redirector.URL); rss != 0 {
+		t.Errorf("expected 0 RSS when endpoint redirects, got %d", rss)
+	}
+	if redirectTargetHit {
+		t.Fatal("resolveOllamaRSSWithURL must NOT follow HTTP redirects")
+	}
+}

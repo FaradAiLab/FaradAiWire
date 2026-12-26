@@ -223,6 +223,10 @@ func (a *AdminServer) handleGuardConnect(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "MISSING_ENDPOINT_URL", "endpoint_url is required")
 		return
 	}
+	if err := validateGuardURL(reqPayload.EndpointURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ENDPOINT_URL", "Invalid endpoint_url: "+err.Error())
+		return
+	}
 
 	reqPayload.RuntimeType = cmp.Or(reqPayload.RuntimeType, "docker")
 	if reqPayload.ContextWindow <= 0 {

@@ -11,11 +11,12 @@ import {
   Sliders,
   CheckCircle2,
 } from 'lucide-react'
-import { GuardModel } from '../types'
+import { GuardModel, GuardDiscoveryConfig } from '../types'
 import { calculateKVCacheMB } from './HostTelemetryBar'
 
 interface ModelConnectModalProps {
   model: GuardModel
+  discovery?: GuardDiscoveryConfig | null
   isBusy: boolean
   onClose: () => void
   onConnect: (
@@ -30,25 +31,24 @@ interface ModelConnectModalProps {
 
 export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
   model,
+  discovery,
   isBusy,
   onClose,
   onConnect,
 }) => {
-  const [runtimeType, setRuntimeType] = useState<'docker' | 'ollama'>(
-    model.runtime_type || 'ollama'
-  )
+  const initialRuntimeType: 'docker' | 'ollama' = model.runtime_type || 'ollama'
 
-  const initialPort = useMemo(() => {
-    if (model.endpoint_url) {
-      try {
-        const u = new URL(model.endpoint_url)
-        if (u.port) return u.port
-      } catch {}
+  const getDefaultEndpoint = (type: 'docker' | 'ollama'): string => {
+    if (type === 'docker') {
+      return discovery?.docker_url?.trim() || 'http://127.0.0.1:8088'
     }
-    return runtimeType === 'docker' ? '8088' : '11434'
-  }, [model.endpoint_url, runtimeType])
+    return discovery?.ollama_url?.trim() || 'http://127.0.0.1:11434'
+  }
 
-  const [port, setPort] = useState<string>(initialPort)
+  const [runtimeType, setRuntimeType] = useState<'docker' | 'ollama'>(initialRuntimeType)
+  const [endpointURL, setEndpointURL] = useState<string>(
+    model.endpoint_url?.trim() || getDefaultEndpoint(initialRuntimeType)
+  )
   const [contextWindow, setContextWindow] = useState<number>(model.context_window || 2048)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -66,20 +66,29 @@ export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
 
   const handleSwitchRuntime = (type: 'docker' | 'ollama') => {
     setRuntimeType(type)
-    setPort(type === 'docker' ? '8088' : '11434')
+    setEndpointURL(getDefaultEndpoint(type))
+    setError(null)
   }
 
-  const cleanPort = port.trim() || (runtimeType === 'docker' ? '8088' : '11434')
-  const endpointURL = `http://127.0.0.1:${cleanPort}`
+  const normalizedEndpoint =
+    endpointURL.trim().replace(/\/+$/, '') || getDefaultEndpoint(runtimeType)
+
+  const dockerHostPort = useMemo(() => {
+    try {
+      const u = new URL(normalizedEndpoint)
+      if (u.port) return u.port
+    } catch {}
+    return '8088'
+  }, [normalizedEndpoint])
 
   const runCommand = useMemo(() => {
     if (runtimeType === 'docker') {
       const img = model.docker_image || `ghcr.io/faradailab/farad-ai-guard:${model.id}`
-      return `docker run -d --name faradai-guard -p ${cleanPort}:8088 ${img}`
+      return `docker run -d --name faradai-guard -p ${dockerHostPort}:8088 ${img}`
     }
     const ollamaSrc = model.ollama_source || `hf.co/faradailab/guard-${model.id}`
     return `ollama run ${ollamaSrc}`
-  }, [runtimeType, cleanPort, model.docker_image, model.ollama_source, model.id])
+  }, [runtimeType, dockerHostPort, model.docker_image, model.ollama_source, model.id])
 
   const handleCopy = async () => {
     try {
@@ -101,9 +110,19 @@ export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
     e.preventDefault()
     setError(null)
     try {
+      const parsed = new URL(normalizedEndpoint)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        setError('Endpoint URL must start with http:// or https://')
+        return
+      }
+    } catch {
+      setError('Please enter a valid Endpoint URL (e.g. http://host.docker.internal:11434)')
+      return
+    }
+    try {
       await onConnect(model.id, {
         runtime_type: runtimeType,
-        endpoint_url: endpointURL,
+        endpoint_url: normalizedEndpoint,
         context_window: contextWindow,
       })
       onClose()
@@ -148,14 +167,14 @@ export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Runtime Selection & Port Input */}
+          {/* Runtime Selection & Endpoint URL Input */}
           <div className="space-y-2">
             <label className="text-xs font-semibold text-primary uppercase tracking-wider font-mono">
-              Inference Runtime & Port
+              Inference Runtime & Endpoint URL
             </label>
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-canvas/60 border border-subtle rounded-xl p-3">
+            <div className="flex flex-col gap-3 bg-canvas/60 border border-subtle rounded-xl p-3">
               {/* Segmented Runtime Switcher */}
-              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-surface border border-subtle">
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-surface border border-subtle self-start">
                 <button
                   type="button"
                   onClick={() => handleSwitchRuntime('ollama')}
@@ -182,17 +201,18 @@ export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
                 </button>
               </div>
 
-              {/* Port Input */}
-              <div className="flex items-center gap-2 text-xs font-mono">
-                <span className="text-muted">Port:</span>
+              {/* Endpoint URL Input */}
+              <div className="flex flex-col gap-1 text-xs font-mono">
+                <label htmlFor={`modal-endpoint-${model.id}`} className="text-muted text-[11px]">
+                  Endpoint URL
+                </label>
                 <input
-                  type="number"
-                  min="1"
-                  max="65535"
-                  value={port}
-                  onChange={(e) => setPort(e.target.value)}
-                  className="w-24 px-2.5 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-primary font-mono text-center focus:outline-none focus:border-accent"
-                  placeholder={runtimeType === 'docker' ? '8088' : '11434'}
+                  id={`modal-endpoint-${model.id}`}
+                  type="text"
+                  value={endpointURL}
+                  onChange={(e) => setEndpointURL(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-primary font-mono focus:outline-none focus:border-accent"
+                  placeholder={getDefaultEndpoint(runtimeType)}
                 />
               </div>
             </div>
@@ -277,7 +297,7 @@ export const ModelConnectModal: React.FC<ModelConnectModalProps> = ({
           <div className="p-2.5 rounded-xl bg-canvas border border-subtle text-xs text-muted flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <p className="leading-relaxed">
-              Pre-flight requirement: Ensure the model is running on <code className="text-primary font-mono">{endpointURL}</code> before activating. FaradAiWire probes the endpoint for model identity and latency before routing in-flight traffic.
+              Pre-flight requirement: Ensure the model is running on <code className="text-primary font-mono">{normalizedEndpoint}</code> before activating. FaradAiWire probes the endpoint for model identity and latency before routing in-flight traffic.
             </p>
           </div>
 

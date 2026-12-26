@@ -21,6 +21,9 @@ func TestWebHandler_ServesSPA(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "<div id=\"root\"></div>") {
 		t.Errorf("expected root div in body, got: %s", rec.Body.String())
 	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("expected Cache-Control on / to contain no-store, got %q", cc)
+	}
 
 	// 2. "/admin/dashboard"
 	rec = httptest.NewRecorder()
@@ -32,6 +35,9 @@ func TestWebHandler_ServesSPA(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "FaradAiWire") {
 		t.Errorf("expected FaradAiWire in title/body, got: %s", rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("expected Cache-Control on /admin/dashboard to contain no-store, got %q", cc)
 	}
 
 	// 3. Client route fallback "/overview"

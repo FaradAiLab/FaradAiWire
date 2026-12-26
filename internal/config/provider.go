@@ -519,7 +519,7 @@ filters:
     enabled: true
     discovery:
       mode: "auto"
-      ollama_url: "http://127.0.0.1:11434"
+      ollama_url: "` + DefaultOllamaURL() + `"
       docker_url: "http://127.0.0.1:8088"
       custom_url: ""
   hitl:
@@ -570,9 +570,9 @@ audit_log:
 
 // SecurityConfig defines top-level security parameters for FaradAiWire.
 type SecurityConfig struct {
-	CORSAllowedOrigins []string             `yaml:"cors_allowed_origins"`
-	SSRFProtection     SSRFProtectionConfig `yaml:"ssrf_protection"`
-	APIKeysPath        string               `yaml:"api_keys_path"`
+	CORSAllowedOrigins         []string             `yaml:"cors_allowed_origins"`
+	SSRFProtection             SSRFProtectionConfig `yaml:"ssrf_protection"`
+	APIKeysPath                string               `yaml:"api_keys_path"`
 	RateLimiting               HTTPRateLimitConfig  `yaml:"rate_limiting"`
 	StrictStdioPinning         bool                 `yaml:"strict_stdio_pinning"`
 	RequireAdminAuthOnLoopback *bool                `yaml:"require_admin_auth_on_loopback,omitempty" json:"require_admin_auth_on_loopback,omitempty"`
@@ -708,8 +708,29 @@ type DiscoveryConfig struct {
 	CustomURL string `yaml:"custom_url" json:"custom_url"`
 }
 
+var isRunningInContainer = sync.OnceValue(detectContainerRuntime)
+
+func detectContainerRuntime() bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	return false
+}
+
+// DefaultOllamaURL returns the default Ollama endpoint URL for the current runtime environment:
+// "http://host.docker.internal:11434" inside containers and "http://127.0.0.1:11434" on native hosts.
+func DefaultOllamaURL() string {
+	if isRunningInContainer() {
+		return "http://host.docker.internal:11434"
+	}
+	return "http://127.0.0.1:11434"
+}
+
 // GetEffectiveOllamaURL resolves the Ollama endpoint with environment precedence:
-// FARADAI_WIRE_GUARD_OLLAMA_URL > OllamaURL > http://127.0.0.1:11434.
+// FARADAI_WIRE_GUARD_OLLAMA_URL > OllamaURL > DefaultOllamaURL().
 func (d DiscoveryConfig) GetEffectiveOllamaURL() string {
 	if v := strings.TrimSpace(os.Getenv("FARADAI_WIRE_GUARD_OLLAMA_URL")); v != "" {
 		return strings.TrimRight(v, "/")
@@ -717,7 +738,7 @@ func (d DiscoveryConfig) GetEffectiveOllamaURL() string {
 	if v := strings.TrimSpace(d.OllamaURL); v != "" {
 		return strings.TrimRight(v, "/")
 	}
-	return "http://127.0.0.1:11434"
+	return DefaultOllamaURL()
 }
 
 // GetEffectiveDockerURL resolves the Docker Prompt-Guard endpoint with environment precedence:

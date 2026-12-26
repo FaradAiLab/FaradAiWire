@@ -23,8 +23,19 @@ var (
 	ErrProcessTerminated = errors.New("guard subprocess terminated unexpectedly")
 )
 
-// InspectionRequest represents the argument payload for inspecting a tool call.
+// InspectionKind differentiates runtime tool calls from tools/list contract inspections.
+type InspectionKind string
+
+const (
+	// InspectionKindToolCall is the zero-value default covering tools/call requests and tool responses.
+	InspectionKindToolCall InspectionKind = ""
+	// InspectionKindContract identifies MCP tools/list tool definition contract scans.
+	InspectionKindContract InspectionKind = "contract"
+)
+
+// InspectionRequest represents the argument payload for inspecting a tool call or tool contract.
 type InspectionRequest struct {
+	Kind             InspectionKind         `json:"kind,omitempty"`
 	ToolName         string                 `json:"tool_name"`
 	ToolArguments    map[string]interface{} `json:"tool_arguments"`
 	ExecutionContext string                 `json:"execution_context,omitempty"`

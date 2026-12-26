@@ -248,19 +248,23 @@ func (g *PromotionGate) evaluateGuardFindings(ctx context.Context, eval *GateEva
 		eval.L2Status = L2StatusSkippedOffline
 		return
 	}
-	guardReport, _ := g.guardFilter.InspectToolsListContract(ctx, rawToolMaps, guard.ContractInspectOptions{
+	guardReport, guardErr := g.guardFilter.InspectToolsListContract(ctx, rawToolMaps, guard.ContractInspectOptions{
 		Mode:        guard.ContractModePromotion,
 		ScanOptions: scanOpts,
 	})
 	if guardReport == nil {
+		// Fail closed: still enforce deterministic static checks and mark L2 explicitly skipped.
+		staticRes := g.scanner.ScanTools(rawToolMaps, scanOpts)
+		eval.Findings = append(eval.Findings, staticRes.Findings...)
+		eval.L2Status = L2StatusSkippedOffline
 		return
 	}
 	eval.Findings = append(eval.Findings, guardReport.StaticFindings...)
 	eval.Findings = append(eval.Findings, guardReport.L2Findings...)
-	if guardReport.L2SkippedOffline {
-		eval.L2Status = L2StatusSkippedOffline
-	} else if len(guardReport.L2Findings) > 0 {
+	if len(guardReport.L2Findings) > 0 {
 		eval.L2Status = L2StatusBlocked
+	} else if guardReport.L2SkippedOffline || guardErr != nil {
+		eval.L2Status = L2StatusSkippedOffline
 	}
 }
 
