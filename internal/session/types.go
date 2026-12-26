@@ -715,6 +715,16 @@ func (u *UpstreamSession) SetStatus(status string) {
 	u.Status = status
 }
 
+// markClosedOnExit transitions the session to CLOSED when a background transport reader exits,
+// without overwriting a fail-closed DEGRADED status recorded after initialization failure.
+func (u *UpstreamSession) markClosedOnExit() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.Status != "DEGRADED" {
+		u.Status = "CLOSED"
+	}
+}
+
 // Close terminates the upstream connection, canceling its context, closing stdin, and reaping process groups if stdio.
 // Safe for concurrent and repeated calls via sync.Once.
 func (u *UpstreamSession) Close() {

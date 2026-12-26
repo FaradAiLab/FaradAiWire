@@ -559,11 +559,6 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 					)
 				}
 			}
-			if upSess.procExitCh != nil {
-				upSess.procExitOnce.Do(func() {
-					close(upSess.procExitCh)
-				})
-			}
 			// Drain and close all pending calls to wake up any blocked callers immediately
 			upSess.pendingCallsMu.Lock()
 			for reqID, ch := range upSess.pendingCalls {
@@ -574,8 +569,16 @@ func (d *StdioDialer) Dial(parentCtx context.Context, proto agent.ProtocolConfig
 			}
 			upSess.pendingCallsMu.Unlock()
 
-			upSess.SetStatus("CLOSED")
+			upSess.markClosedOnExit()
 			procCancel()
+
+			// Signal process exit last so callers awaiting ProcExitCh / Close() observe all
+			// reader-goroutine state transitions as already completed.
+			if upSess.procExitCh != nil {
+				upSess.procExitOnce.Do(func() {
+					close(upSess.procExitCh)
+				})
+			}
 		}()
 
 		scanner := bufio.NewScanner(stdoutPipe)

@@ -300,10 +300,36 @@ func TestManager_GetOrDialUpstream_FailedInitClosesAndNeverStoresReady(t *testin
 	if got := spy.dialCount.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 Dial attempt, got %d", got)
 	}
-	if upSess != nil && upSess.IsHealthy() {
-		t.Fatalf("expected failed session not to remain healthy, got status=%s", upSess.GetStatus())
+	if upSess == nil || upSess.IsHealthy() || upSess.GetStatus() != "DEGRADED" {
+		status := "<nil>"
+		if upSess != nil {
+			status = upSess.GetStatus()
+		}
+		t.Fatalf("expected failed session to fail closed as DEGRADED, got status=%s", status)
 	}
 	if stored := bridge.GetUpstream(proto.ID); stored != nil && stored.IsHealthy() {
 		t.Fatalf("expected bridge never to store failed session as READY, got status=%s", stored.GetStatus())
+	}
+}
+
+func TestUpstreamSession_MarkClosedOnExit_PreservesDegraded(t *testing.T) {
+	cases := []struct {
+		name string
+		from string
+		want string
+	}{
+		{name: "preserves DEGRADED", from: "DEGRADED", want: "DEGRADED"},
+		{name: "closes READY", from: "READY", want: "CLOSED"},
+		{name: "closes CONNECTING", from: "CONNECTING", want: "CLOSED"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &UpstreamSession{Status: tc.from}
+			u.markClosedOnExit()
+			if got := u.GetStatus(); got != tc.want {
+				t.Fatalf("markClosedOnExit() from %s: got %s, want %s", tc.from, got, tc.want)
+			}
+		})
 	}
 }
