@@ -184,3 +184,19 @@ func TestRemoteGuard_HardeningEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactRemoteURL_PreservesWindowsPaths(t *testing.T) {
+	paths := []string{
+		`C:\Users\RUNNER~1\AppData\Local\Temp\TestSkillAuditSARIF\001`,
+		`D:/Workspace/My Skill`,
+	}
+	for _, p := range paths {
+		if got := RedactRemoteURL(p); got != p {
+			t.Errorf("RedactRemoteURL(%q) = %q, want unchanged local path", p, got)
+		}
+	}
+
+	if got := RedactRemoteURL("https://user:ghp_secret@github.com/org/repo.git?token=abc"); strings.Contains(got, "ghp_secret") || strings.Contains(got, "abc") {
+		t.Errorf("RedactRemoteURL leaked credentials from remote URL: %q", got)
+	}
+}

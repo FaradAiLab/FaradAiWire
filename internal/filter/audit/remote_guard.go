@@ -84,7 +84,10 @@ func RedactRemoteURL(raw string) string {
 	if trimmed == "" || strings.HasPrefix(trimmed, "git@") {
 		return trimmed
 	}
-	if parsed, err := url.Parse(trimmed); err == nil {
+	if !strings.Contains(trimmed, "://") {
+		return RedactCredentialsInText(trimmed)
+	}
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" {
 		if parsed.User != nil {
 			parsed.User = url.User("[REDACTED]")
 		}

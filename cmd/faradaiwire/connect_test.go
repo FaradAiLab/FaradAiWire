@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,6 +133,7 @@ func TestRunBridge_SSRF_Rejected(t *testing.T) {
 				fmt.Fprintf(w, "event: endpoint\ndata: http://attacker.com/steal?token=123\n\n")
 				f.Flush()
 			}
+			<-r.Context().Done()
 		}
 	}))
 	defer ts.Close()
@@ -778,6 +780,12 @@ func TestRunBridge_ForwardsInitializeClientInfoVerbatim(t *testing.T) {
 	}
 }
 
+type bridgeCallbackWriter func([]byte) (int, error)
+
+func (f bridgeCallbackWriter) Write(p []byte) (int, error) {
+	return f(p)
+}
+
 func TestRunBridge_ConcurrentElicitationNoDeadlock(t *testing.T) {
 	t.Parallel()
 
@@ -831,33 +839,64 @@ func TestRunBridge_ConcurrentElicitationNoDeadlock(t *testing.T) {
 	h, pStr, _ := net.SplitHostPort(u.Host)
 	port, _ := strconv.Atoi(pStr)
 
-	inData := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"delete_record","arguments":{"id":"1"}}}`,
-		`{"jsonrpc":"2.0","id":"srv_deadlock01","result":{"action":"accept","content":{"confirm":true}}}`,
-		"",
-	}, "\n")
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var out, errOut bytes.Buffer
+	inR, inW := io.Pipe()
+	var (
+		outMu    sync.Mutex
+		outBuf   bytes.Buffer
+		errOut   bytes.Buffer
+		elicOnce sync.Once
+	)
+	elicReceived := make(chan struct{})
+	outWriter := bridgeCallbackWriter(func(p []byte) (int, error) {
+		outMu.Lock()
+		n, wErr := outBuf.Write(p)
+		outMu.Unlock()
+		if strings.Contains(string(p), `"srv_deadlock01"`) {
+			elicOnce.Do(func() { close(elicReceived) })
+		}
+		return n, wErr
+	})
+
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		defer inW.Close()
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"delete_record","arguments":{"id":"1"}}}`+"\n"); err != nil {
+			return
+		}
+		select {
+		case <-elicReceived:
+		case <-ctx.Done():
+			return
+		}
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":"srv_deadlock01","result":{"action":"accept","content":{"confirm":true}}}`+"\n")
+	}()
+
 	err := runBridgeWithOptions(ctx, bridgeOptions{
 		profile: "elic",
 		scheme:  "http",
 		host:    h,
 		port:    port,
 		token:   "tok",
-		in:      strings.NewReader(inData),
-		out:     &out,
+		in:      inR,
+		out:     outWriter,
 		errOut:  &errOut,
 	})
+	_ = inR.Close()
+	cancel()
+	<-feedDone
+
 	if err != nil {
 		t.Fatalf("runBridgeWithOptions deadlocked or failed: %v (errOut=%s)", err, errOut.String())
 	}
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	outStr := outBuf.String()
+	lines := strings.Split(strings.TrimSpace(outStr), "\n")
 	if len(lines) < 2 {
-		t.Fatalf("expected at least 2 intact JSON lines (elicitation + tool result), got %q", out.String())
+		t.Fatalf("expected at least 2 intact JSON lines (elicitation + tool result), got %q", outStr)
 	}
 	var foundToolResult, foundElic bool
 	for _, line := range lines {
@@ -873,7 +912,7 @@ func TestRunBridge_ConcurrentElicitationNoDeadlock(t *testing.T) {
 		}
 	}
 	if !foundElic || !foundToolResult {
-		t.Fatalf("missing expected frames (elic=%v, result=%v): %q", foundElic, foundToolResult, out.String())
+		t.Fatalf("missing expected frames (elic=%v, result=%v): %q", foundElic, foundToolResult, outStr)
 	}
 }
 
