@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/revision"
@@ -53,14 +54,29 @@ func TestStageLocal_RejectsSymlinkEscapeAndHardensReadOnly(t *testing.T) {
 		t.Fatalf("Stage clean local binary failed: %v", err)
 	}
 
-	// Verify read-only directory (0500) and executable binary (0500)
-	dirInfo, _ := os.Stat(staged.ArtifactDir)
-	if dirInfo.Mode().Perm() != 0o500 {
-		t.Fatalf("expected staged version dir perm 0500, got %o", dirInfo.Mode().Perm())
+	// Verify read-only directory (0500 on POSIX, write bit cleared on Windows) and executable binary (0500 on POSIX, read-only on Windows)
+	dirInfo, err := os.Stat(staged.ArtifactDir)
+	if err != nil {
+		t.Fatalf("stat staged dir: %v", err)
 	}
-	binInfo, _ := os.Stat(staged.ResolvedEntrypoint)
-	if binInfo.Mode().Perm() != 0o500 {
-		t.Fatalf("expected staged executable perm 0500, got %o", binInfo.Mode().Perm())
+	binInfo, err := os.Stat(staged.ResolvedEntrypoint)
+	if err != nil {
+		t.Fatalf("stat staged executable: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if dirInfo.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("expected staged version dir to be read-only on Windows, got %o", dirInfo.Mode().Perm())
+		}
+		if binInfo.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("expected staged executable to be read-only on Windows, got %o", binInfo.Mode().Perm())
+		}
+	} else {
+		if dirInfo.Mode().Perm() != 0o500 {
+			t.Fatalf("expected staged version dir perm 0500, got %o", dirInfo.Mode().Perm())
+		}
+		if binInfo.Mode().Perm() != 0o500 {
+			t.Fatalf("expected staged executable perm 0500, got %o", binInfo.Mode().Perm())
+		}
 	}
 
 	// Verify pre-launch SHA-256 check passes, and fails closed if mutated

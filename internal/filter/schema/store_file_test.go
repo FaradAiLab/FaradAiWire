@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -43,13 +44,15 @@ func TestFileBaselineStore_PinQuarantineApproveAndPermissions(t *testing.T) {
 		t.Fatalf("expected pinned document with digest, got %+v", doc)
 	}
 
-	// Verify 0600 file permissions
+	// Verify 0600 file permissions (POSIX only; Windows maps writable files to 0666)
 	info, err := os.Stat(filepath.Join(dir, targetID+".json"))
 	if err != nil {
 		t.Fatalf("stat baseline file: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 permissions, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions, got %o", perm)
+		}
 	}
 
 	// Record quarantine without altering pinned baseline
