@@ -4,8 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+func defaultBuiltinDirection(r DlpPatternRule) Direction {
+	if r.Category == "security" || strings.HasPrefix(r.ID, "rule:db-sql-") || r.ID == "rule:db-dump-query" {
+		return DirectionRequest
+	}
+	return DirectionBoth
+}
 
 // Standard built-in rule definitions for regional compliance and technical domains.
 func builtinRules() []DlpPatternRule {
@@ -648,7 +656,12 @@ func builtinRules() []DlpPatternRule {
 func BuiltinRules() []DlpPatternRule {
 	rules := builtinRules()
 	result := make([]DlpPatternRule, len(rules))
-	copy(result, rules)
+	for i, r := range rules {
+		if r.Direction == "" {
+			r.Direction = defaultBuiltinDirection(r)
+		}
+		result[i] = r
+	}
 	return result
 }
 
@@ -823,7 +836,7 @@ func Seed(ctx context.Context, store Store) error {
 	}
 
 	// 1. Seed rules
-	for _, rule := range builtinRules() {
+	for _, rule := range BuiltinRules() {
 		existing, err := store.GetRule(ctx, rule.ID)
 		if err != nil && !errors.Is(err, ErrRuleNotFound) {
 			return fmt.Errorf("check rule %s: %w", rule.ID, err)

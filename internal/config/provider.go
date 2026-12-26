@@ -545,10 +545,15 @@ filters:
         regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
         action: "block"
       - name: "sensitive_files"
-        regex: '(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
+        regex: '(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
         action: "block"
+        direction: "request"
+      - name: "sensitive_file_contents"
+        regex: '(?m)(?:(?:^|[\n\r"'']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"'']+)|(?i)(?:^|[\n\r"'']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["''])?[^\s"''\\]{8,})'
+        action: "block"
+        direction: "response"
       - name: "aws_credentials"
-        regex: '(?i)["'']?(aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?[A-Za-z0-9/+=]{16,}["'']?'
+        regex: '(?i)(?P<prefix>["'']?(?:aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?)[A-Za-z0-9/+=]{16,}'
         action: "mask"
       - name: "email"
         regex: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
@@ -696,8 +701,17 @@ type DLPConfig struct {
 type DLPPattern struct {
 	Name        string `yaml:"name" json:"name"`
 	Regex       string `yaml:"regex" json:"regex"`
-	Action      string `yaml:"action" json:"action"` // "mask", "block", or "audit"
+	Action      string `yaml:"action" json:"action"`                           // "mask", "block", "hitl", or "audit"
+	Direction   string `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
 	Placeholder string `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
+}
+
+// GuardL1Pattern defines a single fast L1 regex rule for AI Guard (Order 55).
+type GuardL1Pattern struct {
+	Name      string `yaml:"name" json:"name"`
+	Regex     string `yaml:"regex" json:"regex"`
+	Action    string `yaml:"action" json:"action"`                           // "block", "verify", or "mask"
+	Direction string `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
 }
 
 // DiscoveryConfig configures AI Guard inference provider auto-detection and custom endpoints.
@@ -755,13 +769,13 @@ func (d DiscoveryConfig) GetEffectiveDockerURL() string {
 
 // GuardConfig configures the extensible AI Guard security engine (GUARD-004).
 type GuardConfig struct {
-	Enabled          bool            `yaml:"enabled" json:"enabled"`
-	L1Patterns       []DLPPattern    `yaml:"l1_patterns" json:"l1_patterns"`
-	FastPathTools    []string        `yaml:"fast_path_tools" json:"fast_path_tools"`
-	CriticalBlocks   []string        `yaml:"critical_blocks" json:"critical_blocks"`
-	MaxPayloadLength int             `yaml:"max_payload_length" json:"max_payload_length"` // Defaults to 128
-	MinWordCount     int             `yaml:"min_word_count" json:"min_word_count"`         // Defaults to 5
-	Discovery        DiscoveryConfig `yaml:"discovery" json:"discovery"`
+	Enabled          bool             `yaml:"enabled" json:"enabled"`
+	L1Patterns       []GuardL1Pattern `yaml:"l1_patterns" json:"l1_patterns"`
+	FastPathTools    []string         `yaml:"fast_path_tools" json:"fast_path_tools"`
+	CriticalBlocks   []string         `yaml:"critical_blocks" json:"critical_blocks"`
+	MaxPayloadLength int              `yaml:"max_payload_length" json:"max_payload_length"` // Defaults to 128
+	MinWordCount     int              `yaml:"min_word_count" json:"min_word_count"`         // Defaults to 5
+	Discovery        DiscoveryConfig  `yaml:"discovery" json:"discovery"`
 }
 
 // HITLConfig configures human-in-the-loop approval hooks.

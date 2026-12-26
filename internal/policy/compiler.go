@@ -19,9 +19,10 @@ import (
 
 // RawPatternJSON matches the JSON schema expected by internal/filter/dlp/provider.go.
 type RawPatternJSON struct {
-	Name   string `json:"name"`
-	Regex  string `json:"regex"`
-	Action string `json:"action"`
+	Name      string `json:"name"`
+	Regex     string `json:"regex"`
+	Action    string `json:"action"`
+	Direction string `json:"direction,omitempty"`
 }
 
 // CompiledDLPPayload represents the JSON structure written to agents/<name>/current/dlp.json.
@@ -33,17 +34,18 @@ type CompiledDLPPayload struct {
 
 // EffectiveRule represents a resolved rule with inheritance, collision resolution, and agent override status.
 type EffectiveRule struct {
-	RuleID          string   `json:"rule_id"`
-	Name            string   `json:"name"`
-	Description     string   `json:"description"`
-	Category        string   `json:"category"`
-	Regex           string   `json:"regex"`
-	DefaultAction   Action   `json:"default_action"`
-	ResolvedAction  Action   `json:"resolved_action"`
-	EffectiveAction Action   `json:"effective_action"`
-	IsBypassed      bool     `json:"is_bypassed"`
-	IsOverridden    bool     `json:"is_overridden"`
-	SourcePackIDs   []string `json:"source_pack_ids"`
+	RuleID          string    `json:"rule_id"`
+	Name            string    `json:"name"`
+	Description     string    `json:"description"`
+	Category        string    `json:"category"`
+	Regex           string    `json:"regex"`
+	DefaultAction   Action    `json:"default_action"`
+	ResolvedAction  Action    `json:"resolved_action"`
+	EffectiveAction Action    `json:"effective_action"`
+	Direction       Direction `json:"direction,omitempty"`
+	IsBypassed      bool      `json:"is_bypassed"`
+	IsOverridden    bool      `json:"is_overridden"`
+	SourcePackIDs   []string  `json:"source_pack_ids"`
 }
 
 // CompiledAgentPolicy represents the full compiled resolution for an agent.
@@ -101,9 +103,10 @@ func (c *Compiler) AgentsDir() string {
 }
 
 type ruleAccumulator struct {
-	rule          DlpPatternRule
-	sourcePacks   []string
-	winningAction Action
+	rule             DlpPatternRule
+	sourcePacks      []string
+	winningAction    Action
+	winningDirection Direction
 }
 
 // Compile resolves the effective policy for an agent based on its configuration,
@@ -130,15 +133,18 @@ func (c *Compiler) Compile(ctx context.Context, cfg *AgentPolicyConfig) (*Compil
 		for _, r := range pack.Rules {
 			existing, exists := accumulated[r.ID]
 			if !exists {
+				dir, _ := dlp.NormalizeDirection(string(r.Direction))
 				accumulated[r.ID] = &ruleAccumulator{
-					rule:          r,
-					sourcePacks:   []string{pack.ID},
-					winningAction: r.DefaultAction,
+					rule:             r,
+					sourcePacks:      []string{pack.ID},
+					winningAction:    r.DefaultAction,
+					winningDirection: dir,
 				}
 			} else {
 				existing.sourcePacks = append(existing.sourcePacks, pack.ID)
 				// Precedence rule: Most-Restrictive Action Wins (BLOCK > MASK > AUDIT)
 				existing.winningAction = MostRestrictiveAction(existing.winningAction, r.DefaultAction)
+				existing.winningDirection = UnionDirection(existing.winningDirection, r.Direction)
 			}
 		}
 	}
@@ -161,6 +167,7 @@ func (c *Compiler) Compile(ctx context.Context, cfg *AgentPolicyConfig) (*Compil
 			DefaultAction:   acc.rule.DefaultAction,
 			ResolvedAction:  acc.winningAction,
 			EffectiveAction: acc.winningAction,
+			Direction:       acc.winningDirection,
 			IsBypassed:      false,
 			IsOverridden:    false,
 			SourcePackIDs:   acc.sourcePacks,
@@ -223,19 +230,23 @@ func (c *Compiler) EmitPayload(compiled *CompiledAgentPolicy) (*CompiledDLPPaylo
 		if r.IsBypassed {
 			continue
 		}
+		dir, _ := dlp.NormalizeDirection(string(r.Direction))
 		patterns = append(patterns, RawPatternJSON{
-			Name:   r.Name,
-			Regex:  r.Regex,
-			Action: string(r.EffectiveAction),
+			Name:      r.Name,
+			Regex:     r.Regex,
+			Action:    string(r.EffectiveAction),
+			Direction: string(dir),
 		})
 	}
 
 	// Add agent custom patterns
 	for _, cp := range compiled.CustomPatterns {
+		dir, _ := dlp.NormalizeDirection(string(cp.Direction))
 		patterns = append(patterns, RawPatternJSON{
-			Name:   cp.Name,
-			Regex:  cp.Regex,
-			Action: string(cp.Action),
+			Name:      cp.Name,
+			Regex:     cp.Regex,
+			Action:    string(cp.Action),
+			Direction: string(dir),
 		})
 	}
 

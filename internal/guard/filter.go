@@ -12,6 +12,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -24,17 +25,18 @@ var (
 	_ filter.ResponseFilter = (*GuardFilter)(nil)
 )
 
-// L1CompiledRule holds a precompiled regular expression and its declarative action.
+// L1CompiledRule holds a precompiled regular expression, its declarative action, and phase direction.
 type L1CompiledRule struct {
-	Name   string
-	Regex  *regexp.Regexp
-	Action string // "mask" or "block"
+	Name      string
+	Regex     *regexp.Regexp
+	Action    string            // "block", "verify", or "mask"
+	Direction dlp.RuleDirection // "request", "response", or "both"
 }
 
 // FilterConfig holds runtime tuning parameters for the two-tiered cascade.
 type FilterConfig struct {
 	Enabled          bool
-	L1Patterns       []config.DLPPattern
+	L1Patterns       []config.GuardL1Pattern
 	FastPathTools    []string
 	CriticalBlocks   []string
 	MaxPayloadLength int // Threshold in characters, defaults to 128
@@ -87,14 +89,22 @@ func NewFilter(cfg FilterConfig, mgr ...Manager) *GuardFilter {
 			slog.Warn("Failed to compile Guard L1 rule, skipping", slog.String("rule", p.Name), slog.String("error", err.Error()))
 			continue
 		}
-		action := strings.ToLower(p.Action)
-		if action != "mask" && action != "block" {
+		action := strings.ToLower(strings.TrimSpace(p.Action))
+		if action != "mask" && action != "block" && action != "verify" {
 			action = "block"
 		}
+		dir, dirValid := dlp.NormalizeDirection(p.Direction)
+		if !dirValid {
+			slog.Warn("Invalid Guard L1 rule direction; failing closed to 'both'",
+				slog.String("rule", p.Name),
+				slog.String("direction", p.Direction),
+			)
+		}
 		compiled = append(compiled, L1CompiledRule{
-			Name:   p.Name,
-			Regex:  re,
-			Action: action,
+			Name:      p.Name,
+			Regex:     re,
+			Action:    action,
+			Direction: dir,
 		})
 	}
 

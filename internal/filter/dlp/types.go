@@ -2,7 +2,9 @@ package dlp
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Action represents the policy enforcement action when a DLP pattern matches.
@@ -15,11 +17,76 @@ const (
 	ActionAudit Action = "audit"
 )
 
-// CompiledPattern encapsulates an immutable regular expression rule with its associated action.
+// ParseAction normalizes and validates a DLP action string.
+// Empty string defaults to ActionMask for backward compatibility.
+// Unknown actions (including Guard-only "verify") fail closed with an error.
+func ParseAction(raw string) (Action, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return ActionMask, nil
+	}
+	switch Action(norm) {
+	case ActionMask, ActionBlock, ActionHITL, ActionAudit:
+		return Action(norm), nil
+	default:
+		return "", fmt.Errorf("invalid DLP action %q: must be one of mask, block, hitl, audit", raw)
+	}
+}
+
+// RuleDirection specifies which pipeline phase(s) a rule applies to.
+type RuleDirection string
+
+const (
+	DirectionBoth     RuleDirection = "both"
+	DirectionRequest  RuleDirection = "request"
+	DirectionResponse RuleDirection = "response"
+)
+
+// NormalizeDirection parses a rule direction string, returning (dir, valid).
+// Empty string and "both" map to DirectionBoth (valid=true).
+// Unrecognized values fail closed to DirectionBoth with valid=false so callers can warn.
+func NormalizeDirection(raw string) (RuleDirection, bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "", string(DirectionBoth):
+		return DirectionBoth, true
+	case string(DirectionRequest):
+		return DirectionRequest, true
+	case string(DirectionResponse):
+		return DirectionResponse, true
+	default:
+		return DirectionBoth, false
+	}
+}
+
+// AppliesToRequest reports whether a rule with this direction executes on tool requests.
+func (d RuleDirection) AppliesToRequest() bool {
+	return d != DirectionResponse
+}
+
+// AppliesToResponse reports whether a rule with this direction executes on tool responses.
+func (d RuleDirection) AppliesToResponse() bool {
+	return d != DirectionRequest
+}
+
+// AppliesTo reports whether a rule with this direction executes for the target pipeline direction.
+func (d RuleDirection) AppliesTo(dir RuleDirection) bool {
+	switch dir {
+	case DirectionRequest:
+		return d.AppliesToRequest()
+	case DirectionResponse:
+		return d.AppliesToResponse()
+	default:
+		return true
+	}
+}
+
+// CompiledPattern encapsulates an immutable regular expression rule with its associated action and direction.
 type CompiledPattern struct {
 	Regex       *regexp.Regexp
 	Name        string
 	Action      Action
+	Direction   RuleDirection
 	Placeholder string
 	CWE         string
 	Severity    string

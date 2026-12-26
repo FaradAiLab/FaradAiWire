@@ -97,6 +97,7 @@ func (a *AdminServer) handleCreateDlpRule(w http.ResponseWriter, r *http.Request
 	a.logSecurityAudit(r, "dlp_rule_mutated", "create", "dlp_rule", rule.ID, "allowed", "DLP rule created", map[string]any{
 		"category":       rule.Category,
 		"default_action": rule.DefaultAction,
+		"direction":      rule.Direction,
 	})
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"rule": rule})
@@ -153,6 +154,7 @@ func (a *AdminServer) handleUpdateDlpRule(w http.ResponseWriter, r *http.Request
 	a.logSecurityAudit(r, "dlp_rule_mutated", "update", "dlp_rule", ruleID, "allowed", "DLP rule updated", map[string]any{
 		"category":       rule.Category,
 		"default_action": rule.DefaultAction,
+		"direction":      rule.Direction,
 	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"rule": rule})

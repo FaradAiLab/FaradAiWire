@@ -53,10 +53,15 @@ filters:
         regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
         action: "block"          # "block" (fail request with -32004) or "mask" (redact to [REDACTED])
       - name: "sensitive_files"
-        regex: '(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
+        regex: '(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
         action: "block"
+        direction: "request"
+      - name: "sensitive_file_contents"
+        regex: '(?m)(?:(?:^|[\n\r"'']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"'']+)|(?i)(?:^|[\n\r"'']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["''])?[^\s"''\\]{8,})'
+        action: "block"
+        direction: "response"
       - name: "aws_credentials"
-        regex: '(?i)["'']?(aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?[A-Za-z0-9/+=]{16,}["'']?'
+        regex: '(?i)(?P<prefix>["'']?(?:aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?)[A-Za-z0-9/+=]{16,}'
         action: "mask"
       - name: "credit_card"
         regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'

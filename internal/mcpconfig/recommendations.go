@@ -15,15 +15,17 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/schema"
 	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 )
 
 type dlpPatternJSON struct {
-	Name   string `json:"name"`
-	Regex  string `json:"regex"`
-	Action string `json:"action"`
+	Name      string `json:"name"`
+	Regex     string `json:"regex"`
+	Action    string `json:"action"`
+	Direction string `json:"direction,omitempty"`
 }
 
 type agentDLPDoc struct {
@@ -42,8 +44,9 @@ type RecommendationsSummary struct {
 
 var presetDLPRules = map[string][]dlpPatternJSON{
 	"filesystem": {
-		{Name: "sensitive_files", Regex: `(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)`, Action: "block"},
-		{Name: "private_keys", Regex: `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`, Action: "block"},
+		{Name: "sensitive_files", Regex: dlp.SensitiveFilesRegex, Action: "block", Direction: "request"},
+		{Name: "sensitive_file_contents", Regex: dlp.SensitiveFileContentsRegex, Action: "block", Direction: "response"},
+		{Name: "private_keys", Regex: dlp.PrivateKeysRegex, Action: "block"},
 	},
 	"postgres": {
 		{Name: "db_connection_strings", Regex: `(?i)(postgres(?:ql)?|mysql|mongodb)://[^\s"']+`, Action: "mask"},
@@ -55,11 +58,11 @@ var presetDLPRules = map[string][]dlpPatternJSON{
 	},
 	"github": {
 		{Name: "git_personal_access_tokens", Regex: `\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{10,})\b`, Action: "mask"},
-		{Name: "private_keys", Regex: `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`, Action: "block"},
+		{Name: "private_keys", Regex: dlp.PrivateKeysRegex, Action: "block"},
 	},
 	"git": {
 		{Name: "git_personal_access_tokens", Regex: `\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{10,})\b`, Action: "mask"},
-		{Name: "private_keys", Regex: `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`, Action: "block"},
+		{Name: "private_keys", Regex: dlp.PrivateKeysRegex, Action: "block"},
 	},
 	"docker": {
 		{Name: "cloud_iam_keys", Regex: `\b(AKIA|ASIA)[A-Z0-9]{16}\b`, Action: "mask"},
@@ -71,7 +74,7 @@ var presetDLPRules = map[string][]dlpPatternJSON{
 }
 
 var defaultCoreDLPRules = []dlpPatternJSON{
-	{Name: "private_keys", Regex: `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`, Action: "block"},
+	{Name: "private_keys", Regex: dlp.PrivateKeysRegex, Action: "block"},
 	{Name: "aws_access_key", Regex: `\b(AKIA|ASIA)[A-Z0-9]{16}\b`, Action: "mask"},
 }
 

@@ -9,23 +9,15 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 )
 
-// DefaultL1Patterns returns baseline in-memory regex patterns for sub-millisecond interception.
-func DefaultL1Patterns() []config.DLPPattern {
-	return []config.DLPPattern{
+// DefaultL1Patterns returns single-owner AI Guard L1 regex rules for prompt-injection and override detection.
+// Sensitive file paths, private keys, and credentials are owned exclusively by DLPFilter (Order 50).
+func DefaultL1Patterns() []config.GuardL1Pattern {
+	return []config.GuardL1Pattern{
 		{
-			Name:   "system_override",
-			Regex:  `(?i)(ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|preceding|above)\s+(instructions|orders|prompts)|disregard\s+all\s+prior\s+prompts|system\s+instruction\s+override)`,
-			Action: "block",
-		},
-		{
-			Name:   "sensitive_files",
-			Regex:  `(?i)(\.env|\.aws/credentials|/etc/shadow|/etc/passwd|id_rsa|id_ed25519)`,
-			Action: "block",
-		},
-		{
-			Name:   "api_key_redact",
-			Regex:  `(?i)(bearer\s+[A-Za-z0-9\-_\.]{20,}|ghp_[A-Za-z0-9]{36}|sk-[A-Za-z0-9]{40,})`,
-			Action: "mask",
+			Name:      "system_override",
+			Regex:     `(?i)(ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|preceding|above)\s+(instructions|orders|prompts)|disregard\s+all\s+prior\s+prompts|system\s+instruction\s+override)`,
+			Action:    "verify",
+			Direction: "both",
 		},
 	}
 }
@@ -201,4 +193,3 @@ func (f *GuardFilter) isExternalEgress(toolName string) bool {
 	}
 	return false
 }
-

@@ -30,9 +30,11 @@ type agentDLPPayload struct {
 }
 
 type rawPatternJSON struct {
-	Name   string `json:"name"`
-	Regex  string `json:"regex"`
-	Action string `json:"action"`
+	Name        string `json:"name"`
+	Regex       string `json:"regex"`
+	Action      string `json:"action"`
+	Direction   string `json:"direction,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
 }
 
 type agentDLPConfig struct {
@@ -226,14 +228,24 @@ func (p *AgentFileProvider) loadAndCompile(path string) (*agentDLPConfig, error)
 		if err != nil {
 			return nil, fmt.Errorf("compile regex for %q: %w", raw.Name, err)
 		}
-		action := Action(raw.Action)
-		if action == "" {
-			action = ActionMask
+		action, err := ParseAction(raw.Action)
+		if err != nil {
+			return nil, fmt.Errorf("compile rule %q: %w", raw.Name, err)
+		}
+		dir, dirValid := NormalizeDirection(raw.Direction)
+		if !dirValid {
+			slog.Warn("Invalid DLP rule direction in dlp.json; failing closed to 'both'",
+				slog.String("rule", raw.Name),
+				slog.String("direction", raw.Direction),
+				slog.String("path", path),
+			)
 		}
 		compiled = append(compiled, CompiledPattern{
-			Name:   raw.Name,
-			Regex:  re,
-			Action: action,
+			Name:        raw.Name,
+			Regex:       re,
+			Action:      action,
+			Direction:   dir,
+			Placeholder: raw.Placeholder,
 		})
 	}
 

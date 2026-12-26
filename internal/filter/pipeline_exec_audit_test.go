@@ -600,3 +600,30 @@ func TestPipeline_PropagatesClientIdentityAcrossAllAuditPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestPipeline_BlockedAudit_RecordsConcreteMatchedRule(t *testing.T) {
+	recLogger := &recordingPipelineAuditLogger{}
+	dlpFilter, err := dlp.NewDLPFilter(true, nil, dlp.DefaultBaselinePatterns())
+	if err != nil {
+		t.Fatalf("NewDLPFilter failed: %v", err)
+	}
+	p := filter.NewPipeline(recLogger)
+	p.SetFilters([]filter.NamedFilter{dlpFilter})
+
+	ctx := context.WithValue(context.Background(), filter.InvocationIDContextKey, "inv-rule-1")
+	req := &mcp.Request{
+		JSONRPC: "2.0",
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"read_file","arguments":{"path":".env"}}`),
+		ID:      1,
+	}
+	if _, mcpErr := p.ProcessRequest(ctx, req); mcpErr == nil {
+		t.Fatal("expected DLP block on .env request")
+	}
+	if len(recLogger.events) != 1 {
+		t.Fatalf("expected 1 blocked audit event, got %d", len(recLogger.events))
+	}
+	if recLogger.events[0].MatchedRule != "sensitive_files" {
+		t.Fatalf("expected MatchedRule='sensitive_files', got %q", recLogger.events[0].MatchedRule)
+	}
+}

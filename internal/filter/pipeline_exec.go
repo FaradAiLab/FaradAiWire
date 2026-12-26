@@ -380,7 +380,7 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, req *mcp.Request) (finalR
 					ToolName:        toolName,
 					PathType:        string(pathType),
 					FilterName:      f.Name(),
-					MatchedRule:     f.Name(),
+					MatchedRule:     resolveBlockedRule(f.Name(), auditMeta),
 					Phase:           AuditPhaseComplete,
 					Decision:        auditDecision,
 					RequestDecision: auditDecision,
@@ -706,7 +706,7 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 					ToolName:         toolName,
 					PathType:         string(pathType),
 					FilterName:       f.Name(),
-					MatchedRule:      f.Name(),
+					MatchedRule:      resolveBlockedRule(f.Name(), auditMeta),
 					Phase:            AuditPhaseResponse,
 					Decision:         auditDecision,
 					ResponseDecision: auditDecision,
@@ -839,4 +839,11 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, resp *mcp.Response) (fin
 	metrics.Default().ObserveRequest(respDecision, AuditPhaseResponse, respFilterName, string(pathType))
 
 	return current, nil
+}
+
+func resolveBlockedRule(filterName string, meta *types.AuditMetadata) string {
+	if meta != nil && meta.BlockedRule != "" {
+		return meta.BlockedRule
+	}
+	return filterName
 }

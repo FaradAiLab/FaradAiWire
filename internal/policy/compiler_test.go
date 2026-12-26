@@ -385,3 +385,68 @@ func TestCompiler_PropagatePackUpdate(t *testing.T) {
 		t.Errorf("expected 2 reloads, got %d: %v", len(reloaded), reloaded)
 	}
 }
+
+func TestSeedAndCompiler_RuleDirectionality(t *testing.T) {
+	store := setupTestStore(t)
+	ctx := context.Background()
+
+	if err := Seed(ctx, store); err != nil {
+		t.Fatalf("Seed failed: %v", err)
+	}
+
+	cmdRule, err := store.GetRule(ctx, "rule:cmd-substitution")
+	if err != nil {
+		t.Fatalf("GetRule cmd-substitution failed: %v", err)
+	}
+	if cmdRule.Direction != DirectionRequest {
+		t.Errorf("expected rule:cmd-substitution direction='request', got %q", cmdRule.Direction)
+	}
+
+	sqlRule, err := store.GetRule(ctx, "rule:db-sql-injection")
+	if err != nil {
+		t.Fatalf("GetRule db-sql-injection failed: %v", err)
+	}
+	if sqlRule.Direction != DirectionRequest {
+		t.Errorf("expected rule:db-sql-injection direction='request', got %q", sqlRule.Direction)
+	}
+
+	keyRule, err := store.GetRule(ctx, "rule:cloud-private-key")
+	if err != nil {
+		t.Fatalf("GetRule cloud-private-key failed: %v", err)
+	}
+	if keyRule.Direction != DirectionBoth {
+		t.Errorf("expected rule:cloud-private-key direction='both', got %q", keyRule.Direction)
+	}
+
+	if got := UnionDirection(DirectionRequest, DirectionResponse); got != DirectionBoth {
+		t.Errorf("UnionDirection(request, response) = %q, want both", got)
+	}
+	if got := UnionDirection(DirectionRequest, DirectionRequest); got != DirectionRequest {
+		t.Errorf("UnionDirection(request, request) = %q, want request", got)
+	}
+
+	compiler := NewCompiler(store)
+	compiled, err := compiler.Compile(ctx, &AgentPolicyConfig{
+		AgentName: "dir-agent",
+		PackIDs:   []string{"pack:command-injection"},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	payload, err := compiler.EmitPayload(compiled)
+	if err != nil {
+		t.Fatalf("EmitPayload failed: %v", err)
+	}
+	found := false
+	for _, p := range payload.Patterns {
+		if p.Name == "Command Substitution Syntax" {
+			found = true
+			if p.Direction != string(DirectionRequest) {
+				t.Errorf("emitted Command Substitution Syntax direction = %q, want request", p.Direction)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected Command Substitution Syntax in emitted payload")
+	}
+}

@@ -6,11 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/db/duckdb"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 )
+
+func scanRuleDirection(ruleID string, raw sql.NullString) Direction {
+	if !raw.Valid {
+		return DirectionBoth
+	}
+	dir, valid := dlp.NormalizeDirection(raw.String)
+	if !valid {
+		slog.Warn("Invalid DLP rule direction loaded from DuckDB; failing closed to 'both'",
+			slog.String("rule_id", ruleID),
+			slog.String("direction", raw.String),
+		)
+	}
+	return dir
+}
 
 // DuckDBStore implements the Store interface using embedded DuckDB.
 // It can either reuse an existing *sql.DB pool or manage its own connection.
@@ -73,6 +89,7 @@ func (s *DuckDBStore) Migrate(ctx context.Context) error {
 		category VARCHAR NOT NULL,
 		regex VARCHAR NOT NULL,
 		default_action VARCHAR NOT NULL,
+		direction VARCHAR DEFAULT 'both',
 		cwe VARCHAR DEFAULT '',
 		severity VARCHAR DEFAULT 'MEDIUM',
 		is_builtin BOOLEAN DEFAULT FALSE,
@@ -80,8 +97,13 @@ func (s *DuckDBStore) Migrate(ctx context.Context) error {
 		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
 
+	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS direction VARCHAR DEFAULT 'both';
 	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS cwe VARCHAR DEFAULT '';
 	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS severity VARCHAR DEFAULT 'MEDIUM';
+	UPDATE dlp_rules SET direction = 'request'
+	WHERE is_builtin = TRUE
+	  AND (category = 'security' OR id LIKE 'rule:db-sql-%' OR id = 'rule:db-dump-query')
+	  AND (direction IS NULL OR direction = '' OR direction = 'both');
 
 	CREATE TABLE IF NOT EXISTS dlp_packs (
 		id VARCHAR PRIMARY KEY,
@@ -141,11 +163,11 @@ func (s *DuckDBStore) ListRules(ctx context.Context, category string) ([]DlpPatt
 	var query string
 	var args []any
 	if category != "" {
-		query = `SELECT id, name, description, category, regex, default_action, cwe, severity, is_builtin, created_at, updated_at
+		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
 		         FROM dlp_rules WHERE category = ? ORDER BY name ASC`
 		args = append(args, category)
 	} else {
-		query = `SELECT id, name, description, category, regex, default_action, cwe, severity, is_builtin, created_at, updated_at
+		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
 		         FROM dlp_rules ORDER BY name ASC`
 	}
 
@@ -159,15 +181,16 @@ func (s *DuckDBStore) ListRules(ctx context.Context, category string) ([]DlpPatt
 	for rows.Next() {
 		var r DlpPatternRule
 		var act string
-		var desc, cwe, sev sql.NullString
+		var dir, desc, cwe, sev sql.NullString
 		if err := rows.Scan(
-			&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+			&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan dlp_rule: %w", err)
 		}
 		if desc.Valid {
 			r.Description = desc.String
 		}
+		r.Direction = scanRuleDirection(r.ID, dir)
 		if cwe.Valid {
 			r.CWE = cwe.String
 		}
@@ -194,14 +217,14 @@ func (s *DuckDBStore) GetRule(ctx context.Context, id string) (*DlpPatternRule, 
 		return nil, errors.New("database connection is nil")
 	}
 
-	query := `SELECT id, name, description, category, regex, default_action, cwe, severity, is_builtin, created_at, updated_at
+	query := `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
 	          FROM dlp_rules WHERE id = ?`
 
 	var r DlpPatternRule
 	var act string
-	var desc, cwe, sev sql.NullString
+	var dir, desc, cwe, sev sql.NullString
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
-		&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+		&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -212,6 +235,7 @@ func (s *DuckDBStore) GetRule(ctx context.Context, id string) (*DlpPatternRule, 
 	if desc.Valid {
 		r.Description = desc.String
 	}
+	r.Direction = scanRuleDirection(r.ID, dir)
 	if cwe.Valid {
 		r.CWE = cwe.String
 	}
@@ -254,13 +278,15 @@ func (s *DuckDBStore) CreateRule(ctx context.Context, rule *DlpPatternRule) erro
 		rule.Severity = "MEDIUM"
 	}
 
+	dir, _ := dlp.NormalizeDirection(string(rule.Direction))
+	rule.Direction = dir
 	insertQuery := `
-	INSERT INTO dlp_rules (id, name, description, category, regex, default_action, cwe, severity, is_builtin, created_at, updated_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO dlp_rules (id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err = s.db.ExecContext(ctx, insertQuery,
 		rule.ID, rule.Name, rule.Description, rule.Category, rule.Regex,
-		string(rule.DefaultAction), rule.CWE, rule.Severity, rule.IsBuiltin, rule.CreatedAt, rule.UpdatedAt,
+		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity, rule.IsBuiltin, rule.CreatedAt, rule.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert dlp_rule %s: %w", rule.ID, err)
@@ -300,14 +326,16 @@ func (s *DuckDBStore) UpdateRule(ctx context.Context, rule *DlpPatternRule) erro
 		rule.Severity = "MEDIUM"
 	}
 
+	dir, _ := dlp.NormalizeDirection(string(rule.Direction))
+	rule.Direction = dir
 	updateQuery := `
 	UPDATE dlp_rules
-	SET name = ?, description = ?, category = ?, regex = ?, default_action = ?, cwe = ?, severity = ?, updated_at = ?
+	SET name = ?, description = ?, category = ?, regex = ?, default_action = ?, direction = ?, cwe = ?, severity = ?, updated_at = ?
 	WHERE id = ?
 	`
 	_, err = s.db.ExecContext(ctx, updateQuery,
 		rule.Name, rule.Description, rule.Category, rule.Regex,
-		string(rule.DefaultAction), rule.CWE, rule.Severity, rule.UpdatedAt, rule.ID,
+		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity, rule.UpdatedAt, rule.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update dlp_rule %s: %w", rule.ID, err)
@@ -437,7 +465,7 @@ func (s *DuckDBStore) GetPack(ctx context.Context, id string) (*PolicyPack, erro
 	// Populate full rule objects
 	if len(ruleIDs) > 0 {
 		rulesQuery := `
-		SELECT r.id, r.name, r.description, r.category, r.regex, r.default_action, r.cwe, r.severity, r.is_builtin, r.created_at, r.updated_at
+		SELECT r.id, r.name, r.description, r.category, r.regex, r.default_action, r.direction, r.cwe, r.severity, r.is_builtin, r.created_at, r.updated_at
 		FROM dlp_rules r
 		JOIN dlp_pack_rules pr ON r.id = pr.rule_id
 		WHERE pr.pack_id = ?
@@ -453,15 +481,16 @@ func (s *DuckDBStore) GetPack(ctx context.Context, id string) (*PolicyPack, erro
 		for rows.Next() {
 			var r DlpPatternRule
 			var act string
-			var rDesc, rCWE, rSev sql.NullString
+			var rDir, rDesc, rCWE, rSev sql.NullString
 			if err := rows.Scan(
-				&r.ID, &r.Name, &rDesc, &r.Category, &r.Regex, &act, &rCWE, &rSev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+				&r.ID, &r.Name, &rDesc, &r.Category, &r.Regex, &act, &rDir, &rCWE, &rSev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 			); err != nil {
 				return nil, fmt.Errorf("scan pack rule: %w", err)
 			}
 			if rDesc.Valid {
 				r.Description = rDesc.String
 			}
+			r.Direction = scanRuleDirection(r.ID, rDir)
 			if rCWE.Valid {
 				r.CWE = rCWE.String
 			}

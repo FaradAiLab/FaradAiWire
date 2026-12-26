@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"sync"
 	"time"
@@ -142,6 +143,27 @@ func (d *DLPFilter) MaskPreview(ctx context.Context, text string) string {
 	return MaskForPreview(text, rules.Patterns)
 }
 
+func recordDLPAudit(ctx context.Context, filterName string, rules []string) {
+	if len(rules) == 0 {
+		return
+	}
+	if meta, ok := ctx.Value(types.AuditMetadataKey).(*types.AuditMetadata); ok && meta != nil {
+		meta.AuditedRules = append(meta.AuditedRules, rules...)
+		if meta.FilterName == "" {
+			meta.FilterName = filterName
+		}
+	}
+}
+
+func validateRedactedJSON(ctx context.Context, output string, errCode int, errMsg string) (json.RawMessage, *mcp.Error) {
+	outBytes := []byte(output)
+	if !json.Valid(outBytes) {
+		types.SetBlockedRule(ctx, "dlp:invalid_redacted_json")
+		return nil, mcp.NewError(errCode, errMsg, nil)
+	}
+	return json.RawMessage(outBytes), nil
+}
+
 // FilterRequest scans and filters incoming tool call arguments.
 func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.Request, *mcp.Error) {
 	if req.Method != "tools/call" || len(req.Params) == 0 {
@@ -158,8 +180,9 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 		return req, nil
 	}
 
-	result := Sanitize(string(req.Params), rules.Patterns)
+	result := SanitizeForDirection(string(req.Params), rules.Patterns, DirectionRequest)
 	if result.Blocked {
+		types.SetBlockedRule(ctx, result.BlockingRule)
 		return nil, mcp.NewError(
 			mcp.ErrDLPViolation,
 			fmt.Sprintf("DLP Policy Block: Sensitive data detected (Pattern: %s)", result.BlockingRule),
@@ -183,20 +206,19 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 			return nil, mcpErr
 		}
 		// Apply remaining audit and mask rules now that human approval has been granted.
-		result = applyAuditAndMask(string(req.Params), nil, rules.Patterns)
+		result = applyAuditAndMaskForDirection(string(req.Params), nil, rules.Patterns, DirectionRequest)
 	}
 
 	if result.Audited {
-		if meta, ok := ctx.Value(types.AuditMetadataKey).(*types.AuditMetadata); ok && meta != nil {
-			meta.AuditedRules = append(meta.AuditedRules, result.AuditedRules...)
-			if meta.FilterName == "" {
-				meta.FilterName = d.Name()
-			}
-		}
+		recordDLPAudit(ctx, d.Name(), result.AuditedRules)
 	}
 
 	if result.Modified {
-		req.Params = json.RawMessage(result.Output)
+		raw, mcpErr := validateRedactedJSON(ctx, result.Output, mcp.ErrInvalidParams, "Post-redaction tools/call parameters invalid JSON")
+		if mcpErr != nil {
+			return nil, mcpErr
+		}
+		req.Params = raw
 	}
 
 	return req, nil
@@ -234,15 +256,11 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 				if m.Action == ActionBlock && blockMatch == nil {
 					blockMatch = m
 				} else {
-					if meta, ok := ctx.Value(types.AuditMetadataKey).(*types.AuditMetadata); ok && meta != nil {
-						meta.AuditedRules = append(meta.AuditedRules, fmt.Sprintf("dlp:contract:%s:%s", m.Action, m.RuleName))
-						if meta.FilterName == "" {
-							meta.FilterName = d.Name()
-						}
-					}
+					recordDLPAudit(ctx, d.Name(), []string{fmt.Sprintf("dlp:contract:%s:%s", m.Action, m.RuleName)})
 				}
 			}
 			if blockMatch != nil {
+				types.SetBlockedRule(ctx, blockMatch.RuleName)
 				return nil, mcp.NewError(
 					mcp.ErrDLPViolation,
 					fmt.Sprintf("DLP Policy Block: Sensitive data detected in tools/list contract for tool '%s' at %s (Pattern: %s)", blockMatch.ToolName, blockMatch.JSONPath, blockMatch.RuleName),
@@ -258,8 +276,9 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 		}
 	}
 
-	result := Sanitize(rawResult, rules.Patterns)
+	result := SanitizeForDirection(rawResult, rules.Patterns, DirectionResponse)
 	if result.Blocked {
+		types.SetBlockedRule(ctx, result.BlockingRule)
 		return nil, mcp.NewError(
 			mcp.ErrDLPViolation,
 			fmt.Sprintf("DLP Policy Block: Sensitive data detected in response (Pattern: %s)", result.BlockingRule),
@@ -286,20 +305,19 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 			return nil, mcpErr
 		}
 		// Apply remaining audit and mask rules now that human approval has been granted.
-		result = applyAuditAndMask(rawResult, nil, rules.Patterns)
+		result = applyAuditAndMaskForDirection(rawResult, nil, rules.Patterns, DirectionResponse)
 	}
 
 	if result.Audited {
-		if meta, ok := ctx.Value(types.AuditMetadataKey).(*types.AuditMetadata); ok && meta != nil {
-			meta.AuditedRules = append(meta.AuditedRules, result.AuditedRules...)
-			if meta.FilterName == "" {
-				meta.FilterName = d.Name()
-			}
-		}
+		recordDLPAudit(ctx, d.Name(), result.AuditedRules)
 	}
 
 	if result.Modified {
-		resp.Result = json.RawMessage(result.Output)
+		raw, mcpErr := validateRedactedJSON(ctx, result.Output, mcp.ErrDLPViolation, "DLP Policy Block: Post-redaction response payload is invalid JSON")
+		if mcpErr != nil {
+			return nil, mcpErr
+		}
+		resp.Result = raw
 	}
 
 	return resp, nil
@@ -419,14 +437,22 @@ func compileBaselinePatterns(patterns []config.DLPPattern) ([]CompiledPattern, e
 		if err != nil {
 			return nil, err
 		}
-		act := Action(p.Action)
-		if act == "" {
-			act = ActionMask
+		act, err := ParseAction(p.Action)
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", p.Name, err)
+		}
+		dir, dirValid := NormalizeDirection(p.Direction)
+		if !dirValid {
+			slog.Warn("Invalid DLP baseline rule direction; failing closed to 'both'",
+				slog.String("rule", p.Name),
+				slog.String("direction", p.Direction),
+			)
 		}
 		compiled = append(compiled, CompiledPattern{
 			Name:        p.Name,
 			Regex:       re,
 			Action:      act,
+			Direction:   dir,
 			Placeholder: p.Placeholder,
 		})
 	}
@@ -476,24 +502,41 @@ func extractToolName(ctx context.Context, params json.RawMessage) string {
 	return ""
 }
 
+// Canonical baseline DLP regex patterns shared across runtime defaults and presets.
+const (
+	PrivateKeysRegex           = `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`
+	SensitiveFilesRegex        = `(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)`
+	SensitiveFileContentsRegex = `(?m)(?:(?:^|[\n\r"']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"']+)|(?i)(?:^|[\n\r"']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["'])?[^\s"'\\]{8,})`
+	AWSCredentialsRegex        = `(?i)(?P<prefix>["']?(?:aws_secret_access_key|aws_access_key_id)["']?\s*[:=]?\s*["']?)[A-Za-z0-9/+=]{16,}`
+)
+
 // DefaultBaselinePatterns returns the standard security DLP rules for credential and system file protection
 // in accordance with SPEC-SEC-002 (Section 4.4) and SEC-011.
 func DefaultBaselinePatterns() []config.DLPPattern {
 	return []config.DLPPattern{
 		{
-			Name:   "private_keys",
-			Regex:  `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`,
-			Action: "block",
+			Name:      "private_keys",
+			Regex:     PrivateKeysRegex,
+			Action:    "block",
+			Direction: string(DirectionBoth),
 		},
 		{
-			Name:   "sensitive_files",
-			Regex:  `(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)`,
-			Action: "block",
+			Name:      "sensitive_files",
+			Regex:     SensitiveFilesRegex,
+			Action:    "block",
+			Direction: string(DirectionRequest),
 		},
 		{
-			Name:   "aws_credentials",
-			Regex:  `(?i)["']?(aws_secret_access_key|aws_access_key_id)["']?\s*[:=]?\s*["']?[A-Za-z0-9/+=]{16,}["']?`,
-			Action: "mask",
+			Name:      "sensitive_file_contents",
+			Regex:     SensitiveFileContentsRegex,
+			Action:    "block",
+			Direction: string(DirectionResponse),
+		},
+		{
+			Name:      "aws_credentials",
+			Regex:     AWSCredentialsRegex,
+			Action:    "mask",
+			Direction: string(DirectionBoth),
 		},
 	}
 }

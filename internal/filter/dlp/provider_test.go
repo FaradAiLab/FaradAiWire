@@ -126,3 +126,54 @@ func BenchmarkAgentFileProvider_ResolveRules(b *testing.B) {
 		}
 	}
 }
+
+func TestAgentFileProvider_DirectionPlaceholderAndVerifyRejection(t *testing.T) {
+	tempDir := t.TempDir()
+	agentDir := filepath.Join(tempDir, "DirAgent", "current")
+	if err := os.MkdirAll(agentDir, 0755); err != nil {
+		t.Fatalf("failed to create agent dir: %v", err)
+	}
+
+	dlpFile := filepath.Join(agentDir, "dlp.json")
+	validPayload := `{
+		"enabled": true,
+		"patterns": [
+			{"name": "env_req", "regex": "\\.env", "action": "mask", "direction": "request", "placeholder": "[CUSTOM_ENV]"},
+			{"name": "typo_dir", "regex": "SECRET_[0-9]+", "action": "block", "direction": "req"}
+		]
+	}`
+	if err := os.WriteFile(dlpFile, []byte(validPayload), 0644); err != nil {
+		t.Fatalf("failed to write valid dlp.json: %v", err)
+	}
+
+	provider := NewAgentFileProvider(true, nil, nil, tempDir)
+	ctx := context.WithValue(context.Background(), types.AgentNameContextKey, "DirAgent")
+
+	rules := provider.ResolveRules(ctx)
+	if !rules.Enabled || len(rules.Patterns) != 2 {
+		t.Fatalf("expected 2 compiled patterns, got %+v", rules)
+	}
+	if rules.Patterns[0].Direction != DirectionRequest || rules.Patterns[0].Placeholder != "[CUSTOM_ENV]" {
+		t.Errorf("pattern[0] = (dir=%q, placeholder=%q), want (request, [CUSTOM_ENV])", rules.Patterns[0].Direction, rules.Patterns[0].Placeholder)
+	}
+	if rules.Patterns[1].Direction != DirectionBoth {
+		t.Errorf("expected typo direction 'req' to fail closed to 'both', got %q", rules.Patterns[1].Direction)
+	}
+
+	// Overwrite with Guard-only action "verify" -> Reload must reject and retain LKG cache.
+	invalidPayload := `{
+		"enabled": true,
+		"patterns": [
+			{"name": "bad_verify", "regex": "foo", "action": "verify"}
+		]
+	}`
+	if err := os.WriteFile(dlpFile, []byte(invalidPayload), 0644); err != nil {
+		t.Fatalf("failed to write invalid dlp.json: %v", err)
+	}
+	provider.Reload("DirAgent")
+
+	afterReload := provider.ResolveRules(ctx)
+	if len(afterReload.Patterns) != 2 || afterReload.Patterns[0].Name != "env_req" {
+		t.Fatalf("expected Reload to fail closed and retain LKG ruleset, got %+v", afterReload)
+	}
+}

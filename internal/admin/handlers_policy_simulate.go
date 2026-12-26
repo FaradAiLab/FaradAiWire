@@ -37,6 +37,7 @@ type PolicySimulateMatch struct {
 	RuleName      string `json:"rule_name"`
 	Category      string `json:"category"`
 	Action        string `json:"action"`
+	Direction     string `json:"direction,omitempty"`
 	Severity      string `json:"severity,omitempty"`
 	CWE           string `json:"cwe,omitempty"`
 	MatchText     string `json:"match_text"`
@@ -99,11 +100,12 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		compiled = append(compiled, dlp.CompiledPattern{
-			Name:     rule.Name,
-			Regex:    re,
-			Action:   rule.DefaultAction,
-			CWE:      rule.CWE,
-			Severity: rule.Severity,
+			Name:      rule.Name,
+			Regex:     re,
+			Action:    rule.DefaultAction,
+			Direction: rule.Direction,
+			CWE:       rule.CWE,
+			Severity:  rule.Severity,
 		})
 		compiledMeta = append(compiledMeta, rule)
 	}
@@ -146,6 +148,7 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 					RuleName:  rule.Name,
 					Category:  rule.Category,
 					Action:    string(rule.DefaultAction),
+					Direction: string(rule.Direction),
 					Severity:  rule.Severity,
 					CWE:       rule.CWE,
 					MatchText: req.Payload[loc[0]:loc[1]],
@@ -168,6 +171,7 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 							RuleName:      rule.Name,
 							Category:      rule.Category,
 							Action:        string(rule.DefaultAction),
+							Direction:     string(rule.Direction),
 							Severity:      rule.Severity,
 							CWE:           rule.CWE,
 							MatchText:     "(URL-decoded match)",

@@ -3,11 +3,53 @@ package dlp
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"unicode"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
 )
+
+// ReplaceLiteralPreservingPrefix replaces regex matches with a literal placeholder string
+// (without RE2 '$' template expansion). When the regex defines a named capture group "prefix",
+// the matched prefix bytes are preserved so delimiters such as quotes, slashes, or spaces stay intact.
+func ReplaceLiteralPreservingPrefix(re *regexp.Regexp, input, placeholder string) string {
+	out, _ := ReplaceLiteralPreservingPrefixChanged(re, input, placeholder)
+	return out
+}
+
+// ReplaceLiteralPreservingPrefixChanged replaces regex matches in a single scan pass and reports
+// whether any replacement occurred. It never performs RE2 '$' template expansion and preserves a
+// named "prefix" capture group when present.
+func ReplaceLiteralPreservingPrefixChanged(re *regexp.Regexp, input, placeholder string) (string, bool) {
+	if re == nil || input == "" {
+		return input, false
+	}
+	matches := re.FindAllStringSubmatchIndex(input, -1)
+	if len(matches) == 0 {
+		return input, false
+	}
+	prefixIdx := re.SubexpIndex("prefix")
+
+	var b strings.Builder
+	b.Grow(len(input))
+	last := 0
+	for _, m := range matches {
+		fullStart, fullEnd := m[0], m[1]
+		if fullStart < last {
+			continue
+		}
+		replaceStart := fullStart
+		if prefixIdx > 0 && 2*prefixIdx+1 < len(m) && m[2*prefixIdx] >= 0 {
+			replaceStart = m[2*prefixIdx+1]
+		}
+		b.WriteString(input[last:replaceStart])
+		b.WriteString(placeholder)
+		last = fullEnd
+	}
+	b.WriteString(input[last:])
+	return b.String(), true
+}
 
 // Match represents a single non-mutating DLP rule detection without modifying input or triggering HITL.
 type Match struct {
@@ -200,6 +242,12 @@ func FormatPlaceholder(name, custom string) string {
 // Pass 2: Check all 'audit' rules (non-mutating dry-run / monitor observation).
 // Pass 3: Apply in-place semantic redaction for matching 'mask' rules.
 func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
+	return SanitizeForDirection(input, patterns, DirectionBoth)
+}
+
+// SanitizeForDirection executes the multi-pass DLP algorithm while skipping rules whose Direction
+// does not apply to dir, avoiding per-call slice allocations on the hot path.
+func SanitizeForDirection(input string, patterns []CompiledPattern, dir RuleDirection) SanitizeResult {
 	if len(patterns) == 0 || input == "" {
 		return SanitizeResult{Output: input}
 	}
@@ -208,7 +256,11 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 
 	// Pass 1: Block rules take absolute precedence across all canonicalized variants
 	for _, target := range targets {
-		for _, p := range patterns {
+		for i := range patterns {
+			p := &patterns[i]
+			if !p.Direction.AppliesTo(dir) {
+				continue
+			}
 			if p.Action == ActionBlock && p.Regex != nil && p.Regex.MatchString(target) {
 				return SanitizeResult{
 					Blocked:      true,
@@ -223,6 +275,9 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 	for _, target := range targets {
 		for i := range patterns {
 			p := &patterns[i]
+			if !p.Direction.AppliesTo(dir) {
+				continue
+			}
 			if p.Action == ActionHITL && p.Regex != nil && p.Regex.MatchString(target) {
 				return SanitizeResult{
 					RequiresHITL:   true,
@@ -234,7 +289,7 @@ func Sanitize(input string, patterns []CompiledPattern) SanitizeResult {
 		}
 	}
 
-	return applyAuditAndMask(input, targets, patterns)
+	return applyAuditAndMaskForDirection(input, targets, patterns, dir)
 }
 
 // MaskForPreview redacts every non-audit rule match (mask, hitl, block) in input using semantic
@@ -253,8 +308,8 @@ func MaskForPreview(input string, patterns []CompiledPattern) string {
 			continue
 		}
 		placeholder := FormatPlaceholder(p.Name, p.Placeholder)
-		if p.Regex.MatchString(result) {
-			result = p.Regex.ReplaceAllString(result, placeholder)
+		if updated, changed := ReplaceLiteralPreservingPrefixChanged(p.Regex, result, placeholder); changed {
+			result = updated
 			continue
 		}
 		for _, decoded := range targets[1:] {
@@ -268,6 +323,12 @@ func MaskForPreview(input string, patterns []CompiledPattern) string {
 
 // applyAuditAndMask evaluates non-blocking Pass 2 (Audit) and Pass 3 (Mask) rules against input.
 func applyAuditAndMask(input string, targets []string, patterns []CompiledPattern) SanitizeResult {
+	return applyAuditAndMaskForDirection(input, targets, patterns, DirectionBoth)
+}
+
+// applyAuditAndMaskForDirection evaluates non-blocking Pass 2 (Audit) and Pass 3 (Mask) rules
+// matching dir without allocating a filtered pattern slice.
+func applyAuditAndMaskForDirection(input string, targets []string, patterns []CompiledPattern, dir RuleDirection) SanitizeResult {
 	if len(patterns) == 0 || input == "" {
 		return SanitizeResult{Output: input}
 	}
@@ -277,10 +338,17 @@ func applyAuditAndMask(input string, targets []string, patterns []CompiledPatter
 
 	// Pass 2: Audit rules (monitor only, zero payload modification)
 	var auditedRules []string
-	auditedSet := make(map[string]struct{})
+	var auditedSet map[string]struct{}
 	for _, target := range targets {
-		for _, p := range patterns {
+		for i := range patterns {
+			p := &patterns[i]
+			if !p.Direction.AppliesTo(dir) {
+				continue
+			}
 			if p.Action == ActionAudit && p.Regex != nil && p.Regex.MatchString(target) {
+				if auditedSet == nil {
+					auditedSet = make(map[string]struct{})
+				}
 				if _, seen := auditedSet[p.Name]; !seen {
 					auditedSet[p.Name] = struct{}{}
 					auditedRules = append(auditedRules, p.Name)
@@ -290,16 +358,22 @@ func applyAuditAndMask(input string, targets []string, patterns []CompiledPatter
 	}
 	audited := len(auditedRules) > 0
 
-	// Pass 3: Mask sanitization with semantic placeholders
+	// Pass 3: Mask sanitization with semantic placeholders (single regex scan pass per rule)
 	result := input
 	modified := false
 	var maskedRules []string
-	for _, p := range patterns {
-		if p.Action != ActionBlock && p.Action != ActionHITL && p.Action != ActionAudit && p.Regex != nil && p.Regex.MatchString(result) {
+	for i := range patterns {
+		p := &patterns[i]
+		if !p.Direction.AppliesTo(dir) {
+			continue
+		}
+		if p.Action != ActionBlock && p.Action != ActionHITL && p.Action != ActionAudit && p.Regex != nil {
 			placeholder := FormatPlaceholder(p.Name, p.Placeholder)
-			result = p.Regex.ReplaceAllString(result, placeholder)
-			modified = true
-			maskedRules = append(maskedRules, p.Name)
+			if updated, changed := ReplaceLiteralPreservingPrefixChanged(p.Regex, result, placeholder); changed {
+				result = updated
+				modified = true
+				maskedRules = append(maskedRules, p.Name)
+			}
 		}
 	}
 

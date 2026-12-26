@@ -27,6 +27,8 @@ var (
 	ErrInvalidRegex = errors.New("invalid regular expression syntax")
 	// ErrInvalidAction is returned when an unknown action is supplied.
 	ErrInvalidAction = errors.New("invalid dlp action: must be 'mask', 'block', 'hitl', or 'audit'")
+	// ErrInvalidDirection is returned when an unknown direction is supplied.
+	ErrInvalidDirection = errors.New("invalid dlp direction: must be 'request', 'response', or 'both'")
 	// ErrImmutableBuiltin is returned when attempting to delete or overwrite a builtin item.
 	ErrImmutableBuiltin = errors.New("cannot delete or modify immutable builtin policy rule or pack")
 	// ErrInvalidIdentifier is returned when an identifier contains illegal characters.
@@ -42,6 +44,28 @@ const (
 	ActionHITL  Action = dlp.ActionHITL
 	ActionAudit Action = dlp.ActionAudit
 )
+
+// Direction aliases dlp.RuleDirection for consistent rule directionality semantics.
+type Direction = dlp.RuleDirection
+
+const (
+	DirectionBoth     Direction = dlp.DirectionBoth
+	DirectionRequest  Direction = dlp.DirectionRequest
+	DirectionResponse Direction = dlp.DirectionResponse
+)
+
+// UnionDirection merges two rule directions fail-closed (request + response = both).
+func UnionDirection(a, b Direction) Direction {
+	na, okA := dlp.NormalizeDirection(string(a))
+	nb, okB := dlp.NormalizeDirection(string(b))
+	if !okA || !okB {
+		return DirectionBoth
+	}
+	if na == nb {
+		return na
+	}
+	return DirectionBoth
+}
 
 // ActionPrecedenceWeight returns the restriction hierarchy weight:
 // BLOCK (4) > HITL (3) > MASK (2) > AUDIT (1).
@@ -89,6 +113,7 @@ type DlpPatternRule struct {
 	Category      string    `json:"category"`
 	Regex         string    `json:"regex"`
 	DefaultAction Action    `json:"default_action"`
+	Direction     Direction `json:"direction,omitempty"`
 	CWE           string    `json:"cwe,omitempty"`
 	Severity      string    `json:"severity,omitempty"`
 	IsBuiltin     bool      `json:"is_builtin"`
@@ -116,9 +141,10 @@ type RuleOverride struct {
 
 // CustomPattern allows specifying agent-scoped regex rules without modifying global packs.
 type CustomPattern struct {
-	Name   string `json:"name"`
-	Regex  string `json:"regex"`
-	Action Action `json:"action"`
+	Name      string    `json:"name"`
+	Regex     string    `json:"regex"`
+	Action    Action    `json:"action"`
+	Direction Direction `json:"direction,omitempty"`
 }
 
 // ToolExemption defines directional bypass controls for an MCP tool.
@@ -181,6 +207,9 @@ func ValidateRule(rule *DlpPatternRule) error {
 	if !IsValidAction(rule.DefaultAction) {
 		return ErrInvalidAction
 	}
+	if _, ok := dlp.NormalizeDirection(string(rule.Direction)); !ok {
+		return fmt.Errorf("%w: %q", ErrInvalidDirection, rule.Direction)
+	}
 	if strings.TrimSpace(rule.Regex) == "" {
 		return errors.New("rule regex cannot be empty")
 	}
@@ -236,6 +265,9 @@ func ValidateAgentPolicyConfig(cfg *AgentPolicyConfig) error {
 		}
 		if !IsValidAction(cp.Action) {
 			return fmt.Errorf("invalid custom pattern action '%s': %w", cp.Action, ErrInvalidAction)
+		}
+		if _, ok := dlp.NormalizeDirection(string(cp.Direction)); !ok {
+			return fmt.Errorf("invalid custom pattern direction '%s': %w", cp.Direction, ErrInvalidDirection)
 		}
 		if _, err := regexp.Compile(cp.Regex); err != nil {
 			return fmt.Errorf("invalid custom pattern regex: %w", err)

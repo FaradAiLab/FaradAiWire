@@ -337,3 +337,58 @@ func TestDuckDBStore_Concurrency(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestDuckDBStore_Migrate_BackfillsDirectionOnLegacyTable(t *testing.T) {
+	store, err := OpenDuckDBStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to open in-memory duckdb store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	legacySchema := `
+	CREATE TABLE dlp_rules (
+		id VARCHAR PRIMARY KEY,
+		name VARCHAR NOT NULL,
+		description VARCHAR DEFAULT '',
+		category VARCHAR NOT NULL,
+		regex VARCHAR NOT NULL,
+		default_action VARCHAR NOT NULL,
+		cwe VARCHAR DEFAULT '',
+		severity VARCHAR DEFAULT 'MEDIUM',
+		is_builtin BOOLEAN DEFAULT FALSE,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO dlp_rules (id, name, category, regex, default_action, is_builtin) VALUES
+		('rule:cmd-substitution', 'Command Substitution Syntax', 'security', '\$\([^)]+\)', 'audit', TRUE),
+		('rule:db-sql-injection', 'SQLi', 'database', 'UNION SELECT', 'audit', TRUE),
+		('rule:db-dump-query', 'Catalog Probing', 'database', 'information_schema', 'audit', TRUE),
+		('rule:cloud-private-key', 'Private Key', 'cloud', 'BEGIN PRIVATE KEY', 'block', TRUE),
+		('rule:custom-sec', 'Custom Security Rule', 'security', 'custom_pat', 'block', FALSE);
+	`
+	if _, err := store.db.ExecContext(ctx, legacySchema); err != nil {
+		t.Fatalf("failed to seed legacy schema: %v", err)
+	}
+
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate failed on legacy table: %v", err)
+	}
+
+	want := map[string]Direction{
+		"rule:cmd-substitution":  DirectionRequest,
+		"rule:db-sql-injection":  DirectionRequest,
+		"rule:db-dump-query":     DirectionRequest,
+		"rule:cloud-private-key": DirectionBoth,
+		"rule:custom-sec":        DirectionBoth,
+	}
+	for id, wantDir := range want {
+		got, err := store.GetRule(ctx, id)
+		if err != nil {
+			t.Fatalf("GetRule(%s) failed: %v", id, err)
+		}
+		if got.Direction != wantDir {
+			t.Errorf("rule %s direction = %q, want %q", id, got.Direction, wantDir)
+		}
+	}
+}

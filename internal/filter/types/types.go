@@ -39,10 +39,14 @@ const (
 // UserContext represents the end-user metadata triggering the AI agent.
 type UserContext = types.UserContext
 
-// AuditMetadata records non-mutating audit observations and HITL resolution provenance across filter pipelines.
+// AuditMetadata records non-mutating audit observations, blocking rule attribution, and HITL
+// resolution provenance across a single MCP invocation's filter pipeline.
+// Concurrency invariant: owned by the single goroutine executing ProcessRequest/ProcessResponse;
+// it is not safe for concurrent mutation across goroutines without external synchronization.
 type AuditMetadata struct {
 	AuditedRules    []string
 	FilterName      string
+	BlockedRule     string
 	HumanApproved   bool
 	ApprovedBy      string
 	ApprovalChannel string
@@ -79,6 +83,16 @@ func SetHITLResolution(ctx context.Context, approved bool, approvedBy, channel s
 		meta.HumanApproved = approved
 		meta.ApprovedBy = approvedBy
 		meta.ApprovalChannel = channel
+	}
+}
+
+// SetBlockedRule records the concrete policy rule name responsible for blocking a request or response.
+func SetBlockedRule(ctx context.Context, rule string) {
+	if ctx == nil || rule == "" {
+		return
+	}
+	if meta := GetAuditMetadata(ctx); meta != nil {
+		meta.BlockedRule = rule
 	}
 }
 

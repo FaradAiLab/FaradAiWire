@@ -208,8 +208,8 @@ func TestValidateAgentPolicyConfig(t *testing.T) {
 		ToolExemptions: map[string]ToolExemption{
 			"trusted_internal_db_query": {Request: true, Response: false},
 		},
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
 	}
 
 	t.Run("valid configuration passes", func(t *testing.T) {
