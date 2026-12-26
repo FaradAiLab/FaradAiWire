@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -556,7 +557,21 @@ func TestExtractJSONFromSSEOrDirect_HandlesPayloadsAbove64KB(t *testing.T) {
 	}
 }
 
+func TestDialerHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	if os.Getenv("MOCK_MODE") == "stderr_crash_leak" {
+		_, _ = fmt.Fprintln(os.Stdout, "bad-stdout Bearer stdoutsecret777")
+		_, _ = fmt.Fprintf(os.Stderr, "stderr-crash postgres://u:stderrpgpass66@host/db %s\n", os.Getenv("CUSTOM_TOKEN"))
+		os.Exit(2)
+	}
+}
+
 func TestDialer_ScrubsStderrCrashTailStdoutAndStreamableURL(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "stderr_crash_leak")
+
 	var logBuf lockedLogBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -576,23 +591,21 @@ func TestDialer_ScrubsStderrCrashTailStdoutAndStreamableURL(t *testing.T) {
 
 	// 2. StdioDialer must capture redacted stderr tail on unexpected exit and redact non-JSON stdout.
 	stdioDialer := NewStdioDialer()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	sess := stdioDialer.Dial(ctx, agent.ProtocolConfig{
 		ID:           "stdio-leak-test",
 		Name:         "stdio-leak-test",
 		Type:         "stdio",
-		Command:      "/bin/sh",
-		URLOrCommand: "/bin/sh",
-		Args: []string{"-c",
-			`echo "bad-stdout Bearer stdoutsecret777"; echo "stderr-crash postgres://u:stderrpgpass66@host/db" >&2; exit 2`,
-		},
-		Env: []string{"CUSTOM_TOKEN=customenv555"},
+		Command:      os.Args[0],
+		URLOrCommand: os.Args[0],
+		Args:         []string{"-test.run=^TestDialerHelperProcess$"},
+		Env:          []string{"CUSTOM_TOKEN=customenv555"},
 	}, nil, "sess-2", nil)
 	if ch := sess.ProcExitCh(); ch != nil {
 		select {
 		case <-ch:
-		case <-time.After(2 * time.Second):
+		case <-time.After(4 * time.Second):
 			t.Fatal("timed out waiting for crashing stdio test subprocess")
 		}
 	}

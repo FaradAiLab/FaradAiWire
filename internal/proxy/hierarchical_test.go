@@ -30,6 +30,10 @@ func TestHelperProcess(t *testing.T) {
 	if mode == "crash_immediate" {
 		os.Exit(42)
 	}
+	if mode == "hang_silent" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
@@ -40,6 +44,10 @@ func TestHelperProcess(t *testing.T) {
 
 		if mode == "crash_on_first_request" {
 			os.Exit(1)
+		}
+		if mode == "reject_initialize" {
+			fmt.Println(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"bad init"}}`)
+			continue
 		}
 
 		var req mcp.Request

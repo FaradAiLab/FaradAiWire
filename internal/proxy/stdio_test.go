@@ -749,6 +749,9 @@ func (l *stdioRecordingAuditLogger) LogEvent(ev *filter.AuditEvent) {
 }
 
 func TestStdioProxy_SettingsCacheTimeoutPropagation(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "hang_silent")
+
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	t.Cleanup(func() {
@@ -756,14 +759,14 @@ func TestStdioProxy_SettingsCacheTimeoutPropagation(t *testing.T) {
 		_ = outW.Close()
 	})
 
-	p := NewStdioProxyWithIO("/bin/sh", []string{"-c", "cat >/dev/null"}, false, nil, inR, outW, nil)
+	p := NewStdioProxyWithIO(os.Args[0], []string{"-test.run=^TestHelperProcess$", "--"}, false, nil, inR, outW, nil)
 	sc := settings.NewCache(nil)
 	s := settings.DefaultOperationalSettings()
 	s.Timeouts.ToolExecutionTimeoutSec = 1
 	sc.Update(s)
 	p.SetSettingsCache(sc)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	doneCh := make(chan error, 1)
 	go func() {
@@ -785,7 +788,7 @@ func TestStdioProxy_SettingsCacheTimeoutPropagation(t *testing.T) {
 		if !strings.Contains(line, "deadline exceeded") {
 			t.Fatalf("expected deadline exceeded error response, got: %s", line)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("StdioProxy failed to propagate ToolExecutionTimeoutSec to UpstreamSession")
 	}
 
@@ -928,6 +931,9 @@ func TestStdioProxy_AutoRestartReplaysInitialize(t *testing.T) {
 }
 
 func TestStdioProxy_FailedInitializeIsNotCached(t *testing.T) {
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("MOCK_MODE", "reject_initialize")
+
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	t.Cleanup(func() {
@@ -937,8 +943,8 @@ func TestStdioProxy_FailedInitializeIsNotCached(t *testing.T) {
 
 	// Child always rejects initialize with a JSON-RPC error frame.
 	p := NewStdioProxyWithIO(
-		"/bin/sh",
-		[]string{"-c", `while IFS= read -r line; do echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"bad init"}}'; done`},
+		os.Args[0],
+		[]string{"-test.run=^TestHelperProcess$", "--"},
 		false,
 		nil,
 		inR,
@@ -946,7 +952,7 @@ func TestStdioProxy_FailedInitializeIsNotCached(t *testing.T) {
 		nil,
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	doneCh := make(chan error, 1)
 	go func() {
@@ -967,7 +973,7 @@ func TestStdioProxy_FailedInitializeIsNotCached(t *testing.T) {
 		if !strings.Contains(l, `"bad init"`) {
 			t.Fatalf("expected initialize error frame, got: %s", l)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for failed initialize response")
 	}
 
