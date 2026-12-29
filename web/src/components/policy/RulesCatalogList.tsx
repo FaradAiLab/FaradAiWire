@@ -3,12 +3,13 @@ import { DlpRule } from '../../types'
 import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
+import { dlpActionBadgeVariant } from './actionStyles'
 import { Search, Lock, Edit3, Trash2, Plus, Copy, Check, Play } from 'lucide-react'
 
 export interface RulesCatalogListProps {
   rules: DlpRule[]
   activeRuleId?: string | null
-  onCreateRule: () => void
+  onCreateRule?: () => void
   onEditRule: (rule: DlpRule) => void
   onDeleteRule: (rule: DlpRule) => void
   onTestRule?: (rule: DlpRule) => void
@@ -56,19 +57,11 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
     setTimeout(() => setCopiedId(null), 1500)
   }
 
-  const getActionBadge = (action: string) => {
-    switch (action?.toLowerCase()) {
-      case 'block':
-        return <Badge variant="rose" size="sm">BLOCK</Badge>
-      case 'hitl':
-        return <Badge variant="amber" size="sm">HITL</Badge>
-      case 'mask':
-        return <Badge variant="amber" size="sm">MASK</Badge>
-      case 'audit':
-      default:
-        return <Badge variant="cyan" size="sm">AUDIT</Badge>
-    }
-  }
+  const getActionBadge = (action: string) => (
+    <Badge variant={dlpActionBadgeVariant(action)} size="sm">
+      {(action || 'audit').toUpperCase()}
+    </Badge>
+  )
 
   return (
     <div className="space-y-4">
@@ -87,16 +80,18 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Plus className="w-4 h-4" />}
-            onClick={onCreateRule}
-          >
-            Create Custom Rule
-          </Button>
-        </div>
+        {onCreateRule && (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={onCreateRule}
+            >
+              Create Custom Rule
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Category Filter Pills (WCAG High-Contrast Fix) */}

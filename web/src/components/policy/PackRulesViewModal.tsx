@@ -4,6 +4,7 @@ import { Modal } from '../ui/Modal'
 import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
+import { dlpActionBadgeVariant } from './actionStyles'
 import { ShieldCheck, Lock } from 'lucide-react'
 
 export interface PackRulesViewModalProps {
@@ -106,16 +107,7 @@ export const PackRulesViewModal: React.FC<PackRulesViewModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
-                  <Badge
-                    variant={
-                      rule.default_action === 'block'
-                        ? 'rose'
-                        : rule.default_action === 'hitl' || rule.default_action === 'mask'
-                        ? 'amber'
-                        : 'cyan'
-                    }
-                    size="sm"
-                  >
+                  <Badge variant={dlpActionBadgeVariant(rule.default_action)} size="sm">
                     {rule.default_action}
                   </Badge>
 

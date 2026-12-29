@@ -13,6 +13,7 @@ import { api } from '../../api'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
+import { dlpActionBadgeVariant } from '../policy/actionStyles'
 import {
   ShieldCheck,
   Plus,
@@ -503,7 +504,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
               </span>
             </div>
             <span className="text-[11px] text-muted font-sans hidden sm:inline">
-              Precedence: <strong className="text-rose-500 font-mono">BLOCK(3)</strong> &gt; <strong className="text-amber-500 font-mono">MASK(2)</strong> &gt; <strong className="text-cyan-500 font-mono">AUDIT(1)</strong>
+              Precedence: <strong className="text-rose-500 font-mono">BLOCK(4)</strong> &gt; <strong className="text-indigo-500 font-mono">HITL(3)</strong> &gt; <strong className="text-amber-500 font-mono">MASK(2)</strong> &gt; <strong className="text-cyan-500 font-mono">AUDIT(1)</strong>
             </span>
           </div>
 
@@ -545,7 +546,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
 
               {/* Action Filter Pills */}
               <div className="flex items-center gap-1 shrink-0 font-sans">
-                {(['all', 'block', 'mask', 'audit'] as const).map((act) => (
+                {(['all', 'block', 'hitl', 'mask', 'audit'] as const).map((act) => (
                   <button
                     key={act}
                     type="button"
@@ -676,16 +677,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                           </td>
 
                           <td className="p-3">
-                            <Badge
-                              variant={
-                                rule.resolved_action === 'block'
-                                  ? 'rose'
-                                  : rule.resolved_action === 'mask'
-                                  ? 'amber'
-                                  : 'cyan'
-                              }
-                              size="sm"
-                            >
+                            <Badge variant={dlpActionBadgeVariant(rule.resolved_action)} size="sm">
                               {rule.resolved_action.toUpperCase()}
                             </Badge>
                           </td>
@@ -701,6 +693,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                               className="px-2.5 py-1 rounded-lg bg-surface border border-subtle text-xs font-mono text-primary focus:ring-1 focus:ring-accent focus:outline-none cursor-pointer"
                             >
                               <option value="mask">MASK</option>
+                              <option value="hitl">HITL</option>
                               <option value="block">BLOCK</option>
                               <option value="audit">AUDIT</option>
                             </select>
@@ -956,6 +949,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                   className="flex-1 px-3 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-primary focus:ring-1 focus:ring-accent focus:outline-none font-mono cursor-pointer"
                 >
                   <option value="mask">MASK</option>
+                  <option value="hitl">HITL</option>
                   <option value="block">BLOCK</option>
                   <option value="audit">AUDIT</option>
                 </select>
@@ -990,10 +984,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                       {pat.regex}
                     </code>
                     <DirectionBadge direction={pat.direction} />
-                    <Badge
-                      variant={pat.action === 'block' ? 'rose' : pat.action === 'mask' ? 'amber' : 'cyan'}
-                      size="sm"
-                    >
+                    <Badge variant={dlpActionBadgeVariant(pat.action)} size="sm">
                       {pat.action.toUpperCase()}
                     </Badge>
                   </div>

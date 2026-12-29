@@ -51,7 +51,7 @@ const VALID_TABS: readonly TabId[] = [
 const resolveCanonicalTab = (rawHash: string): TabId => {
   const clean = rawHash.replace('#', '')
   if (clean === 'tools') return 'protocols'
-  if (clean === 'policy-packs' || clean === 'guards') return 'guardrails'
+  if (clean === 'policy-packs' || clean === 'dlp-rules' || clean === 'policies' || clean === 'guards') return 'guardrails'
   if (clean === 'audit' || clean.startsWith('audit/')) return 'audit'
   if (VALID_TABS.includes(clean as TabId)) return clean as TabId
   return 'overview'
@@ -67,7 +67,8 @@ const resolveAuditSubTab = (rawHash: string): AuditSubTab => {
 const resolveGuardrailSubTab = (rawHash: string): GuardrailSubTab | null => {
   const clean = rawHash.replace('#', '')
   if (clean === 'guards') return 'guard'
-  if (clean === 'policy-packs') return 'dlp'
+  if (clean === 'dlp-rules' || clean === 'policies') return 'rules'
+  if (clean === 'policy-packs') return 'packs'
   return null
 }
 
@@ -80,9 +81,9 @@ const getInitialTab = (): TabId => {
 
 const getInitialGuardrailSubTab = (): GuardrailSubTab => {
   if (typeof window !== 'undefined') {
-    return resolveGuardrailSubTab(window.location.hash) ?? 'dlp'
+    return resolveGuardrailSubTab(window.location.hash) ?? 'packs'
   }
-  return 'dlp'
+  return 'packs'
 }
 
 const getInitialAuditSubTab = (): AuditSubTab => {
@@ -231,7 +232,8 @@ export const App: React.FC = () => {
   const handleGuardrailSubTabChange = useCallback((subTab: GuardrailSubTab) => {
     setGuardrailSubTab(subTab)
     if (typeof window !== 'undefined') {
-      window.location.hash = subTab === 'guard' ? 'guards' : 'policy-packs'
+      window.location.hash =
+        subTab === 'guard' ? 'guards' : subTab === 'rules' ? 'dlp-rules' : 'policy-packs'
     }
   }, [])
 
@@ -363,6 +365,7 @@ export const App: React.FC = () => {
           <SecurityGuardrailsTab
             initialSubTab={guardrailSubTab}
             onSubTabChange={handleGuardrailSubTabChange}
+            onPolicyPackCountChange={setPolicyPackCount}
           />
         )
       case 'skill-audit':

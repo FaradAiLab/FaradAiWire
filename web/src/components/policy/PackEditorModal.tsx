@@ -4,6 +4,7 @@ import { Modal } from '../ui/Modal'
 import { Input } from '../ui/Input'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Badge'
+import { dlpActionBadgeVariant } from './actionStyles'
 import { ShieldCheck, AlertCircle, Search } from 'lucide-react'
 
 export interface PackEditorModalProps {
@@ -229,16 +230,7 @@ export const PackEditorModal: React.FC<PackEditorModalProps> = ({
                       <Badge variant="neutral" size="sm">
                         {rule.category}
                       </Badge>
-                      <Badge
-                        variant={
-                          rule.default_action === 'block'
-                            ? 'rose'
-                            : rule.default_action === 'mask'
-                            ? 'amber'
-                            : 'cyan'
-                        }
-                        size="sm"
-                      >
+                      <Badge variant={dlpActionBadgeVariant(rule.default_action)} size="sm">
                         {rule.default_action}
                       </Badge>
                     </div>

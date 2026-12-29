@@ -4,6 +4,7 @@ import { api } from '../../api'
 import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
+import { dlpActionBadgeVariant } from './actionStyles'
 import {
   Play,
   Sparkles,
@@ -33,7 +34,7 @@ const PRESET_SAMPLES = [
   {
     label: 'Cloud Credential',
     category: 'cloud',
-    text: 'Deploying with AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE and secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    text: 'Deploying with AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE and AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
   },
   {
     label: 'Financial Card',
@@ -46,19 +47,6 @@ const PRESET_SAMPLES = [
     text: 'National ID verification for resident with QID: 28463401928 at Doha branch.',
   },
 ]
-
-const actionBadgeVariant = (action: string): 'rose' | 'indigo' | 'amber' | 'cyan' => {
-  switch (action) {
-    case 'block':
-      return 'rose'
-    case 'hitl':
-      return 'indigo'
-    case 'mask':
-      return 'amber'
-    default:
-      return 'cyan'
-  }
-}
 
 export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
   rules,
@@ -227,7 +215,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                 {activeRule.category}
               </Badge>
               <DirectionBadge direction={activeRule.direction} />
-              <Badge variant={actionBadgeVariant(activeRule.default_action)} size="sm">
+              <Badge variant={dlpActionBadgeVariant(activeRule.default_action)} size="sm">
                 DEFAULT: {activeRule.default_action}
               </Badge>
               {activeRule.severity && (
@@ -379,7 +367,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {m.direction && <DirectionBadge direction={m.direction} />}
-                    <Badge variant={actionBadgeVariant(m.action)} size="sm">
+                    <Badge variant={dlpActionBadgeVariant(m.action)} size="sm">
                       {m.action}
                     </Badge>
                   </div>

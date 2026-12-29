@@ -151,6 +151,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
               className="w-full px-3 py-2 rounded-xl bg-surface border border-subtle text-xs font-mono text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
             >
               <option value="mask">MASK (Redact / Sanitize)</option>
+              <option value="hitl">HITL (Ask Human Approval)</option>
               <option value="block">BLOCK (Immediate 403 Stop)</option>
               <option value="audit">AUDIT (Log & Allow)</option>
             </select>
