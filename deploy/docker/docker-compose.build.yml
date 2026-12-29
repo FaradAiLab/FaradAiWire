@@ -1,0 +1,9 @@
+# Local development override — build FaradAiWire from local source instead of pulling GHCR.
+# Usage: docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
+
+services:
+  faradaiwire:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: faradaiwire:local

@@ -10,11 +10,31 @@ This deployment runs **FaradAiWire** as a hardened, HTTP/SSE-only MCP Security G
 
 ## Quick Start
 
-1. Build and start the gateway:
+Official multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry at `ghcr.io/faradailab/faradaiwire`.
+
+### Option A: One-Line `docker run`
+
+```bash
+docker run -d --name faradaiwire -p 127.0.0.1:19410:19410 -p 127.0.0.1:19415:19415 -v faradaiwire_data:/data ghcr.io/faradailab/faradaiwire:latest
+```
+
+*(On Linux Docker Engine, add `--add-host=host.docker.internal:host-gateway` if you want the container to reach Ollama running on the host.)*
+
+Retrieve your **Bootstrap Master Key** and Magic Link URL (works both interactively and in pipes without `-it`):
+
+```bash
+docker exec faradaiwire faradaiwire token
+```
+
+### Option B: Docker Compose
+
+1. Pull and start the gateway (binds `127.0.0.1:19420:19410` and `127.0.0.1:19425:19415` to avoid conflicts with a host-native daemon):
 
    ```bash
-   docker compose -f deploy/docker/docker-compose.yml up -d --build
+   docker compose -f deploy/docker/docker-compose.yml up -d
    ```
+
+   *(To build from local source instead of pulling GHCR, add the override file: `docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build`.)*
 
 2. Retrieve the **Bootstrap Master Key** & Magic Link URL matching the host port mapped in `docker-compose.yml` (`127.0.0.1:19425:19415` for Admin, `127.0.0.1:19420:19410` for Ingress):
 
@@ -24,11 +44,11 @@ This deployment runs **FaradAiWire** as a hardened, HTTP/SSE-only MCP Security G
 
    *(If you started the container without `docker-compose.yml` or with a custom name/port, replace `faradaiwire` with your container name from `docker ps` and pass your mapped Admin host port to `--port`. Rotate the key with `--rotate`.)*
 
-   Open the printed **Magic Link** (`http://127.0.0.1:19425/admin/dashboard?token=...`) to exchange the token into an `HttpOnly; SameSite=Lax` admin session cookie cleanly stripped from your URL bar (`303 See Other` + `Referrer-Policy: no-referrer`), or paste the `faw_live_...` Admin key into the Web Console unlock dialog. Session cookies are signed with an ephemeral in-memory key, so restarting the container requires signing in again.
+   Open the printed **Magic Link** (`http://127.0.0.1:19425/admin/dashboard?token=...` for Compose, or `:19415` for `docker run`) to exchange the token into an `HttpOnly; SameSite=Lax` admin session cookie cleanly stripped from your URL bar (`303 See Other` + `Referrer-Policy: no-referrer`), or paste the `faw_live_...` Admin key into the Web Console unlock dialog. Session cookies are signed with an ephemeral in-memory key, so restarting the container requires signing in again.
 
 3. Connect AI agents or upstream HTTP/SSE MCP servers:
    - **Upstream Tool Sources:** In the Admin Console (**Tool Sources -> Custom Tool Source**), register internal **Remote SSE** (`http://mcp-service:8080/sse`) or **Streamable HTTP** (`http://mcp-service:8080/mcp`) endpoints.
-   - **Downstream AI Agents:** Generate a scoped `Agent` API key and connect your agent frameworks from the host to `http://127.0.0.1:19420/sse/<profile>` (or `http://127.0.0.1:19420/mcp/<profile>`), or from other containers on the same Docker network to `http://faradaiwire:19410/sse/<profile>`, with `Authorization: Bearer <token>`.
+   - **Downstream AI Agents:** Generate a scoped `Agent` API key and connect your agent frameworks from the host to `http://127.0.0.1:19420/sse/<profile>` (or `http://127.0.0.1:19420/mcp/<profile>` with Compose; `:19410` with `docker run`), or from other containers on the same Docker network to `http://faradaiwire:19410/sse/<profile>`, with `Authorization: Bearer <token>`.
 
 ## Supported vs. Disabled Features in Docker
 
@@ -44,7 +64,7 @@ This deployment runs **FaradAiWire** as a hardened, HTTP/SSE-only MCP Security G
 - To run the bundled FaradAiGuard sidecar container alongside the gateway:
 
   ```bash
-  docker compose -f deploy/docker/docker-compose.yml --profile guard up -d --build
+  docker compose -f deploy/docker/docker-compose.yml --profile guard up -d
   ```
 
 ## Persistence Verification
@@ -52,6 +72,11 @@ This deployment runs **FaradAiWire** as a hardened, HTTP/SSE-only MCP Security G
 Because `/data` is backed by the named volume `faradaiwire_data`, you can destroy and recreate the container without losing configuration, keys, agents, or DuckDB audit telemetry:
 
 ```bash
+# Upgrade to latest image
+docker compose -f deploy/docker/docker-compose.yml pull
+docker compose -f deploy/docker/docker-compose.yml up -d
+
+# Or recreate without pulling
 docker compose -f deploy/docker/docker-compose.yml down
 docker compose -f deploy/docker/docker-compose.yml up -d
 ```

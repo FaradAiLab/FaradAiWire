@@ -1,6 +1,6 @@
 ---
 title: "Installation Guide"
-description: "Deploy FaradAiWire via Homebrew, POSIX shell installer, PowerShell, or compile from source."
+description: "Deploy FaradAiWire via Homebrew, POSIX shell installer, PowerShell, Docker (GHCR), or compile from source."
 ---
 
 # Installation Guide 📦
@@ -112,47 +112,67 @@ make run
 
 ### 6. Docker (HTTP/SSE-only)
 
-Run FaradAiWire as a hardened containerized gateway. There is no pre-built registry image yet; Docker Compose builds it from source (`faradaiwire:local`).
+Run FaradAiWire as a hardened containerized gateway using the official multi-arch GHCR image (`ghcr.io/faradailab/faradaiwire:latest`, supporting `linux/amd64` and `linux/arm64`).
 
 > [!IMPORTANT]
 > The image sets `FARADAI_WIRE_ALLOW_STDIO=false`. Containers can only front **Remote SSE** and **Streamable HTTP** MCP servers; local `stdio` tools (`npx`, `python`, `git`) are not supported and no Node.js/Python/Git toolchain is shipped. Use a native install (channels 1–5) for stdio tools.
 
-**Requirements:** Docker Engine with Compose v2 and a clone of the repository.
+**Quick Start (`docker run`):**
+
+```bash
+docker run -d --name faradaiwire -p 127.0.0.1:19410:19410 -p 127.0.0.1:19415:19415 -v faradaiwire_data:/data ghcr.io/faradailab/faradaiwire:latest
+```
+
+*(On Linux Docker Engine, add `--add-host=host.docker.internal:host-gateway` if you want the container to reach Ollama running on the host.)*
+
+Retrieve the **Bootstrap Master Key** and Magic Link (works both interactively and in pipes without `-it`):
+
+```bash
+docker exec faradaiwire faradaiwire token
+```
+
+**Or with Docker Compose** (binds host `19420`/`19425` to avoid colliding with a host-native daemon):
 
 ```bash
 git clone https://github.com/FaradAiLab/FaradAiWire.git && cd FaradAiWire
 
-# Build and start the gateway
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+# Pull and start the official GHCR image
+docker compose -f deploy/docker/docker-compose.yml up -d
+
+# Or build from local source instead of pulling GHCR
+docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
 ```
 
-1. **Get the admin key and Magic Link.** On first start a `faw_live_...` Admin Bootstrap Key is generated (only its masked prefix appears in logs). Pass `--port 19425` to match the host port mapped in `deploy/docker/docker-compose.yml`:
+1. **Get the admin key and Magic Link.** On first start a `faw_live_...` Admin Bootstrap Key is generated (only its masked prefix appears in logs). For Compose, pass `--port 19425` to match its mapped host port:
 
    ```bash
    docker exec faradaiwire faradaiwire token --port 19425
    ```
 
-   Open the printed Magic Link (`http://127.0.0.1:19425/admin/dashboard?token=...`) or paste the key into the Web Console unlock dialog. Rotate with `faradaiwire token --rotate --port 19425`.
+   Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...` for `docker run`, or `:19425` for Compose) or paste the key into the Web Console unlock dialog. Rotate with `faradaiwire token --rotate` (add `--port 19425` for Compose).
 
-2. **Register upstreams and connect agents.** In the Web Console (**Tool Sources → Custom Tool Source**) add Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers. Create an `Agent` API key and point host agents at `http://127.0.0.1:19420/sse/<profile>` (or `http://faradaiwire:19410/sse/<profile>` from other containers) with `Authorization: Bearer <agent-key>`.
+2. **Register upstreams and connect agents.** In the Web Console (**Tool Sources → Custom Tool Source**) add Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers. Create an `Agent` API key and point host agents at `http://127.0.0.1:19410/sse/<profile>` (or `:19420` for Compose, or `http://faradaiwire:19410/sse/<profile>` from other containers) with `Authorization: Bearer <agent-key>`.
 
 3. **Optional AI Guard.** Inside containers, FaradAiWire automatically detects the container runtime and defaults Ollama discovery to `http://host.docker.internal:11434`. To also start the bundled FaradAiGuard sidecar:
 
    ```bash
-   docker compose -f deploy/docker/docker-compose.yml --profile guard up -d --build
+   docker compose -f deploy/docker/docker-compose.yml --profile guard up -d
    ```
 
 **Details**
 
 | Item | Value |
 | :--- | :--- |
+| Image | `ghcr.io/faradailab/faradaiwire:latest` (`linux/amd64`, `linux/arm64`) |
+| Ports (`docker run`) | Host `127.0.0.1:19410 -> 19410` (ingress), `127.0.0.1:19415 -> 19415` (admin) |
 | Ports (Compose) | Host `127.0.0.1:19420 -> 19410` (ingress), `127.0.0.1:19425 -> 19415` (admin) |
 | Persistent data | Named volume `faradaiwire_data` mounted at `/data` (`FARADAI_WIRE_HOME=/data`: config, keys, agents, DuckDB, logs) |
 | User | Non-root UID `10001` |
 | Health check | `GET /health` on the ingress port |
 
-**Upgrade:** `git pull && docker compose -f deploy/docker/docker-compose.yml up -d --build` (data persists in the volume).
-**Stop:** `docker compose -f deploy/docker/docker-compose.yml down` (add `-v` to also delete the data volume).
+**Upgrade (`docker run`):** `docker pull ghcr.io/faradailab/faradaiwire:latest && docker rm -f faradaiwire` then re-run the `docker run` command (data persists in `faradaiwire_data`).
+**Upgrade (Compose):** `docker compose -f deploy/docker/docker-compose.yml pull && docker compose -f deploy/docker/docker-compose.yml up -d` (data persists in the volume).
+**Stop (Compose):** `docker compose -f deploy/docker/docker-compose.yml down` (add `-v` to also delete the data volume).
 
 > [!WARNING]
 > For remote or multi-user exposure, change the port bindings in `docker-compose.yml` only behind TLS termination (Caddy, Nginx, or a cloud load balancer) in front of `:19410` and `:19415`.

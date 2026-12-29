@@ -7,7 +7,7 @@ FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 COPY web/ ./
 RUN npm run build
@@ -19,12 +19,17 @@ FROM golang:1.25-bookworm AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/faradaiwire ./cmd/faradaiwire
+ARG VERSION=""
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    LDFLAGS="-s -w"; \
+    if [ -n "${VERSION}" ]; then LDFLAGS="${LDFLAGS} -X main.version=${VERSION}"; fi; \
+    CGO_ENABLED=1 go build -trimpath -ldflags="${LDFLAGS}" -o /out/faradaiwire ./cmd/faradaiwire
 
 # ==============================================================================
 # Stage 3: Minimal Containerized Security Gateway runtime (zero Node/Python/Git)
@@ -41,6 +46,20 @@ RUN apt-get update \
 
 COPY --from=go-builder /out/faradaiwire /usr/local/bin/faradaiwire
 COPY config.example.yaml /etc/faradaiwire/config.example.yaml
+
+# Local builds without --build-arg VERSION keep internal/config.Version inside the binary
+# while labeling the image "dev". CI passes the release tag to both stages so they match.
+ARG VERSION="dev"
+ARG REVISION="unknown"
+ARG CREATED="unknown"
+LABEL org.opencontainers.image.title="FaradAiWire" \
+      org.opencontainers.image.description="FaradAiWire Containerized MCP Security Gateway (HTTP/SSE-only)" \
+      org.opencontainers.image.url="https://github.com/FaradAiLab/FaradAiWire" \
+      org.opencontainers.image.source="https://github.com/FaradAiLab/FaradAiWire" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
 
 ENV FARADAI_WIRE_HOME=/data \
     FARADAI_WIRE_HOST=0.0.0.0 \

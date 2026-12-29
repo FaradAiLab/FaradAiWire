@@ -8,13 +8,22 @@
 .scratch
 .codegraph
 
-# Docs & planning artifacts (not compiled into binary)
+# Docs, deployment manifests & planning artifacts (not compiled into binary)
 docs/
+deploy/
 tasks/
 rules/
 SPEC.md
 CONTEXT.md
 GLOSSARY.md
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md
+install.sh
+install.ps1
+uninstall.sh
+uninstall.ps1
 
 # Local binaries & test artifacts
 faradaiwire

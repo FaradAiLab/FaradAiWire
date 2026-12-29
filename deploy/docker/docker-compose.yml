@@ -1,14 +1,11 @@
 # FaradAiWire Containerized Security Gateway
-# Start:           docker compose -f deploy/docker/docker-compose.yml up -d --build
-# Get Admin Key:   docker exec faradaiwire faradaiwire token
-# Custom port:     docker exec faradaiwire faradaiwire token --port <host_port>
+# Start (GHCR):    docker compose -f deploy/docker/docker-compose.yml up -d
+# Build locally:   docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
+# Get Admin Key:   docker exec faradaiwire faradaiwire token --port 19425
 
 services:
   faradaiwire:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    image: faradaiwire:local
+    image: ghcr.io/faradailab/faradaiwire:latest
     container_name: faradaiwire
     restart: unless-stopped
     ports:

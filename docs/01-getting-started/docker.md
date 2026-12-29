@@ -17,57 +17,76 @@ FaradAiWire supports two deployment topologies:
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start (GHCR & Docker Compose)
 
-There is no pre-built registry image yet; Compose builds `faradaiwire:local` from source.
+Official multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry at `ghcr.io/faradailab/faradaiwire`.
 
-**Requirements:** Docker Engine with Compose v2 and a clone of the repository.
+### Option A: One-Line `docker run`
+
+```bash
+docker run -d --name faradaiwire -p 127.0.0.1:19410:19410 -p 127.0.0.1:19415:19415 -v faradaiwire_data:/data ghcr.io/faradailab/faradaiwire:latest
+```
+
+*(On Linux Docker Engine, add `--add-host=host.docker.internal:host-gateway` to reach host Ollama.)*
+
+### Option B: Docker Compose
+
+**Requirements:** Docker Engine with Compose v2 (clone the repo or download `deploy/docker/docker-compose.yml` standalone).
 
 ```bash
 git clone https://github.com/FaradAiLab/FaradAiWire.git
 cd FaradAiWire
 
-# Build and start the gateway
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+# Pull and start the gateway from GHCR
+docker compose -f deploy/docker/docker-compose.yml up -d
+
+# Or build from local source instead of pulling GHCR
+docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
 ```
 
 ### Default Port Mapping
 
-`deploy/docker/docker-compose.yml` binds host ports **`19420`** and **`19425`** to container ports `19410` and `19415` on `127.0.0.1` so the container can run safely alongside a host-native `faradaiwire` daemon without port conflicts:
+`docker run` exposes the native ports (`19410`/`19415`). `deploy/docker/docker-compose.yml` shifts host bindings to **`19420`** and **`19425`** on `127.0.0.1` so the container can run safely alongside a host-native `faradaiwire` daemon without port conflicts:
 
-| Plane | Host Binding (Compose) | Container Port | Purpose |
-| :--- | :--- | :--- | :--- |
-| **Proxy Ingress** | `127.0.0.1:19420` | `19410` | Agent JSON-RPC traffic (`/mcp/{profile}`, `/sse/{profile}`, `/message`, `/health`) |
-| **Admin Console** | `127.0.0.1:19425` | `19415` | Web Console, Admin REST API, `/ws`, `/admin/metrics`, `/admin/readyz` |
+| Plane | Host Binding (`docker run`) | Host Binding (Compose) | Container Port | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **Proxy Ingress** | `127.0.0.1:19410` | `127.0.0.1:19420` | `19410` | Agent JSON-RPC traffic (`/mcp/{profile}`, `/sse/{profile}`, `/message`, `/health`) |
+| **Admin Console** | `127.0.0.1:19415` | `127.0.0.1:19425` | `19415` | Web Console, Admin REST API, `/ws`, `/admin/metrics`, `/admin/readyz` |
 
 ### Retrieve the Bootstrap Master Key & Magic Link
 
-On first start, FaradAiWire generates an `Admin`-role Bootstrap Master Key (`faw_live_...`) and prints only its masked prefix to container logs (**Zero-Bleed Bootstrap**). Retrieve the full key and a one-click Magic Link matching the Compose host port:
+On first start, FaradAiWire generates an `Admin`-role Bootstrap Master Key (`faw_live_...`) and prints only its masked prefix to container logs (**Zero-Bleed Bootstrap**). Retrieve the full key and a one-click Magic Link matching your mapped Admin host port (works both interactively and in pipes without `-it`):
 
 ```bash
+# Option A (docker run on :19415)
+docker exec faradaiwire faradaiwire token
+
+# Option B (Docker Compose on :19425)
 docker exec faradaiwire faradaiwire token --port 19425
 ```
 
-- Open the printed Magic Link (`http://127.0.0.1:19425/admin/dashboard?token=...`) to sign in. The token is exchanged for an `HttpOnly; SameSite=Lax` `faw_admin_session` cookie and stripped from your browser URL bar (`303 See Other`).
+- Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...` for `docker run`, or `http://127.0.0.1:19425/admin/dashboard?token=...` for Compose) to sign in. The token is exchanged for an `HttpOnly; SameSite=Lax` `faw_admin_session` cookie and stripped from your browser URL bar (`303 See Other`).
 - Rotate the Admin key at any time with:
   ```bash
-  docker exec faradaiwire faradaiwire token --rotate --port 19425
+  docker exec faradaiwire faradaiwire token --rotate              # docker run (:19415)
+  docker exec faradaiwire faradaiwire token --rotate --port 19425 # Compose (:19425)
   ```
 
 > [!NOTE]
-> Admin session cookies are signed with an **ephemeral in-memory key** regenerated on every startup. Restarting or recreating the container invalidates existing browser sessions—re-authenticate once via Magic Link or `faradaiwire token --port 19425`.
+> Admin session cookies are signed with an **ephemeral in-memory key** regenerated on every startup. Restarting or recreating the container invalidates existing browser sessions—re-authenticate once via Magic Link or `faradaiwire token` (adding `--port 19425` for Compose).
 
 ---
 
 ## Connecting Upstreams & Agents
 
-1. **Register Remote Tool Sources:** Open the Web Console (`http://127.0.0.1:19425/admin/dashboard`) → **Tool Sources → Custom Tool Source** and add your Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers.
+1. **Register Remote Tool Sources:** Open the Web Console (`http://127.0.0.1:19415/admin/dashboard` for `docker run`, or `:19425` for Compose) → **Tool Sources → Custom Tool Source** and add your Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers.
 2. **Mint an Ingress `Agent` API Key:** Open **Settings → API Keys** (or call `POST /admin/api-keys`) to create a scoped `role: "Agent"` key (`faw_live_...`).
 3. **Connect Agents:**
-   - **From the host (HTTP/SSE):** `http://127.0.0.1:19420/mcp/<profile>` or `http://127.0.0.1:19420/sse/<profile>` with `Authorization: Bearer <agent-key>`.
+   - **From the host (HTTP/SSE):** `http://127.0.0.1:19410/mcp/<profile>` or `http://127.0.0.1:19410/sse/<profile>` (use `:19420` for Compose) with `Authorization: Bearer <agent-key>`.
    - **From the host via `connect` bridge:**
      ```bash
-     faradaiwire connect --host 127.0.0.1 --port 19420 --no-spawn --profile default
+     faradaiwire connect --host 127.0.0.1 --port 19410 --no-spawn --profile default # docker run
+     faradaiwire connect --host 127.0.0.1 --port 19420 --no-spawn --profile default # Compose
      ```
    - **From another container on the same Docker network:** `http://faradaiwire:19410/mcp/<profile>` or `http://faradaiwire:19410/sse/<profile>`.
 
@@ -98,7 +117,7 @@ FaradAiWire automatically checks `/.dockerenv` and `/run/.containerenv` at runti
 - **Host Ollama (default):** `DefaultOllamaURL()` resolves to `http://host.docker.internal:11434`. Compose includes `extra_hosts: ["host.docker.internal:host-gateway"]` so Linux hosts reach Ollama seamlessly. Override with `FARADAI_WIRE_GUARD_OLLAMA_URL`.
 - **Bundled FaradAiGuard sidecar:** Start both containers on the same Compose network (`http://faradai-guard:8088`):
   ```bash
-  docker compose -f deploy/docker/docker-compose.yml --profile guard up -d --build
+  docker compose -f deploy/docker/docker-compose.yml --profile guard up -d
   ```
 - **Custom OpenAI-compatible / vLLM endpoint:** Configure in **Web Console → AI Guard** (`POST /admin/guards/configure` or `POST /admin/guards/models/{id}/connect`). Endpoint URLs are validated (`400 INVALID_ENDPOINT_URL` on malformed values).
 
@@ -128,7 +147,7 @@ When running behind a reverse proxy:
 
 ```bash
 # Upgrade (preserves /data volume)
-git pull && docker compose -f deploy/docker/docker-compose.yml up -d --build
+docker compose -f deploy/docker/docker-compose.yml pull && docker compose -f deploy/docker/docker-compose.yml up -d
 
 # Stop (preserves /data volume)
 docker compose -f deploy/docker/docker-compose.yml down

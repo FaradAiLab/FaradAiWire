@@ -80,12 +80,12 @@ faradaiwire run
 
 ### 🐳 Docker (Containerized Security Gateway)
 ```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+docker run -d --name faradaiwire -p 127.0.0.1:19410:19410 -p 127.0.0.1:19415:19415 -v faradaiwire_data:/data ghcr.io/faradailab/faradaiwire:latest
 
 # Retrieve your Bootstrap Master Key & Magic Link:
 docker exec faradaiwire faradaiwire token
 ```
-*If you map a custom host port for the Admin Console (e.g. `19425:19415`), pass `--port 19425` so the Magic Link matches your host port. See [deploy/docker/README.md](deploy/docker/README.md) for the full containerized setup guide.*
+*For Docker Compose (including the optional `--profile guard` sidecar) and local source builds (`docker-compose.build.yml`), see [deploy/docker/README.md](deploy/docker/README.md). If you map a custom host port for the Admin Console (e.g. `19425:19415` in Compose), pass `--port 19425` so the Magic Link matches your host port.*
 
 ### 🛠️ Build from Source (Go 1.25+)
 ```bash

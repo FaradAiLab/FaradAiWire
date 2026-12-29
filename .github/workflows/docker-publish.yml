@@ -1,0 +1,332 @@
+name: Publish Docker Image (GHCR)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.10 or v0.2.0-rc.1)'
+        required: false
+        type: string
+      ref:
+        description: 'Optional git ref/tag/SHA to build (defaults to the dispatched ref)'
+        required: false
+        type: string
+      update_latest:
+        description: 'Update the :latest tag for stable releases (ignored for pre-releases; set false when backfilling older versions)'
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/faradailab/faradaiwire
+
+jobs:
+  prepare:
+    name: Resolve Image Metadata
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      major_minor: ${{ steps.meta.outputs.major_minor }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      update_latest: ${{ steps.meta.outputs.update_latest }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      revision: ${{ steps.meta.outputs.revision }}
+      created: ${{ steps.meta.outputs.created }}
+    steps:
+      - name: Checkout Target Ref & Tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Validate Version & Compute Tags
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VER: ${{ inputs.version }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          RAW_VER="${INPUT_VER}"
+          if [ -z "$RAW_VER" ]; then
+            if [ "$REF_TYPE" = "tag" ]; then
+              RAW_VER="$REF_NAME"
+            else
+              echo "Error: 'version' input is required when dispatching from a branch (${REF_NAME})." >&2
+              exit 1
+            fi
+          fi
+          case "$RAW_VER" in
+            *$'\n'*|*$'\r'*)
+              echo "Invalid version: contains newline" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$RAW_VER" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            echo "Invalid semver version format: ${RAW_VER} (expected vX.Y.Z or vX.Y.Z-prerelease)" >&2
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PRERELEASE="${BASH_REMATCH[5]:-}"
+          VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+          IS_PRERELEASE="false"
+          if [ -n "$PRERELEASE" ]; then
+            VERSION="${VERSION}-${PRERELEASE}"
+            IS_PRERELEASE="true"
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_TYPE" = "tag" ] && [ -z "$INPUT_REF" ] && [ -n "$INPUT_VER" ] && [ "$VERSION" != "$REF_NAME" ]; then
+            echo "Error: version input (${VERSION}) does not match dispatched tag (${REF_NAME}). Pass 'ref' explicitly to build a different tag or commit." >&2
+            exit 1
+          fi
+          CHECKOUT_REF="${INPUT_REF:-$DEFAULT_REF}"
+          REVISION="$(git rev-parse HEAD)"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_TYPE" != "tag" ] && [ -z "$INPUT_REF" ]; then
+            echo "::notice::Dispatching ${VERSION} from branch ${REF_NAME} at commit ${REVISION}."
+          fi
+          MAJOR_MINOR="${MAJOR}.${MINOR}"
+          UPDATE_LATEST="false"
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              if [ "${INPUT_UPDATE_LATEST:-true}" = "true" ]; then
+                UPDATE_LATEST="true"
+              fi
+            else
+              HIGHEST_STABLE="$( { git tag -l 'v*.*.*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; printf '%s\n' "$VERSION"; } | sort -V | tail -n 1 )"
+              if [ "$HIGHEST_STABLE" = "$VERSION" ]; then
+                UPDATE_LATEST="true"
+              else
+                echo "::notice::Stable tag ${VERSION} is older than ${HIGHEST_STABLE}; skipping :latest tag update."
+              fi
+            fi
+          fi
+          CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          {
+            echo "version=${VERSION}"
+            echo "major_minor=${MAJOR_MINOR}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "update_latest=${UPDATE_LATEST}"
+            echo "checkout_ref=${CHECKOUT_REF}"
+            echo "revision=${REVISION}"
+            echo "created=${CREATED}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved VERSION=${VERSION}, MAJOR_MINOR=${MAJOR_MINOR}, IS_PRERELEASE=${IS_PRERELEASE}, UPDATE_LATEST=${UPDATE_LATEST}, CHECKOUT_REF=${CHECKOUT_REF}, REVISION=${REVISION}, CREATED=${CREATED}"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push by Digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            REVISION=${{ needs.prepare.outputs.revision }}
+            CREATED=${{ needs.prepare.outputs.created }}
+          labels: |
+            org.opencontainers.image.title=FaradAiWire
+            org.opencontainers.image.description=FaradAiWire Containerized MCP Security Gateway (HTTP/SSE-only)
+            org.opencontainers.image.url=https://github.com/FaradAiLab/FaradAiWire
+            org.opencontainers.image.source=https://github.com/FaradAiLab/FaradAiWire
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.revision }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.created }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=faradaiwire-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=faradaiwire-${{ matrix.arch }}
+
+      - name: Export Image Digest
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image digest from buildx: ${IMAGE_DIGEST}" >&2
+            exit 1
+          fi
+          HASH="${IMAGE_DIGEST#sha256:}"
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${HASH}"
+
+      - name: Upload Digest Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create Multi-Arch Manifest & Attest
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download Digest Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and Push Multi-Arch Manifest List
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MAJOR_MINOR: ${{ needs.prepare.outputs.major_minor }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          UPDATE_LATEST: ${{ needs.prepare.outputs.update_latest }}
+          CREATED: ${{ needs.prepare.outputs.created }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          DIGEST_FILES=(/tmp/digests/*)
+          if [ "${#DIGEST_FILES[@]}" -ne 2 ]; then
+            echo "Expected exactly 2 digest files (amd64 & arm64), found ${#DIGEST_FILES[@]}." >&2
+            ls -la /tmp/digests || true
+            exit 1
+          fi
+          SOURCES=()
+          for f in "${DIGEST_FILES[@]}"; do
+            HASH="$(basename "$f")"
+            if [[ ! "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid digest filename: ${HASH}" >&2
+              exit 1
+            fi
+            SOURCES+=("${IMAGE_NAME}@sha256:${HASH}")
+          done
+          TAG_ARGS=(-t "${IMAGE_NAME}:${VERSION}")
+          if [ "${IS_PRERELEASE}" = "false" ]; then
+            TAG_ARGS+=(-t "${IMAGE_NAME}:${MAJOR_MINOR}")
+            if [ "${UPDATE_LATEST}" = "true" ]; then
+              TAG_ARGS+=(-t "${IMAGE_NAME}:latest")
+            fi
+          fi
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            --annotation "index:org.opencontainers.image.title=FaradAiWire" \
+            --annotation "index:org.opencontainers.image.description=FaradAiWire Containerized MCP Security Gateway (HTTP/SSE-only)" \
+            --annotation "index:org.opencontainers.image.url=https://github.com/FaradAiLab/FaradAiWire" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/FaradAiLab/FaradAiWire" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${REVISION}" \
+            --annotation "index:org.opencontainers.image.created=${CREATED}" \
+            "${SOURCES[@]}"
+
+      - name: Inspect Manifest & Write Summary
+        id: inspect
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MAJOR_MINOR: ${{ needs.prepare.outputs.major_minor }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          UPDATE_LATEST: ${{ needs.prepare.outputs.update_latest }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}"
+          DIGEST="$(docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}" --format '{{.Manifest.Digest}}')"
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid manifest digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published Multi-Arch Docker Image"
+            echo ""
+            echo "- **Digest:** \`${DIGEST}\`"
+            echo "- **Revision:** \`${REVISION}\`"
+            echo "- **Pre-release:** \`${IS_PRERELEASE}\`"
+            echo "- **Updated \`:latest\`:** \`${UPDATE_LATEST}\`"
+            echo "- **Tags:**"
+            echo "  - \`${IMAGE_NAME}:${VERSION}\`"
+            if [ "${IS_PRERELEASE}" = "false" ]; then
+              echo "  - \`${IMAGE_NAME}:${MAJOR_MINOR}\`"
+              if [ "${UPDATE_LATEST}" = "true" ]; then
+                echo "  - \`${IMAGE_NAME}:latest\`"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest Build Provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.inspect.outputs.digest }}
+          push-to-registry: true
