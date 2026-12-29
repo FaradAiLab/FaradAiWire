@@ -3,10 +3,13 @@ package audit
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 )
 
 // EpistemicDisclaimer states the static analysis scope honesty guarantee.
@@ -42,13 +45,34 @@ const DefaultMaxIssuesPerFile = 100
 // DefaultMaxIssuesPerTarget bounds emitted issues across an entire scan target (uniform CLI + HTTP default).
 const DefaultMaxIssuesPerTarget = 500
 
-// AuditOptions configures severity gating, caller-side rule disabling, finding caps, and remote timeouts.
+// AuditOptions configures severity gating, caller-side rule disabling, finding caps, remote timeouts, and optional L2 AI Guard inspection.
 type AuditOptions struct {
-	FailOn             string
-	DisabledRules      []string
-	Timeout            time.Duration
-	MaxIssuesPerFile   int // 0 uses DefaultMaxIssuesPerFile; negative disables cap
-	MaxIssuesPerTarget int // 0 uses DefaultMaxIssuesPerTarget; negative disables cap
+	FailOn              string
+	DisabledRules       []string
+	Timeout             time.Duration
+	MaxIssuesPerFile    int           // 0 uses DefaultMaxIssuesPerFile; negative disables cap
+	MaxIssuesPerTarget  int           // 0 uses DefaultMaxIssuesPerTarget; negative disables cap
+	EnableL1            *bool         // nil defaults to true (offline CLI backwards compatibility)
+	EnableL2            *bool         // nil defaults to false (offline CLI backwards compatibility)
+	GuardManager        guard.Manager // Optional L2 AI Guard provider; nil treated as unavailable when EnableL2 is true
+	L2MaxBytes          int           // <= 0 uses DefaultL2MaxBytesPerSkill (128 KiB)
+	L2MaxChunks         int           // <= 0 uses DefaultL2MaxChunksPerSkill (32)
+	L2ChunkMaxBytes     int           // <= 0 uses guard.DefaultContractChunkMaxBytes
+	L2ChunkOverlapBytes int           // <= 0 uses guard.DefaultContractChunkOverlapBytes
+}
+
+func (o AuditOptions) l1Enabled() bool {
+	if o.EnableL1 == nil {
+		return true
+	}
+	return *o.EnableL1
+}
+
+func (o AuditOptions) l2Enabled() bool {
+	if o.EnableL2 == nil {
+		return false
+	}
+	return *o.EnableL2
 }
 
 // DefaultAuditOptions returns the standard v2 audit options (--fail-on high, 30s remote timeout).
@@ -89,6 +113,15 @@ type AuditReport struct {
 	RootPath          string                  `json:"-"`
 	Verdict           Verdict                 `json:"verdict"`
 	DurationMs        int64                   `json:"duration_ms"`
+	L1DurationMs      int64                   `json:"l1_duration_ms"`
+	L2DurationMs      int64                   `json:"l2_duration_ms"`
+	LayersRequested   []string                `json:"layers_requested"`
+	LayersExecuted    []string                `json:"layers_executed"`
+	L2GuardStatus     L2GuardStatus           `json:"l2_guard_status"`
+	L2Notice          string                  `json:"l2_notice,omitempty"`
+	L2Truncated       bool                    `json:"l2_truncated"`
+	L2UnscannedFiles  []string                `json:"l2_unscanned_files"`
+	L2ChunksScanned   int                     `json:"-"`
 	ScannedFilesCount int                     `json:"scanned_files_count"`
 	FilesByLanguage   map[string]int          `json:"files_by_language"`
 	Skills            []SkillReport           `json:"skills"`
@@ -115,14 +148,22 @@ type AuditRunSummary struct {
 
 // AuditRunReport is the canonical v2 JSON output envelope (schema_version: "2.0").
 type AuditRunReport struct {
-	SchemaVersion string          `json:"schema_version"`
-	Verdict       Verdict         `json:"verdict"`
-	FailOn        string          `json:"fail_on"`
-	DisabledRules []string        `json:"disabled_rules"`
-	Disclaimer    string          `json:"disclaimer"`
-	DurationMs    int64           `json:"duration_ms"`
-	Summary       AuditRunSummary `json:"summary"`
-	Targets       []*AuditReport  `json:"targets"`
+	SchemaVersion    string          `json:"schema_version"`
+	Verdict          Verdict         `json:"verdict"`
+	FailOn           string          `json:"fail_on"`
+	DisabledRules    []string        `json:"disabled_rules"`
+	Disclaimer       string          `json:"disclaimer"`
+	DurationMs       int64           `json:"duration_ms"`
+	L1DurationMs     int64           `json:"l1_duration_ms"`
+	L2DurationMs     int64           `json:"l2_duration_ms"`
+	LayersRequested  []string        `json:"layers_requested"`
+	LayersExecuted   []string        `json:"layers_executed"`
+	L2GuardStatus    L2GuardStatus   `json:"l2_guard_status"`
+	L2Notice         string          `json:"l2_notice,omitempty"`
+	L2Truncated      bool            `json:"l2_truncated"`
+	L2UnscannedFiles []string        `json:"l2_unscanned_files"`
+	Summary          AuditRunSummary `json:"summary"`
+	Targets          []*AuditReport  `json:"targets"`
 }
 
 // AllIssues returns a copy of all flattened issues across all skill clusters in the target report.
@@ -160,6 +201,35 @@ func (r *AuditReport) HasUnscannedFiles() bool {
 	return false
 }
 
+// NewErrorAuditReport constructs an AuditReport representing a target-level failure with non-nil slices.
+func NewErrorAuditReport(target, errMsg string, opts AuditOptions) *AuditReport {
+	layersRequested := make([]string, 0, 2)
+	if opts.l1Enabled() {
+		layersRequested = append(layersRequested, "l1")
+	}
+	if opts.l2Enabled() {
+		layersRequested = append(layersRequested, "l2")
+	}
+	l2Status := L2GuardStatusDisabled
+	if opts.l2Enabled() {
+		l2Status = L2GuardStatusUnavailable
+	}
+	return &AuditReport{
+		Target:           target,
+		RootPath:         target,
+		Verdict:          VerdictError,
+		LayersRequested:  layersRequested,
+		LayersExecuted:   []string{},
+		L2GuardStatus:    l2Status,
+		L2UnscannedFiles: []string{},
+		FilesByLanguage:  map[string]int{},
+		Skills:           []SkillReport{},
+		Error:            errMsg,
+		PassedCategories: map[ThreatCategory]bool{},
+		FailedCategories: map[ThreatCategory]int{},
+	}
+}
+
 // AuditDirectory scans a local file or directory using DefaultAuditOptions.
 func AuditDirectory(root string) (*AuditReport, error) {
 	return AuditDirectoryWithOptions(context.Background(), root, DefaultAuditOptions())
@@ -172,6 +242,12 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		return nil, err
 	}
 	startTime := time.Now()
+
+	enableL1 := opts.l1Enabled()
+	enableL2 := opts.l2Enabled()
+	if !enableL1 && !enableL2 {
+		return nil, ErrInvalidDetectionLayers
+	}
 
 	failOn, err := ParseSeverity(opts.FailOn)
 	if err != nil {
@@ -193,9 +269,12 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 
 	disabledMap, disabledList := normalizeDisabledRules(opts.DisabledRules)
 
-	rules, err := loadCatalogShared()
-	if err != nil {
-		return nil, fmt.Errorf("load audit catalog: %w", err)
+	var rules []AuditRule
+	if enableL1 {
+		rules, err = loadCatalogShared()
+		if err != nil {
+			return nil, fmt.Errorf("load audit catalog: %w", err)
+		}
 	}
 
 	plan, err := DiscoverTargetContext(ctx, root)
@@ -203,9 +282,22 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		return nil, err
 	}
 
+	layersRequested := make([]string, 0, 2)
+	if enableL1 {
+		layersRequested = append(layersRequested, "l1")
+	}
+	if enableL2 {
+		layersRequested = append(layersRequested, "l2")
+	}
+	layersExecuted := make([]string, 0, 2)
+
 	report := &AuditReport{
 		Target:           root,
 		RootPath:         root,
+		LayersRequested:  layersRequested,
+		LayersExecuted:   layersExecuted,
+		L2GuardStatus:    L2GuardStatusDisabled,
+		L2UnscannedFiles: []string{},
 		FilesByLanguage:  make(map[string]int),
 		Skills:           make([]SkillReport, 0, len(plan.Skills)),
 		SkippedLockfiles: plan.SkippedLockfiles,
@@ -219,10 +311,27 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		report.PassedCategories[c] = true
 	}
 
+	var skillTexts [][]skillTextFile
+	var skillBytesRetained []int
+	l2MaxBytes := opts.L2MaxBytes
+	if l2MaxBytes <= 0 {
+		l2MaxBytes = DefaultL2MaxBytesPerSkill
+	}
+	l1Failed := false
+	if enableL2 {
+		skillTexts = make([][]skillTextFile, len(plan.Skills))
+		skillBytesRetained = make([]int, len(plan.Skills))
+	}
+
 	targetIssuesEmitted := 0
 	targetDroppedFailed := false
 
-	for _, dSkill := range plan.Skills {
+	var l1Start time.Time
+	if enableL1 {
+		l1Start = time.Now()
+	}
+
+	for sIdx, dSkill := range plan.Skills {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -244,6 +353,9 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 
 			switch df.Kind {
 			case FileKindBinary:
+				if !enableL1 {
+					continue
+				}
 				sr.ScannedFilesCount++
 				report.ScannedFilesCount++
 				var fileIssues []Issue
@@ -277,6 +389,9 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 				})
 
 			case FileKindArchive:
+				if !enableL1 {
+					continue
+				}
 				sr.ScannedFilesCount++
 				report.ScannedFilesCount++
 				var fileIssues []Issue
@@ -324,6 +439,46 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 				report.ScannedFilesCount++
 				report.FilesByLanguage[df.Language]++
 
+				if enableL2 && !l1Failed && len(content) > 0 {
+					rem := l2MaxBytes - skillBytesRetained[sIdx]
+					if rem <= 0 {
+						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
+							RelPath:  df.RelPath,
+							Language: df.Language,
+							NonEmpty: true,
+						})
+					} else if len(content) > rem {
+						clipped := truncateUTF8Bytes(content, rem)
+						skillBytesRetained[sIdx] += len(clipped)
+						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
+							RelPath:       df.RelPath,
+							Language:      df.Language,
+							Content:       clipped,
+							NonEmpty:      true,
+							ByteTruncated: true,
+						})
+					} else {
+						skillBytesRetained[sIdx] += len(content)
+						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
+							RelPath:  df.RelPath,
+							Language: df.Language,
+							Content:  content,
+							NonEmpty: true,
+						})
+					}
+				}
+
+				if !enableL1 {
+					sr.ScannedFiles = append(sr.ScannedFiles, ScannedFileSummary{
+						Path:     df.RelPath,
+						Language: df.Language,
+						Bytes:    int64(len(content)),
+						Lines:    countNormalizedLines(content),
+						Status:   "clean",
+					})
+					continue
+				}
+
 				ext := strings.ToLower(filepath.Ext(df.RelPath))
 				fileIssues, scanErr := scanTextContent(ctx, df.RelPath, ext, content, rules, disabledMap)
 				if scanErr != nil {
@@ -353,7 +508,17 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 			}
 		}
 
-		sr.Verdict = computeSkillVerdict(sr.Issues, sr.UnscannedFiles, failRank, len(disabledList) > 0, sr.IssuesTruncated, skillDroppedFailed)
+		if enableL1 {
+			sr.Verdict = computeSkillVerdict(sr.Issues, sr.UnscannedFiles, failRank, len(disabledList) > 0, sr.IssuesTruncated, skillDroppedFailed)
+			if sr.Verdict == VerdictFailed || skillDroppedFailed {
+				l1Failed = true
+				skillTexts = nil
+			}
+		} else if len(sr.UnscannedFiles) > 0 {
+			sr.Verdict = VerdictIncomplete
+		} else {
+			sr.Verdict = VerdictPassed
+		}
 		for _, iss := range sr.Issues {
 			report.Issues = append(report.Issues, iss)
 			report.FailedCategories[iss.Category]++
@@ -362,8 +527,141 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 		report.Skills = append(report.Skills, sr)
 	}
 
-	report.Verdict = aggregateTargetVerdict(report.Skills, failRank, len(disabledList) > 0, report.IssuesTruncated, targetDroppedFailed)
-	report.DurationMs = time.Since(startTime).Milliseconds()
+	if enableL1 {
+		report.L1DurationMs = nonNegMs(time.Since(l1Start))
+		report.LayersExecuted = append(report.LayersExecuted, "l1")
+	}
+
+	l1TargetVerdict := aggregateTargetVerdict(report.Skills, failRank, len(disabledList) > 0, report.IssuesTruncated, targetDroppedFailed)
+
+	switch {
+	case !enableL2:
+		report.L2GuardStatus = L2GuardStatusDisabled
+		report.Verdict = l1TargetVerdict
+
+	case !isGuardManagerAvailable(opts.GuardManager):
+		report.L2GuardStatus = L2GuardStatusUnavailable
+		report.L2Notice = "AI Guard L2 engine is unavailable or not running."
+		if enableL1 {
+			report.Verdict = l1TargetVerdict
+		} else {
+			for sIdx := range report.Skills {
+				report.L2UnscannedFiles = append(report.L2UnscannedFiles, remainingNonEmptyPaths(skillTexts[sIdx], 0)...)
+				report.Skills[sIdx].Verdict = VerdictIncomplete
+			}
+			report.Error = report.L2Notice
+			report.Verdict = VerdictError
+		}
+
+	case enableL1 && l1TargetVerdict == VerdictFailed:
+		report.L2GuardStatus = L2GuardStatusSkippedStaticFail
+		report.Verdict = l1TargetVerdict
+
+	default:
+		l2Start := time.Now()
+		anyL2Threat := false
+		anyL2Truncated := false
+		l2Outage := false
+		var l2OutageErr error
+
+		for sIdx := range report.Skills {
+			outcome, l2Err := runSkillL2Scan(
+				ctx,
+				opts.GuardManager,
+				report.Skills[sIdx].Name,
+				skillTexts[sIdx],
+				opts.L2MaxBytes,
+				opts.L2MaxChunks,
+				opts.L2ChunkMaxBytes,
+				opts.L2ChunkOverlapBytes,
+			)
+			if l2Err != nil {
+				return nil, l2Err
+			}
+			report.L2ChunksScanned += outcome.ChunksScanned
+
+			if outcome.Issue != nil {
+				anyL2Threat = true
+				iss := *outcome.Issue
+				report.Skills[sIdx].Issues = append(report.Skills[sIdx].Issues, iss)
+				report.Issues = append(report.Issues, iss)
+				report.FailedCategories[iss.Category]++
+				report.PassedCategories[iss.Category] = false
+				for fIdx := range report.Skills[sIdx].ScannedFiles {
+					if report.Skills[sIdx].ScannedFiles[fIdx].Path == iss.FilePath {
+						report.Skills[sIdx].ScannedFiles[fIdx].Status = "flagged"
+						break
+					}
+				}
+				report.Skills[sIdx].Verdict = VerdictFailed
+				break
+			}
+
+			if outcome.OutageErr != nil {
+				l2Outage = true
+				l2OutageErr = outcome.OutageErr
+				report.L2UnscannedFiles = append(report.L2UnscannedFiles, outcome.UnscannedFiles...)
+				for remIdx := sIdx + 1; remIdx < len(report.Skills); remIdx++ {
+					report.L2UnscannedFiles = append(report.L2UnscannedFiles, remainingNonEmptyPaths(skillTexts[remIdx], 0)...)
+				}
+				if !enableL1 {
+					for remIdx := sIdx; remIdx < len(report.Skills); remIdx++ {
+						if report.Skills[remIdx].Verdict != VerdictFailed {
+							report.Skills[remIdx].Verdict = VerdictIncomplete
+						}
+					}
+				}
+				break
+			}
+
+			if outcome.Truncated {
+				anyL2Truncated = true
+				report.L2UnscannedFiles = append(report.L2UnscannedFiles, outcome.UnscannedFiles...)
+				if report.Skills[sIdx].Verdict == VerdictPassed {
+					report.Skills[sIdx].Verdict = VerdictPassedPartial
+				}
+			}
+		}
+
+		report.L2DurationMs = nonNegMs(time.Since(l2Start))
+
+		if l2Outage {
+			slog.WarnContext(ctx, "skill audit L2 guard unavailable",
+				slog.Int("unscanned_files", len(report.L2UnscannedFiles)),
+				slog.String("error", RedactCredentialsInText(l2OutageErr.Error())),
+			)
+			report.L2GuardStatus = L2GuardStatusUnavailable
+			report.L2Notice = classifyL2OutageNotice(l2OutageErr)
+			if enableL1 {
+				if anyL2Threat {
+					report.Verdict = VerdictFailed
+				} else {
+					report.Verdict = l1TargetVerdict
+				}
+			} else {
+				if anyL2Threat {
+					report.Verdict = VerdictFailed
+				} else if report.L2ChunksScanned == 0 {
+					report.Error = report.L2Notice
+					report.Verdict = VerdictError
+				} else {
+					report.Verdict = VerdictIncomplete
+				}
+			}
+		} else {
+			report.LayersExecuted = append(report.LayersExecuted, "l2")
+			if anyL2Truncated {
+				report.L2GuardStatus = L2GuardStatusPartial
+				report.L2Truncated = true
+				report.L2Notice = "L2 semantic scan reached per-skill budget cap (128 KiB or 32 chunks); some files were partially or not inspected."
+			} else {
+				report.L2GuardStatus = L2GuardStatusCompleted
+			}
+			report.Verdict = aggregateTargetVerdict(report.Skills, failRank, len(disabledList) > 0, report.IssuesTruncated, targetDroppedFailed)
+		}
+	}
+
+	report.DurationMs = nonNegMs(time.Since(startTime))
 	return report, nil
 }
 
@@ -499,7 +797,21 @@ func BuildAuditRunReport(targets []*AuditReport, opts AuditOptions) *AuditRunRep
 	hasFail := false
 	hasIncomplete := false
 	hasError := false
+	hasL2OnlyError := false
+	hasPartial := false
 	var totalDurationMs int64
+	var l1DurationMs int64
+	var l2DurationMs int64
+	reqSet := make(map[string]bool, 2)
+	execSet := make(map[string]bool, 2)
+	l2Truncated := false
+	l2UnscannedSeen := make(map[string]bool)
+	l2UnscannedFiles := []string{}
+	var l2Notice string
+	l2Status := L2GuardStatusDisabled
+	l2StatusSeen := false
+	enableL1 := opts.l1Enabled()
+	enableL2 := opts.l2Enabled()
 
 	for _, t := range targets {
 		if t == nil {
@@ -508,22 +820,56 @@ func BuildAuditRunReport(targets []*AuditReport, opts AuditOptions) *AuditRunRep
 			continue
 		}
 		totalDurationMs += t.DurationMs
+		l1DurationMs += t.L1DurationMs
+		l2DurationMs += t.L2DurationMs
+		for _, lr := range t.LayersRequested {
+			reqSet[lr] = true
+		}
+		for _, le := range t.LayersExecuted {
+			execSet[le] = true
+		}
+		if t.L2Truncated {
+			l2Truncated = true
+			hasPartial = true
+		}
+		for _, uf := range t.L2UnscannedFiles {
+			if !l2UnscannedSeen[uf] {
+				l2UnscannedSeen[uf] = true
+				l2UnscannedFiles = append(l2UnscannedFiles, uf)
+			}
+		}
+		if l2Notice == "" && t.L2Notice != "" {
+			l2Notice = t.L2Notice
+		}
+		if t.L2GuardStatus != "" {
+			l2Status = mergeL2GuardStatus(l2Status, t.L2GuardStatus, l2StatusSeen)
+			l2StatusSeen = true
+		}
+
 		switch t.Verdict {
 		case VerdictFailed:
 			hasFail = true
 		case VerdictIncomplete:
 			hasIncomplete = true
+		case VerdictPassedPartial:
+			hasPartial = true
 		case VerdictError:
 			summary.TargetsErrored++
 			hasError = true
+			if !enableL1 && t.L2ChunksScanned == 0 {
+				hasL2OnlyError = true
+			}
 		}
 		for _, sk := range t.Skills {
 			summary.SkillsTotal++
 			summary.IssuesTotal += len(sk.Issues)
 			summary.UnscannedFilesTotal += len(sk.UnscannedFiles)
 			switch sk.Verdict {
-			case VerdictPassed, VerdictPassedPartial:
+			case VerdictPassed:
 				summary.SkillsPassed++
+			case VerdictPassedPartial:
+				summary.SkillsPassed++
+				hasPartial = true
 			case VerdictFailed:
 				summary.SkillsFailed++
 				hasFail = true
@@ -543,28 +889,90 @@ func BuildAuditRunReport(targets []*AuditReport, opts AuditOptions) *AuditRunRep
 		}
 	}
 
+	if len(reqSet) == 0 {
+		if enableL1 {
+			reqSet["l1"] = true
+		}
+		if enableL2 {
+			reqSet["l2"] = true
+		}
+	}
+	layersRequested := make([]string, 0, 2)
+	if reqSet["l1"] {
+		layersRequested = append(layersRequested, "l1")
+	}
+	if reqSet["l2"] {
+		layersRequested = append(layersRequested, "l2")
+	}
+	layersExecuted := make([]string, 0, 2)
+	if execSet["l1"] {
+		layersExecuted = append(layersExecuted, "l1")
+	}
+	if execSet["l2"] {
+		layersExecuted = append(layersExecuted, "l2")
+	}
+	if !l2StatusSeen {
+		if enableL2 {
+			l2Status = L2GuardStatusUnavailable
+		} else {
+			l2Status = L2GuardStatusDisabled
+		}
+	}
+
 	overall := VerdictPassed
 	switch {
 	case hasFail:
 		overall = VerdictFailed
-	case hasError && summary.SkillsTotal == 0:
+	case (hasError && summary.SkillsTotal == 0) || hasL2OnlyError:
 		overall = VerdictError
 	case hasError || hasIncomplete:
 		overall = VerdictIncomplete
-	case len(disabledList) > 0:
+	case len(disabledList) > 0 || hasPartial:
 		overall = VerdictPassedPartial
 	}
 
 	return &AuditRunReport{
-		SchemaVersion: "2.0",
-		Verdict:       overall,
-		FailOn:        strings.ToLower(failOn),
-		DisabledRules: disabledList,
-		Disclaimer:    EpistemicDisclaimer,
-		DurationMs:    totalDurationMs,
-		Summary:       summary,
-		Targets:       targets,
+		SchemaVersion:    "2.0",
+		Verdict:          overall,
+		FailOn:           strings.ToLower(failOn),
+		DisabledRules:    disabledList,
+		Disclaimer:       EpistemicDisclaimer,
+		DurationMs:       totalDurationMs,
+		L1DurationMs:     l1DurationMs,
+		L2DurationMs:     l2DurationMs,
+		LayersRequested:  layersRequested,
+		LayersExecuted:   layersExecuted,
+		L2GuardStatus:    l2Status,
+		L2Notice:         l2Notice,
+		L2Truncated:      l2Truncated,
+		L2UnscannedFiles: l2UnscannedFiles,
+		Summary:          summary,
+		Targets:          targets,
 	}
+}
+
+func l2StatusPriority(s L2GuardStatus) int {
+	switch s {
+	case L2GuardStatusUnavailable:
+		return 5
+	case L2GuardStatusPartial:
+		return 4
+	case L2GuardStatusCompleted:
+		return 3
+	case L2GuardStatusSkippedStaticFail:
+		return 2
+	case L2GuardStatusDisabled:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func mergeL2GuardStatus(cur, next L2GuardStatus, curSet bool) L2GuardStatus {
+	if !curSet || l2StatusPriority(next) > l2StatusPriority(cur) {
+		return next
+	}
+	return cur
 }
 
 func computeSkillVerdict(issues []Issue, unscanned []UnscannedFile, failRank int, hasDisabled bool, issuesTruncated bool, droppedFailed bool) Verdict {
@@ -590,6 +998,7 @@ func aggregateTargetVerdict(skills []SkillReport, failRank int, hasDisabled bool
 		return VerdictFailed
 	}
 	hasIncomplete := issuesTruncated
+	hasPartial := false
 	for _, sk := range skills {
 		if sk.Verdict == VerdictFailed {
 			return VerdictFailed
@@ -602,11 +1011,14 @@ func aggregateTargetVerdict(skills []SkillReport, failRank int, hasDisabled bool
 		if sk.Verdict == VerdictIncomplete || len(sk.UnscannedFiles) > 0 || sk.IssuesTruncated {
 			hasIncomplete = true
 		}
+		if sk.Verdict == VerdictPassedPartial {
+			hasPartial = true
+		}
 	}
 	if hasIncomplete {
 		return VerdictIncomplete
 	}
-	if hasDisabled {
+	if hasDisabled || hasPartial {
 		return VerdictPassedPartial
 	}
 	return VerdictPassed

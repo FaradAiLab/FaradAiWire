@@ -124,14 +124,7 @@ func executeSkillAudit(opts auditCLIOptions, out, errOut io.Writer) int {
 		}
 		if err != nil {
 			safeTarget := audit.RedactRemoteURL(target)
-			targetReports = append(targetReports, &audit.AuditReport{
-				Target:          safeTarget,
-				RootPath:        safeTarget,
-				Verdict:         audit.VerdictError,
-				FilesByLanguage: map[string]int{},
-				Skills:          []audit.SkillReport{},
-				Error:           audit.RedactRemoteURL(err.Error()),
-			})
+			targetReports = append(targetReports, audit.NewErrorAuditReport(safeTarget, audit.RedactRemoteURL(err.Error()), auditOpts))
 			continue
 		}
 		targetReports = append(targetReports, rep)

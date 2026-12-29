@@ -10,12 +10,14 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/audit"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard"
 	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 )
 
@@ -77,8 +79,10 @@ func (g *skillAuditGate) Acquire(ctx context.Context, waitTimeout time.Duration)
 
 // SkillAuditCapabilities advertises runtime scanning capabilities of this FaradAiWire instance.
 type SkillAuditCapabilities struct {
-	RemoteGit    bool `json:"remote_git"`
-	EncryptedZip bool `json:"encrypted_zip"`
+	RemoteGit        bool   `json:"remote_git"`
+	EncryptedZip     bool   `json:"encrypted_zip"`
+	AIGuardAvailable bool   `json:"ai_guard_available"`
+	AIGuardModel     string `json:"ai_guard_model,omitempty"`
 }
 
 // SkillAuditRuleCatalogResponse extends audit.RuleCatalogSummary with runtime capabilities.
@@ -93,6 +97,71 @@ type skillAuditJSONRequest struct {
 	FailOn         string                   `json:"fail_on,omitempty"`
 	DisabledRules  []string                 `json:"disabled_rules,omitempty"`
 	TimeoutSeconds *int                     `json:"timeout_seconds,omitempty"`
+	EnableL1       *bool                    `json:"enable_l1,omitempty"`
+	EnableL2       *bool                    `json:"enable_l2,omitempty"`
+}
+
+func (a *AdminServer) skillAuditGuardState() (guard.Manager, bool, string) {
+	mgr := a.getGuardManager()
+	if mgr == nil || !mgr.IsRunning() {
+		return nil, false, ""
+	}
+	st := mgr.Status()
+	if !st.Running {
+		return nil, false, ""
+	}
+	health := strings.ToUpper(strings.TrimSpace(st.HealthStatus))
+	if health == "FAILED" || health == "STOPPED" {
+		return nil, false, ""
+	}
+	return mgr, true, strings.TrimSpace(st.ModelID)
+}
+
+func (a *AdminServer) resolveSkillAuditLayers(reqEnableL1, reqEnableL2 *bool) (enableL1, enableL2 bool, mgr guard.Manager, err error) {
+	guardMgr, aiGuardAvail, _ := a.skillAuditGuardState()
+	enableL1 = true
+	if reqEnableL1 != nil {
+		enableL1 = *reqEnableL1
+	}
+	enableL2 = aiGuardAvail
+	if reqEnableL2 != nil {
+		enableL2 = *reqEnableL2
+	}
+	if !enableL1 && !enableL2 {
+		return false, false, nil, audit.ErrInvalidDetectionLayers
+	}
+	if !aiGuardAvail {
+		guardMgr = nil
+	}
+	return enableL1, enableL2, guardMgr, nil
+}
+
+func parseOptionalBoolQueryParam(q url.Values, key string) (*bool, error) {
+	vals := q[key]
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	var parsed *bool
+	for _, raw := range vals {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		var v bool
+		switch strings.ToLower(trimmed) {
+		case "true":
+			v = true
+		case "false":
+			v = false
+		default:
+			return nil, errors.New(key + " must be 'true' or 'false'")
+		}
+		if parsed != nil && *parsed != v {
+			return nil, errors.New(key + " must not have conflicting duplicate values")
+		}
+		parsed = audit.BoolPtr(v)
+	}
+	return parsed, nil
 }
 
 func (a *AdminServer) skillAuditMetrics() *metrics.Registry {
@@ -109,11 +178,14 @@ func (a *AdminServer) handleGetSkillAuditRules(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "SKILL_AUDIT_CATALOG_ERROR", "Failed to load skill audit rule catalog")
 		return
 	}
+	_, aiGuardAvail, aiGuardModel := a.skillAuditGuardState()
 	writeJSON(w, http.StatusOK, SkillAuditRuleCatalogResponse{
 		RuleCatalogSummary: catalog,
 		Capabilities: SkillAuditCapabilities{
-			RemoteGit:    audit.IsGitAvailable(),
-			EncryptedZip: false,
+			RemoteGit:        audit.IsGitAvailable(),
+			EncryptedZip:     false,
+			AIGuardAvailable: aiGuardAvail,
+			AIGuardModel:     aiGuardModel,
 		},
 	})
 }
@@ -218,6 +290,20 @@ func validateSkillAuditOpts(failOnRaw string, disabled []string, timeout time.Du
 	}, nil
 }
 
+func (a *AdminServer) observeAndLogSkillAudit(r *http.Request, inputType, resourceID string, run *audit.AuditRunReport, startedAt time.Time) {
+	reg := a.skillAuditMetrics()
+	reg.ObserveSkillAudit(inputType, string(run.Verdict), time.Since(startedAt))
+	reg.ObserveSkillAuditL2(string(run.L2GuardStatus), time.Duration(run.L2DurationMs)*time.Millisecond)
+	reason := ""
+	switch {
+	case run.L2GuardStatus == audit.L2GuardStatusUnavailable:
+		reason = "l2_unavailable"
+	case run.L2Truncated:
+		reason = "l2_truncated"
+	}
+	a.emitSkillAuditLog(r, inputType, resourceID, run, "completed", reason)
+}
+
 func (a *AdminServer) emitSkillAuditLog(r *http.Request, inputType, resourceID string, run *audit.AuditRunReport, outcome, reason string) {
 	meta := map[string]any{
 		"input_type": inputType,
@@ -227,6 +313,10 @@ func (a *AdminServer) emitSkillAuditLog(r *http.Request, inputType, resourceID s
 		meta["skills_total"] = run.Summary.SkillsTotal
 		meta["issues_total"] = run.Summary.IssuesTotal
 		meta["duration_ms"] = run.DurationMs
+		meta["l1_duration_ms"] = run.L1DurationMs
+		meta["l2_duration_ms"] = run.L2DurationMs
+		meta["l2_guard_status"] = string(run.L2GuardStatus)
+		meta["l2_truncated"] = run.L2Truncated
 		meta["unscanned_files_total"] = run.Summary.UnscannedFilesTotal
 	}
 	a.logSecurityAudit(r, "skill_audit", "skill_audit", "skill_target", audit.RedactRemoteURL(resourceID), outcome, reason, meta)
@@ -374,6 +464,12 @@ func (a *AdminServer) handlePostSkillAudit(w http.ResponseWriter, r *http.Reques
 		timeout = parsedTimeout
 	}
 
+	enableL1, enableL2, guardMgr, layerErr := a.resolveSkillAuditLayers(req.EnableL1, req.EnableL2)
+	if layerErr != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_DETECTION_LAYERS", layerErr.Error())
+		return
+	}
+
 	opts, err := validateSkillAuditOpts(req.FailOn, req.DisabledRules, timeout)
 	if err != nil {
 		if errors.Is(err, audit.ErrInvalidRuleID) {
@@ -383,6 +479,9 @@ func (a *AdminServer) handlePostSkillAudit(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "INVALID_FAIL_ON", err.Error())
 		return
 	}
+	opts.EnableL1 = audit.BoolPtr(enableL1)
+	opts.EnableL2 = audit.BoolPtr(enableL2)
+	opts.GuardManager = guardMgr
 
 	scanCtx, cancel := context.WithTimeout(r.Context(), opts.Timeout)
 	defer cancel()
@@ -402,25 +501,18 @@ func (a *AdminServer) handlePostSkillAudit(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			// Completed remote failure (e.g., 404/auth failure) returns 200 OK with VerdictError.
-			errReport := &audit.AuditReport{
-				Target:           redactedURL,
-				Verdict:          audit.VerdictError,
-				FilesByLanguage:  map[string]int{},
-				Skills:           []audit.SkillReport{},
-				Error:            audit.RedactCredentialsInText(scanErr.Error()),
-				PassedCategories: map[audit.ThreatCategory]bool{},
-				FailedCategories: map[audit.ThreatCategory]int{},
-			}
+			errReport := audit.NewErrorAuditReport(redactedURL, audit.RedactCredentialsInText(scanErr.Error()), opts)
 			run := audit.BuildAuditRunReport([]*audit.AuditReport{errReport}, opts)
-			a.skillAuditMetrics().ObserveSkillAudit("url", string(run.Verdict), time.Since(startedAt))
+			reg := a.skillAuditMetrics()
+			reg.ObserveSkillAudit("url", string(run.Verdict), time.Since(startedAt))
+			reg.ObserveSkillAuditL2(string(run.L2GuardStatus), time.Duration(run.L2DurationMs)*time.Millisecond)
 			a.emitSkillAuditLog(r, "url", redactedURL, run, "error", "remote_fetch_error")
 			writeJSON(w, http.StatusOK, run)
 			return
 		}
 
 		run := audit.BuildAuditRunReport([]*audit.AuditReport{report}, opts)
-		a.skillAuditMetrics().ObserveSkillAudit("url", string(run.Verdict), time.Since(startedAt))
-		a.emitSkillAuditLog(r, "url", redactedURL, run, "completed", "")
+		a.observeAndLogSkillAudit(r, "url", redactedURL, run, startedAt)
 		writeJSON(w, http.StatusOK, run)
 		return
 	}
@@ -438,8 +530,7 @@ func (a *AdminServer) handlePostSkillAudit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	run := audit.BuildAuditRunReport([]*audit.AuditReport{report}, opts)
-	a.skillAuditMetrics().ObserveSkillAudit("files", string(run.Verdict), time.Since(startedAt))
-	a.emitSkillAuditLog(r, "files", "inline-files", run, "completed", "")
+	a.observeAndLogSkillAudit(r, "files", "inline-files", run, startedAt)
 	writeJSON(w, http.StatusOK, run)
 }
 
@@ -472,6 +563,22 @@ func (a *AdminServer) handlePostSkillAuditArchive(w http.ResponseWriter, r *http
 		timeout = parsedTimeout
 	}
 
+	reqEnableL1, err := parseOptionalBoolQueryParam(q, "enable_l1")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_DETECTION_LAYERS", err.Error())
+		return
+	}
+	reqEnableL2, err := parseOptionalBoolQueryParam(q, "enable_l2")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_DETECTION_LAYERS", err.Error())
+		return
+	}
+	enableL1, enableL2, guardMgr, layerErr := a.resolveSkillAuditLayers(reqEnableL1, reqEnableL2)
+	if layerErr != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_DETECTION_LAYERS", layerErr.Error())
+		return
+	}
+
 	opts, err := validateSkillAuditOpts(q.Get("fail_on"), q["disable_rule"], timeout)
 	if err != nil {
 		if errors.Is(err, audit.ErrInvalidRuleID) {
@@ -481,6 +588,9 @@ func (a *AdminServer) handlePostSkillAuditArchive(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "INVALID_FAIL_ON", err.Error())
 		return
 	}
+	opts.EnableL1 = audit.BoolPtr(enableL1)
+	opts.EnableL2 = audit.BoolPtr(enableL2)
+	opts.GuardManager = guardMgr
 
 	displayName := sanitizeArchiveFilename(r.Header.Get("X-Archive-Filename"))
 
@@ -515,7 +625,6 @@ func (a *AdminServer) handlePostSkillAuditArchive(w http.ResponseWriter, r *http
 	}
 
 	run := audit.BuildAuditRunReport([]*audit.AuditReport{report}, opts)
-	a.skillAuditMetrics().ObserveSkillAudit("archive", string(run.Verdict), time.Since(startedAt))
-	a.emitSkillAuditLog(r, "archive", displayName, run, "completed", "")
+	a.observeAndLogSkillAudit(r, "archive", displayName, run, startedAt)
 	writeJSON(w, http.StatusOK, run)
 }

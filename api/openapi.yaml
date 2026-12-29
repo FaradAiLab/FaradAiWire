@@ -2075,7 +2075,7 @@ paths:
 
   /admin/skill-audit:
     post:
-      summary: Run static Skill Security Audit against inline files[] or an http(s) repository URL
+      summary: Run Skill Security Audit (L1 static and optional L2 AI Guard) against inline files[] or an http(s) repository URL
       tags: [Skill Audit]
       security:
         - BearerAuth: []
@@ -2088,13 +2088,13 @@ paths:
               $ref: '#/components/schemas/SkillAuditJSONRequest'
       responses:
         '200':
-          description: Completed schema_version 2.0 AuditRunReport (including remote git fetch errors as Verdict ERROR)
+          description: Completed schema_version 2.0 AuditRunReport (including remote git fetch errors and L2-only unavailability as Verdict ERROR)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SkillAuditRunReport'
         '400':
-          description: INVALID_JSON, INVALID_TARGET, INVALID_RULE_ID, INVALID_TIMEOUT, INVALID_URL, UNSUPPORTED_URL_SCHEME, EMPTY_ARCHIVE, or INVALID_ARCHIVE_PATH
+          description: INVALID_JSON, INVALID_TARGET, INVALID_RULE_ID, INVALID_TIMEOUT, INVALID_DETECTION_LAYERS, INVALID_URL, UNSUPPORTED_URL_SCHEME, EMPTY_ARCHIVE, or INVALID_ARCHIVE_PATH
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -2157,7 +2157,7 @@ paths:
 
   /admin/skill-audit/archive:
     post:
-      summary: Run static Skill Security Audit against an unencrypted application/zip Upload Envelope
+      summary: Run Skill Security Audit (L1 static and optional L2 AI Guard) against an unencrypted application/zip Upload Envelope
       tags: [Skill Audit]
       security:
         - BearerAuth: []
@@ -2176,6 +2176,14 @@ paths:
         - name: timeout_seconds
           in: query
           schema: { type: integer, minimum: 1, maximum: 60, default: 30 }
+        - name: enable_l1
+          in: query
+          description: Enable L1 deterministic static rules (defaults to true)
+          schema: { type: boolean, default: true }
+        - name: enable_l2
+          in: query
+          description: Enable L2 semantic AI Guard inspection (defaults to capabilities.ai_guard_available)
+          schema: { type: boolean }
         - name: X-Archive-Filename
           in: header
           description: Optional display filename sanitized to printable ASCII (max 128 chars)
@@ -2195,7 +2203,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SkillAuditRunReport'
         '400':
-          description: INVALID_ARCHIVE_PATH, ARCHIVE_FILE_COUNT_LIMIT, EMPTY_ARCHIVE, INVALID_RULE_ID, or INVALID_TIMEOUT
+          description: INVALID_ARCHIVE_PATH, ARCHIVE_FILE_COUNT_LIMIT, EMPTY_ARCHIVE, INVALID_RULE_ID, INVALID_TIMEOUT, or INVALID_DETECTION_LAYERS
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -2675,10 +2683,12 @@ components:
 
     SkillAuditCapabilities:
       type: object
-      required: [remote_git, encrypted_zip]
+      required: [remote_git, encrypted_zip, ai_guard_available]
       properties:
         remote_git: { type: boolean }
         encrypted_zip: { type: boolean }
+        ai_guard_available: { type: boolean }
+        ai_guard_model: { type: string }
 
     SkillAuditRuleMetadata:
       type: object
@@ -2739,6 +2749,8 @@ components:
           type: array
           items: { type: string }
         timeout_seconds: { type: integer, minimum: 1, maximum: 60, default: 30 }
+        enable_l1: { type: boolean, default: true, description: "Enable L1 deterministic static rules" }
+        enable_l2: { type: boolean, description: "Enable L2 semantic AI Guard inspection (defaults to capabilities.ai_guard_available)" }
 
     ScannedFileSummary:
       type: object
@@ -2762,7 +2774,7 @@ components:
         category: { type: string }
         reason: { type: string }
         rule_id: { type: string }
-        source: { type: string }
+        source: { type: string, description: "Finding provenance (e.g., shared-policy, static-skill, l2_guard)" }
 
     SkillAuditUnscannedFile:
       type: object
@@ -2797,11 +2809,25 @@ components:
 
     SkillAuditTargetReport:
       type: object
-      required: [target, verdict, duration_ms, scanned_files_count, files_by_language, skills]
+      required: [target, verdict, duration_ms, l1_duration_ms, l2_duration_ms, layers_requested, layers_executed, l2_guard_status, l2_truncated, l2_unscanned_files, scanned_files_count, files_by_language, skills]
       properties:
         target: { type: string }
         verdict: { type: string, enum: [PASSED, PASSED_PARTIAL, FAILED, INCOMPLETE, ERROR] }
         duration_ms: { type: integer, format: int64 }
+        l1_duration_ms: { type: integer, format: int64 }
+        l2_duration_ms: { type: integer, format: int64 }
+        layers_requested:
+          type: array
+          items: { type: string, enum: [l1, l2] }
+        layers_executed:
+          type: array
+          items: { type: string, enum: [l1, l2] }
+        l2_guard_status: { type: string, enum: [disabled, completed, partial, skipped_static_fail, unavailable] }
+        l2_notice: { type: string }
+        l2_truncated: { type: boolean }
+        l2_unscanned_files:
+          type: array
+          items: { type: string }
         scanned_files_count: { type: integer }
         files_by_language:
           type: object
@@ -2831,7 +2857,7 @@ components:
 
     SkillAuditRunReport:
       type: object
-      required: [schema_version, verdict, fail_on, disabled_rules, disclaimer, duration_ms, summary, targets]
+      required: [schema_version, verdict, fail_on, disabled_rules, disclaimer, duration_ms, l1_duration_ms, l2_duration_ms, layers_requested, layers_executed, l2_guard_status, l2_truncated, l2_unscanned_files, summary, targets]
       properties:
         schema_version: { type: string, example: "2.0" }
         verdict: { type: string, enum: [PASSED, PASSED_PARTIAL, FAILED, INCOMPLETE, ERROR] }
@@ -2841,6 +2867,20 @@ components:
           items: { type: string }
         disclaimer: { type: string }
         duration_ms: { type: integer, format: int64 }
+        l1_duration_ms: { type: integer, format: int64 }
+        l2_duration_ms: { type: integer, format: int64 }
+        layers_requested:
+          type: array
+          items: { type: string, enum: [l1, l2] }
+        layers_executed:
+          type: array
+          items: { type: string, enum: [l1, l2] }
+        l2_guard_status: { type: string, enum: [disabled, completed, partial, skipped_static_fail, unavailable] }
+        l2_notice: { type: string }
+        l2_truncated: { type: boolean }
+        l2_unscanned_files:
+          type: array
+          items: { type: string }
         summary:
           $ref: '#/components/schemas/SkillAuditRunSummary'
         targets:

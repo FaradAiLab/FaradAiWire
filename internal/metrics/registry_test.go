@@ -28,6 +28,10 @@ func TestRegistry_CountersHistogramsAndGauges(t *testing.T) {
 	reg.IncAuthFailure("admin", "invalid_bearer_token")
 	reg.ObserveSkillAudit("archive", "FAILED", 250*time.Millisecond)
 	reg.ObserveSkillAudit("weird_input", "custom_verdict", 10*time.Millisecond)
+	reg.ObserveSkillAuditL2("completed", 45*time.Millisecond)
+	reg.ObserveSkillAuditL2("unavailable", 120*time.Millisecond)
+	reg.ObserveSkillAuditL2("disabled", 0)
+	reg.ObserveSkillAuditL2("custom_weird_status", 0)
 	reg.IncSkillAuditBusy()
 
 	var active atomic.Int64
@@ -65,6 +69,12 @@ func TestRegistry_CountersHistogramsAndGauges(t *testing.T) {
 		`faradaiwire_skill_audit_total{input_type="archive",verdict="FAILED"} 1`,
 		`faradaiwire_skill_audit_total{input_type="other",verdict="OTHER"} 1`,
 		`faradaiwire_skill_audit_duration_seconds_count{input_type="archive"} 1`,
+		`faradaiwire_skill_audit_l2_total{status="completed"} 1`,
+		`faradaiwire_skill_audit_l2_total{status="unavailable"} 1`,
+		`faradaiwire_skill_audit_l2_total{status="disabled"} 1`,
+		`faradaiwire_skill_audit_l2_total{status="other"} 1`,
+		`faradaiwire_skill_audit_l2_duration_seconds_count{status="completed"} 1`,
+		`faradaiwire_skill_audit_l2_duration_seconds_count{status="unavailable"} 1`,
 		`faradaiwire_skill_audit_busy_total 1`,
 		"# TYPE faradaiwire_process_uptime_seconds gauge",
 		"faradaiwire_process_uptime_seconds ",
