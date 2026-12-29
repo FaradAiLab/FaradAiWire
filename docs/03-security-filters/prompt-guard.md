@@ -51,9 +51,13 @@ graph TD
 
 ### Response path (indirect injection)
 
-Responses are scanned when a tool name is known for the request (`tools/list` and static responses are skipped here). The L2 model inspects the output; any threat returns `-32006`. Responses do not escalate to HITL from AI Guard.
+Responses are scanned when a tool name is known for the request (`tools/list` and static responses are skipped here). `FilterResponse` isolates tool outputs under `UNTRUSTED_EXTERNAL_DATA:` and neutralizes `<|im_start|>`/`<|im_end|>` delimiters in Ollama payloads. Any threat returns `-32006`; responses do not escalate to HITL from AI Guard.
 
-For tools on the fast path, short structured responses (under 256 characters and not natural-language-like) skip the model.
+The `< 256` B short-response bypass applies **only to internal fast-path tools** (such as `read_*` and `get_*`) whose output is structured and not natural-language-like. It is **disabled for external-egress tools** (`search_web`, `fetch_url`, and similar) so short indirect injections in external data are always inspected.
+
+### Runtime Payload Chunking
+
+Runtime L2 requests and responses are chunked on UTF-8 rune boundaries (`3500` B max, `400` B overlap), capped at `6` chunks (**Head 4 + Tail 2** sampling for payloads larger than roughly 20 KB), with immediate early-exit on the first threat verdict.
 
 ### Contract Inspection (`tools/list` L2 Gate)
 
@@ -139,7 +143,7 @@ Manage local neural guard models via `faradaiwire guard list|install|activate|st
 
 ## Limits and caveats
 
-- **Fail-open when the model is unavailable.** If the engine is stopped, the queue is full, or inference errors out, the call or response passes after DLP (Order 50) and a warning plus rate-limited operator alert is emitted.
+- **Standby Pass-Through when the model is unavailable.** When the L2 engine is stopped, offline, or returns an error, semantic prompt-injection inspection pauses (Profile Studio displays the `"Semantic Inspection Paused"` Standby banner) while deterministic DLP (`Order 50`) and `strict_always_hitl` remain enforced. A warning and rate-limited operator alert are emitted.
 - **Autonomous tools bypass L2.** Fast-path tools with short arguments skip model inference. Tune `max_payload_length`, `min_word_count`, and per-tool governance modes accordingly.
 - **Name-based defaults are heuristics.** External-egress keywords and critical-tool globs inspect tool names only.
 - **Human approval overrides model verdicts** for calls already approved earlier in the pipeline.

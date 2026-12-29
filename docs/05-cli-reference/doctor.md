@@ -17,7 +17,7 @@ faradaiwire doctor [--config <path>]
 
 | Check Category | Validation Logic |
 | :--- | :--- |
-| **Configuration** | Discovers `./config.yaml` then `$FARADAI_WIRE_HOME/config.yaml` (or loads `--config`) without creating files on disk; fails closed on invalid explicit `--config`. |
+| **Configuration** | Discovers `$FARADAI_WIRE_HOME/config.yaml` then `./config.yaml` (or loads explicit `--config` fail-closed per ADR-0062) without creating files on disk; invalid explicit `--config` exits `1`. |
 | **Ingress Port (`19410`)** | Probes the configured ingress host/port (`/health`) to report `Available`, `Active (FaradAiWire)`, or `Port conflict` (foreign process). |
 | **Admin Port (`19415`)** | Probes the configured admin host/port (`/admin/readyz`) over HTTP/HTTPS to verify FaradAiWire vs foreign listeners. |
 | **Storage (`$FARADAI_WIRE_HOME`)** | Non-destructively checks write permissions across all configured data directories (`telemetry.db_path`, `agents_dir`, `protocols_dir`, `audit_log.path`, `security.api_keys_path`) without creating directories or probe files. |

@@ -9,11 +9,11 @@ FaradAiWire loads its baseline configuration from `config.yaml`. If no file exis
 
 ## Discovery & Runtime Overlay Rules
 
-FaradAiWire resolves configuration files in this order:
+FaradAiWire resolves configuration files in this order (per ADR-0062):
 
-1. Explicit `--config <path>` CLI flag
-2. `./config.yaml` in the current working directory
-3. `$FARADAI_WIRE_HOME/config.yaml` (defaults to `~/.faradaiwire/config.yaml`, or `/data/config.yaml` in Docker)
+1. Explicit `--config <path>` CLI flag (fail-closed: missing files or invalid YAML exit `1` without falling back)
+2. `$FARADAI_WIRE_HOME/config.yaml` (defaults to `~/.faradaiwire/config.yaml`, or `/data/config.yaml` in Docker)
+3. `./config.yaml` in the current working directory (fallback only when the home config is absent; `faradaiwire connect` never reads CWD `./config.yaml`)
 
 > [!NOTE]
 > - **Read-only baseline at runtime:** After startup, `config.yaml` is treated as read-only. Changes made through the Web Console or Admin API (`filters.*`, `guard.discovery.*`, and live operational settings) are persisted in the embedded DuckDB `system_settings` overlay instead of rewriting `config.yaml`.

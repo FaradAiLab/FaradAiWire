@@ -4,7 +4,13 @@ All notable changes to FaradAiWire are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Optional L2 AI Guard Inspection for HTTP Skill Security Audit (ADR-0074):** Added `enable_l1` / `enable_l2` controls on `POST /admin/skill-audit` and `POST /admin/skill-audit/archive`, `capabilities.ai_guard_available` / `ai_guard_model` on `GET /admin/skill-audit/rules`, bounded per-skill L2 scanning (`128 KiB` / `32` chunks, `l2_truncated`), `l2_guard_status` (`disabled`, `completed`, `partial`, `skipped_static_fail`, `unavailable`), `400 INVALID_DETECTION_LAYERS`, and `ObserveSkillAuditL2` metrics. CLI `faradaiwire skill-audit` remains zero-DB L1 static-only.
+- **Rule Directionality & Dedicated DLP Rules Tab (ADR-0072):** Added end-to-end rule `direction` (`request` / `response` / `both`), the `sensitive_file_contents` response-side baseline rule (`DefaultBaselinePatterns()` now has 4 rules), and the dedicated `#dlp-rules` (alias `#policies`) sub-tab in the Web Console.
+- **Multi-Arch Docker Publishing & Docs Parity:** Added the GHCR multi-arch publishing workflow, `docs/01-getting-started/docker.md`, and code-parity/SEO/copywriting updates across all 46 developer docs (including ADR-0062 discovery order and ADR-0073 alignment).
+
 ### Changed
+- **Clean Two-Tier Guardrails & Runtime L2 Hardening (ADR-0073):** Retired the runtime AI Guard L1 regex engine (`Standby Pass-Through` when L2 is offline; deterministic DLP remains at Order 50), removed legacy pattern and tool-list fields from `config.yaml` structs (`internal/config/provider.go`), added UTF-8 rune-boundary runtime L2 chunking (`3500` B max, `400` B overlap, Head 4 + Tail 2 cap), isolated tool outputs under `UNTRUSTED_EXTERNAL_DATA:`, neutralized Ollama chat delimiters, and disabled the `< 256` B short-response bypass for external-egress tools.
 - **Behavior change — config discovery order for `faradaiwire run`:** when no `--config` is given, the daemon now prefers `~/.faradaiwire/config.yaml` (or `$FARADAI_WIRE_HOME/config.yaml`) over `./config.yaml`, matching every other CLI command and ADR-0062 (prevents an untrusted working-directory `config.yaml` from hijacking the daemon). If you rely on a project-local `./config.yaml` while also having a home config, pass `--config ./config.yaml` explicitly. A directory named `config.yaml` is ignored.
 - **`make run` / `make dev`** no longer create or force a repo-local `config.yaml`; set `CONFIG_FILE=./config.yaml` to opt in. `make lint` additionally runs `golangci-lint` when installed.
 
