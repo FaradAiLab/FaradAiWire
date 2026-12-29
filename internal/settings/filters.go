@@ -209,9 +209,6 @@ func ApplyFilterToggleToConfig(cfg *config.Config, filterName string, enabled bo
 	case "hitl":
 		cfg.Filters.HITL.Enabled = enabled
 		if enabled {
-			if len(cfg.Filters.HITL.DestructiveTools) == 0 {
-				cfg.Filters.HITL.DestructiveTools = []string{"write_to_db", "delete_record", "send_email"}
-			}
 			if strings.TrimSpace(cfg.Filters.HITL.ApprovalMode) == "" {
 				cfg.Filters.HITL.ApprovalMode = "tiered"
 			}

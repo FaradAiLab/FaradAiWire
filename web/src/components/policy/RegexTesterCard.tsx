@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react'
 import { DlpRule, PolicySimulateResponse } from '../../types'
 import { api } from '../../api'
 import { Badge } from '../ui/Badge'
+import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import {
   Play,
@@ -225,6 +226,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
               <Badge variant="indigo" size="sm">
                 {activeRule.category}
               </Badge>
+              <DirectionBadge direction={activeRule.direction} />
               <Badge variant={actionBadgeVariant(activeRule.default_action)} size="sm">
                 DEFAULT: {activeRule.default_action}
               </Badge>
@@ -375,9 +377,12 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                       {m.index >= 0 ? `[@index ${m.index}]` : '[URL-decoded]'}
                     </span>
                   </div>
-                  <Badge variant={actionBadgeVariant(m.action)} size="sm">
-                    {m.action}
-                  </Badge>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {m.direction && <DirectionBadge direction={m.direction} />}
+                    <Badge variant={actionBadgeVariant(m.action)} size="sm">
+                      {m.action}
+                    </Badge>
+                  </div>
                 </div>
               ))}
             </div>

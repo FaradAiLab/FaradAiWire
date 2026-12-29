@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react'
 import { DlpRule } from '../../types'
 import { Badge } from '../ui/Badge'
+import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import { Search, Lock, Edit3, Trash2, Plus, Copy, Check, Play } from 'lucide-react'
 
@@ -137,6 +138,7 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
               <tr className="border-b border-subtle bg-surface-elevated/40 text-muted">
                 <th className="py-3 px-4 font-semibold min-w-[220px]">Rule Name & ID</th>
                 <th className="py-3 px-4 font-semibold w-28">Category</th>
+                <th className="py-3 px-4 font-semibold w-28">Direction</th>
                 <th className="py-3 px-4 font-semibold w-32">Default Action</th>
                 <th className="py-3 px-4 font-semibold min-w-[280px]">Regex Pattern</th>
                 <th className="py-3 px-4 font-semibold text-right w-28">Actions</th>
@@ -145,7 +147,7 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
             <tbody className="divide-y divide-subtle text-secondary">
               {filteredRules.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-muted">
+                  <td colSpan={6} className="py-12 text-center text-muted">
                     No DLP pattern rules match your search or filter.
                   </td>
                 </tr>
@@ -207,6 +209,10 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
                         <Badge variant="indigo" size="sm">
                           {rule.category}
                         </Badge>
+                      </td>
+
+                      <td className="py-3 px-4">
+                        <DirectionBadge direction={rule.direction} />
                       </td>
 
                       <td className="py-3 px-4">

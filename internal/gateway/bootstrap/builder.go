@@ -194,9 +194,6 @@ func WireFilterDependencies(pipe *filter.Pipeline, cfg *config.Config, deps Filt
 	if (!ok || gf == nil) && cfg != nil && cfg.Filters.Guard.Enabled {
 		gf = guard.NewFilter(guard.FilterConfig{
 			Enabled:          true,
-			L1Patterns:       cfg.Filters.Guard.L1Patterns,
-			FastPathTools:    cfg.Filters.Guard.FastPathTools,
-			CriticalBlocks:   cfg.Filters.Guard.CriticalBlocks,
 			MaxPayloadLength: cfg.Filters.Guard.MaxPayloadLength,
 			MinWordCount:     cfg.Filters.Guard.MinWordCount,
 		})

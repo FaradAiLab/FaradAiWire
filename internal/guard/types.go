@@ -23,12 +23,14 @@ var (
 	ErrProcessTerminated = errors.New("guard subprocess terminated unexpectedly")
 )
 
-// InspectionKind differentiates runtime tool calls from tools/list contract inspections.
+// InspectionKind differentiates runtime tool calls, tool responses, and tools/list contract inspections.
 type InspectionKind string
 
 const (
-	// InspectionKindToolCall is the zero-value default covering tools/call requests and tool responses.
+	// InspectionKindToolCall is the zero-value default covering tools/call requests.
 	InspectionKindToolCall InspectionKind = ""
+	// InspectionKindResponse identifies runtime tool response inspections.
+	InspectionKindResponse InspectionKind = "response"
 	// InspectionKindContract identifies MCP tools/list tool definition contract scans.
 	InspectionKindContract InspectionKind = "contract"
 )

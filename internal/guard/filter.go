@@ -2,17 +2,12 @@ package guard
 
 import (
 	"context"
-	"log/slog"
-	"regexp"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
-	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
-	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -25,28 +20,18 @@ var (
 	_ filter.ResponseFilter = (*GuardFilter)(nil)
 )
 
-// L1CompiledRule holds a precompiled regular expression, its declarative action, and phase direction.
-type L1CompiledRule struct {
-	Name      string
-	Regex     *regexp.Regexp
-	Action    string            // "block", "verify", or "mask"
-	Direction dlp.RuleDirection // "request", "response", or "both"
-}
-
-// FilterConfig holds runtime tuning parameters for the two-tiered cascade.
+// FilterConfig holds runtime tuning parameters for the Semantic Security Guard (Order 55).
 type FilterConfig struct {
 	Enabled          bool
-	L1Patterns       []config.GuardL1Pattern
 	FastPathTools    []string
 	CriticalBlocks   []string
 	MaxPayloadLength int // Threshold in characters, defaults to 128
 	MinWordCount     int // Threshold in whitespace-separated words, defaults to 5
 }
 
-// GuardFilter coordinates the two-tiered fail-fast security cascade (Order 55).
+// GuardFilter coordinates the pure L2 Semantic Security Guard and tools/list contract scanner (Order 55).
 type GuardFilter struct {
 	cfg                     FilterConfig
-	compiledL1              []L1CompiledRule
 	manager                 Manager
 	hitlDispatcher          *HITLDispatcher
 	notificationSink        NotificationSink
@@ -62,7 +47,7 @@ type GuardFilter struct {
 	mu                      sync.RWMutex
 }
 
-// NewFilter constructs an initialized GuardFilter with precompiled L1 rules.
+// NewFilter constructs an initialized GuardFilter for L2 semantic inspection and tools/list contract scans.
 func NewFilter(cfg FilterConfig, mgr ...Manager) *GuardFilter {
 	if cfg.MaxPayloadLength <= 0 {
 		cfg.MaxPayloadLength = 128
@@ -77,40 +62,8 @@ func NewFilter(cfg FilterConfig, mgr ...Manager) *GuardFilter {
 		cfg.CriticalBlocks = DefaultCriticalBlocks()
 	}
 
-	patterns := cfg.L1Patterns
-	if len(patterns) == 0 {
-		patterns = DefaultL1Patterns()
-	}
-
-	var compiled []L1CompiledRule
-	for _, p := range patterns {
-		re, err := regexp.Compile(p.Regex)
-		if err != nil {
-			slog.Warn("Failed to compile Guard L1 rule, skipping", slog.String("rule", p.Name), slog.String("error", err.Error()))
-			continue
-		}
-		action := strings.ToLower(strings.TrimSpace(p.Action))
-		if action != "mask" && action != "block" && action != "verify" {
-			action = "block"
-		}
-		dir, dirValid := dlp.NormalizeDirection(p.Direction)
-		if !dirValid {
-			slog.Warn("Invalid Guard L1 rule direction; failing closed to 'both'",
-				slog.String("rule", p.Name),
-				slog.String("direction", p.Direction),
-			)
-		}
-		compiled = append(compiled, L1CompiledRule{
-			Name:      p.Name,
-			Regex:     re,
-			Action:    action,
-			Direction: dir,
-		})
-	}
-
 	gf := &GuardFilter{
 		cfg:             cfg,
-		compiledL1:      compiled,
 		contractScanner: contract.NewScanner(),
 		verdictCache:    NewMemoryContractVerdictCache(2048),
 	}

@@ -133,8 +133,8 @@ func TestEnsureDefaultRuntimeConfig(t *testing.T) {
 	if cfg.Filters.SchemaValidation.SchemasDir != expectedSchemasDir {
 		t.Errorf("expected anchored schemas_dir %q, got %q", expectedSchemasDir, cfg.Filters.SchemaValidation.SchemasDir)
 	}
-	if !cfg.Filters.DLP.Enabled || len(cfg.Filters.DLP.Patterns) == 0 {
-		t.Error("expected dlp enabled with baseline patterns by default")
+	if !cfg.Filters.DLP.Enabled {
+		t.Error("expected dlp enabled by default")
 	}
 	if !cfg.Filters.Guard.Enabled {
 		t.Error("expected guard enabled by default")
@@ -142,13 +142,15 @@ func TestEnsureDefaultRuntimeConfig(t *testing.T) {
 	if !cfg.Filters.HITL.Enabled || cfg.Filters.HITL.ApprovalMode != "tiered" || cfg.Filters.HITL.TimeoutSeconds != 60 {
 		t.Errorf("expected hitl enabled with tiered/60s defaults, got %+v", cfg.Filters.HITL)
 	}
-	for _, tool := range cfg.Filters.HITL.DestructiveTools {
-		if tool == "para_transferi" {
-			t.Errorf("unexpected localized demo tool 'para_transferi' in generic defaults")
-		}
+	rawBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read generated config.yaml: %v", err)
 	}
-	if len(cfg.Filters.HITL.DestructiveTools) != 3 {
-		t.Errorf("expected 3 generic destructive tools, got %v", cfg.Filters.HITL.DestructiveTools)
+	rawYAML := string(rawBytes)
+	for _, forbidden := range []string{"patterns:", "l1_patterns:", "destructive_tools:", "exclude_tools:", "fast_path_tools:", "critical_blocks:", "para_transferi"} {
+		if strings.Contains(rawYAML, forbidden) {
+			t.Errorf("expected generated config.yaml to omit %q, got:\n%s", forbidden, rawYAML)
+		}
 	}
 	if !cfg.Filters.LoopProtection.Enabled || cfg.Filters.LoopProtection.MaxRepeat != 5 || cfg.Filters.LoopProtection.WindowSeconds != 15 {
 		t.Errorf("expected loop_protection 5/15 defaults, got %+v", cfg.Filters.LoopProtection)
@@ -333,17 +335,13 @@ func TestConfig_Clone(t *testing.T) {
 		Filters: config.FiltersConfig{
 			PrefillBlock: config.PrefillBlockConfig{Enabled: true},
 			DLP: config.DLPConfig{
-				Enabled:      true,
-				ExcludeTools: []string{"safe_tool"},
-				Patterns:     []config.DLPPattern{{Name: "p1", Regex: "x", Action: "mask"}},
+				Enabled: true,
 			},
 			HITL: config.HITLConfig{
-				Enabled:          true,
-				DestructiveTools: []string{"delete_record"},
+				Enabled: true,
 			},
 			LoopProtection: config.LoopProtectionConfig{
-				Enabled:   true,
-				Overrides: []config.LoopToolOverride{{Tool: "search", MaxRepeat: 5}},
+				Enabled: true,
 			},
 		},
 	}
@@ -355,31 +353,67 @@ func TestConfig_Clone(t *testing.T) {
 
 	// Mutate clone slices, pointers, and booleans; verify original is isolated.
 	cloned.Filters.PrefillBlock.Enabled = false
-	cloned.Filters.DLP.ExcludeTools[0] = "mutated"
-	cloned.Filters.DLP.Patterns[0].Action = "block"
-	cloned.Filters.HITL.DestructiveTools[0] = "mutated"
-	cloned.Filters.LoopProtection.Overrides[0].MaxRepeat = 99
+	cloned.Filters.DLP.Enabled = false
+	cloned.Filters.HITL.Enabled = false
+	cloned.Filters.LoopProtection.Enabled = false
 	cloned.Security.CORSAllowedOrigins[0] = "http://mutated"
 	*cloned.Security.RateLimiting.Enabled = false
 	*cloned.Telemetry.Enabled = false
 
-	if !orig.Filters.PrefillBlock.Enabled {
-		t.Error("expected original PrefillBlock.Enabled to remain true")
-	}
-	if orig.Filters.DLP.ExcludeTools[0] != "safe_tool" || orig.Filters.DLP.Patterns[0].Action != "mask" {
-		t.Error("expected original DLP slices to remain isolated")
-	}
-	if orig.Filters.HITL.DestructiveTools[0] != "delete_record" {
-		t.Error("expected original HITL DestructiveTools to remain isolated")
-	}
-	if orig.Filters.LoopProtection.Overrides[0].MaxRepeat != 5 {
-		t.Error("expected original LoopProtection Overrides to remain isolated")
+	if !orig.Filters.PrefillBlock.Enabled || !orig.Filters.DLP.Enabled || !orig.Filters.HITL.Enabled || !orig.Filters.LoopProtection.Enabled {
+		t.Error("expected original filter flags to remain true")
 	}
 	if orig.Security.CORSAllowedOrigins[0] != "http://localhost:8095" {
 		t.Error("expected original CORSAllowedOrigins to remain isolated")
 	}
 	if !*orig.Security.RateLimiting.Enabled || !*orig.Telemetry.Enabled {
 		t.Error("expected original pointer booleans to remain true")
+	}
+}
+
+func TestYAMLConfigProvider_IgnoresRemovedLegacyKeys(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "legacy.yaml")
+	legacyYAML := `listen_port: 19410
+filters:
+  injection_scanner:
+    enabled: true
+    patterns: ["foo"]
+  dlp:
+    enabled: true
+    exclude_tools: ["safe_tool"]
+    patterns:
+      - name: "email"
+        regex: '[a-z]+@[a-z]+'
+        action: "mask"
+  guard:
+    enabled: true
+    l1_patterns:
+      - name: "old_rule"
+        regex: "ignore"
+        action: "block"
+    fast_path_tools: ["read_*"]
+    critical_blocks: ["exec_*"]
+  hitl:
+    enabled: true
+    destructive_tools: ["delete_record"]
+    timeout_seconds: 60
+  loop_protection:
+    enabled: true
+    exclude_tools: ["ping"]
+    overrides:
+      - tool: "search"
+        max_repeat: 5
+`
+	if err := os.WriteFile(cfgPath, []byte(legacyYAML), 0640); err != nil {
+		t.Fatalf("write legacy.yaml: %v", err)
+	}
+	cfg, err := config.NewYAMLConfigProvider(cfgPath).Load()
+	if err != nil {
+		t.Fatalf("expected legacy YAML with unknown removed keys to load cleanly, got: %v", err)
+	}
+	if !cfg.Filters.DLP.Enabled || !cfg.Filters.Guard.Enabled || !cfg.Filters.HITL.Enabled || !cfg.Filters.LoopProtection.Enabled {
+		t.Errorf("expected enabled flags preserved from legacy YAML, got %+v", cfg.Filters)
 	}
 }
 
@@ -959,7 +993,7 @@ func TestConfig_RequireAdminAuthOnLoopback(t *testing.T) {
 	t.Run("YAML true and false values", func(t *testing.T) {
 		t.Setenv("FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK", "")
 		tr, fa := true, false
-		if !( (&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &tr}}).ShouldRequireAdminAuthOnLoopback() ) {
+		if !((&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &tr}}).ShouldRequireAdminAuthOnLoopback()) {
 			t.Fatal("expected true when YAML pointer is true")
 		}
 		if (&config.Config{Security: config.SecurityConfig{RequireAdminAuthOnLoopback: &fa}}).ShouldRequireAdminAuthOnLoopback() {

@@ -468,7 +468,10 @@ export const GuardsTab: React.FC = () => {
   const loadData = useCallback(async (signal?: AbortSignal) => {
     try {
       const [modelsRes, statusRes] = await Promise.all([
-        api.getGuardModels(signal).catch(() => ({ models: [], discovery: undefined })),
+        api.getGuardModels(signal).catch(() => ({
+          models: [],
+          discovery: undefined,
+        })),
         api.getGuardStatus(signal).catch(() => null),
       ])
       setModels(modelsRes.models || [])

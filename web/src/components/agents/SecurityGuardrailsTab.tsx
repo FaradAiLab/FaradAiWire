@@ -239,14 +239,16 @@ export const SecurityGuardrailsTab: React.FC<SecurityGuardrailsTabProps> = ({
             <div className="font-bold flex items-center gap-2">
               <span>AI Guard is in Standby</span>
               <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono">
-                L1 Fallback Active
+                Semantic Inspection Paused
               </span>
             </div>
             <p className="text-[11px] text-amber-200/80 leading-relaxed font-sans">
-              Tools set to <code className="text-amber-300 font-mono">AI Guard ➔ Auto-Block</code>{' '}
-              or <code className="text-amber-300 font-mono">AI Guard ➔ Ask Human</code> gracefully
-              fall back to L1 regex checks until an AI Guard model is activated.{' '}
-              <code className="text-amber-300 font-mono">Always Ask Human</code> remains enforced.
+              Semantic inspection for <code className="text-amber-300 font-mono">AI Guard ➔ Auto-Block</code>{' '}
+              and <code className="text-amber-300 font-mono">AI Guard ➔ Ask Human</code> is paused
+              until an AI Guard model is activated.{' '}
+              <strong className="text-amber-300">DLP &amp; Always-HITL Active:</strong>{' '}
+              deterministic DLP rules and{' '}
+              <code className="text-amber-300 font-mono">Always Ask Human</code> remain enforced.
             </p>
           </div>
         </div>

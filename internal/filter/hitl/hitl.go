@@ -52,8 +52,16 @@ func NewHITLFilter(enabled bool, destructiveTools []string, approvalMode, webhoo
 	return NewHITLFilterWithSSRF(enabled, destructiveTools, approvalMode, webhookURL, timeoutSeconds, transport.DefaultSafeOptions())
 }
 
+// DefaultDestructiveTools returns the code-owned zero-config destructive tool baseline.
+func DefaultDestructiveTools() []string {
+	return []string{"write_to_db", "delete_records", "execute_sql", "send_email"}
+}
+
 // NewHITLFilterWithSSRF initializes a HITLFilter with explicit SSRF safe options.
 func NewHITLFilterWithSSRF(enabled bool, destructiveTools []string, approvalMode, webhookURL string, timeoutSeconds int, ssrfOpts transport.SafeTransportOptions) *HITLFilter {
+	if len(destructiveTools) == 0 {
+		destructiveTools = DefaultDestructiveTools()
+	}
 	toolsMap := make(map[string]bool, len(destructiveTools))
 	for _, t := range destructiveTools {
 		if norm := strings.ToLower(strings.TrimSpace(t)); norm != "" {

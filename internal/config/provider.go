@@ -110,17 +110,6 @@ func (c *Config) Clone() *Config {
 	cp.Security.RequireAdminAuthOnLoopback = cloneBoolPtr(c.Security.RequireAdminAuthOnLoopback)
 	cp.Telemetry.Enabled = cloneBoolPtr(c.Telemetry.Enabled)
 
-	cp.Filters.Adaptive.FastPathTools = slices.Clone(c.Filters.Adaptive.FastPathTools)
-	cp.Filters.Adaptive.DeepPathTools = slices.Clone(c.Filters.Adaptive.DeepPathTools)
-	cp.Filters.DLP.ExcludeTools = slices.Clone(c.Filters.DLP.ExcludeTools)
-	cp.Filters.DLP.Patterns = slices.Clone(c.Filters.DLP.Patterns)
-	cp.Filters.Guard.L1Patterns = slices.Clone(c.Filters.Guard.L1Patterns)
-	cp.Filters.Guard.FastPathTools = slices.Clone(c.Filters.Guard.FastPathTools)
-	cp.Filters.Guard.CriticalBlocks = slices.Clone(c.Filters.Guard.CriticalBlocks)
-	cp.Filters.HITL.DestructiveTools = slices.Clone(c.Filters.HITL.DestructiveTools)
-	cp.Filters.LoopProtection.ExcludeTools = slices.Clone(c.Filters.LoopProtection.ExcludeTools)
-	cp.Filters.LoopProtection.Overrides = slices.Clone(c.Filters.LoopProtection.Overrides)
-
 	return cp
 }
 
@@ -524,10 +513,6 @@ filters:
       custom_url: ""
   hitl:
     enabled: true
-    destructive_tools:
-      - "write_to_db"
-      - "delete_record"
-      - "send_email"
     approval_mode: "tiered"
     timeout_seconds: 60
   loop_protection:
@@ -540,27 +525,6 @@ filters:
     refill_rate: 10.0
   dlp:
     enabled: true
-    patterns:
-      - name: "private_keys"
-        regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
-        action: "block"
-      - name: "sensitive_files"
-        regex: '(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
-        action: "block"
-        direction: "request"
-      - name: "sensitive_file_contents"
-        regex: '(?m)(?:(?:^|[\n\r"'']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"'']+)|(?i)(?:^|[\n\r"'']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["''])?[^\s"''\\]{8,})'
-        action: "block"
-        direction: "response"
-      - name: "aws_credentials"
-        regex: '(?i)(?P<prefix>["'']?(?:aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?)[A-Za-z0-9/+=]{16,}'
-        action: "mask"
-      - name: "email"
-        regex: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
-        action: "mask"
-      - name: "credit_card"
-        regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'
-        action: "mask"
 audit_log:
   enabled: true
   path: "` + auditLogPath + `"
@@ -670,10 +634,8 @@ type FiltersConfig struct {
 
 // AdaptiveConfig configures risk-tiered adaptive fast-path routing (ADR-0010 / TICK-002).
 type AdaptiveConfig struct {
-	Enabled       bool     `yaml:"enabled" json:"enabled"`
-	DefaultPath   string   `yaml:"default_path" json:"default_path"` // "deep" (default) or "fast"
-	FastPathTools []string `yaml:"fast_path_tools" json:"fast_path_tools"`
-	DeepPathTools []string `yaml:"deep_path_tools" json:"deep_path_tools"`
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	DefaultPath string `yaml:"default_path" json:"default_path"` // "deep" (default) or "fast"
 }
 
 // PrefillBlockConfig configures the sockpuppeting/assistant prefill defense.
@@ -690,11 +652,10 @@ type SchemaValidationConfig struct {
 }
 
 // DLPConfig configures PII regex-based masking, auditing, or blocking.
+// Rules are managed via DuckDB Policy Packs and per-profile dlp.json (with code-owned baseline fallback).
 type DLPConfig struct {
-	Enabled                 bool         `yaml:"enabled" json:"enabled"`
-	ExcludeTools            []string     `yaml:"exclude_tools" json:"exclude_tools"`
-	Patterns                []DLPPattern `yaml:"patterns" json:"patterns"`
-	DebugRetainUnmaskedDiff bool         `yaml:"debug_retain_unmasked_diff" json:"debug_retain_unmasked_diff"`
+	Enabled                 bool `yaml:"enabled" json:"enabled"`
+	DebugRetainUnmaskedDiff bool `yaml:"debug_retain_unmasked_diff" json:"debug_retain_unmasked_diff"`
 }
 
 // DLPPattern defines a single regex rule for sensitive data.
@@ -704,14 +665,6 @@ type DLPPattern struct {
 	Action      string `yaml:"action" json:"action"`                           // "mask", "block", "hitl", or "audit"
 	Direction   string `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
 	Placeholder string `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
-}
-
-// GuardL1Pattern defines a single fast L1 regex rule for AI Guard (Order 55).
-type GuardL1Pattern struct {
-	Name      string `yaml:"name" json:"name"`
-	Regex     string `yaml:"regex" json:"regex"`
-	Action    string `yaml:"action" json:"action"`                           // "block", "verify", or "mask"
-	Direction string `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
 }
 
 // DiscoveryConfig configures AI Guard inference provider auto-detection and custom endpoints.
@@ -769,22 +722,19 @@ func (d DiscoveryConfig) GetEffectiveDockerURL() string {
 
 // GuardConfig configures the extensible AI Guard security engine (GUARD-004).
 type GuardConfig struct {
-	Enabled          bool             `yaml:"enabled" json:"enabled"`
-	L1Patterns       []GuardL1Pattern `yaml:"l1_patterns" json:"l1_patterns"`
-	FastPathTools    []string         `yaml:"fast_path_tools" json:"fast_path_tools"`
-	CriticalBlocks   []string         `yaml:"critical_blocks" json:"critical_blocks"`
-	MaxPayloadLength int              `yaml:"max_payload_length" json:"max_payload_length"` // Defaults to 128
-	MinWordCount     int              `yaml:"min_word_count" json:"min_word_count"`         // Defaults to 5
-	Discovery        DiscoveryConfig  `yaml:"discovery" json:"discovery"`
+	Enabled          bool            `yaml:"enabled" json:"enabled"`
+	MaxPayloadLength int             `yaml:"max_payload_length" json:"max_payload_length"` // Defaults to 128
+	MinWordCount     int             `yaml:"min_word_count" json:"min_word_count"`         // Defaults to 5
+	Discovery        DiscoveryConfig `yaml:"discovery" json:"discovery"`
 }
 
 // HITLConfig configures human-in-the-loop approval hooks.
+// Destructive tool defaults are code-owned in hitl.DefaultDestructiveTools().
 type HITLConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	DestructiveTools []string `yaml:"destructive_tools"`
-	ApprovalMode     string   `yaml:"approval_mode"` // "tiered" (default; "cli" alias) or "webhook"
-	WebhookURL       string   `yaml:"webhook_url"`
-	TimeoutSeconds   int      `yaml:"timeout_seconds"`
+	Enabled        bool   `yaml:"enabled"`
+	ApprovalMode   string `yaml:"approval_mode"` // "tiered" (default; "cli" alias) or "webhook"
+	WebhookURL     string `yaml:"webhook_url"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
 // AuditLogConfig configures the immutable audit trail log path, size rotation, and file retention.
@@ -797,14 +747,12 @@ type AuditLogConfig struct {
 
 // LoopProtectionConfig configures the loop detection mechanism.
 type LoopProtectionConfig struct {
-	Enabled                bool               `yaml:"enabled"`
-	MaxRepeat              int                `yaml:"max_repeat"`     // Max consecutive identical tool calls allowed
-	WindowSeconds          int                `yaml:"window_seconds"` // Time window to monitor consecutive calls
-	ExcludeTools           []string           `yaml:"exclude_tools"`
-	Overrides              []LoopToolOverride `yaml:"overrides"`
-	TTLSeconds             int                `yaml:"ttl_seconds"`              // TTL for inactive entries
-	CleanupIntervalSeconds int                `yaml:"cleanup_interval_seconds"` // Cleanup background worker interval
-	MaxKeys                int                `yaml:"max_keys"`                 // Max tracked keys (bounded memory)
+	Enabled                bool `yaml:"enabled"`
+	MaxRepeat              int  `yaml:"max_repeat"`               // Max consecutive identical tool calls allowed
+	WindowSeconds          int  `yaml:"window_seconds"`           // Time window to monitor consecutive calls
+	TTLSeconds             int  `yaml:"ttl_seconds"`              // TTL for inactive entries
+	CleanupIntervalSeconds int  `yaml:"cleanup_interval_seconds"` // Cleanup background worker interval
+	MaxKeys                int  `yaml:"max_keys"`                 // Max tracked keys (bounded memory)
 }
 
 // LoopToolOverride defines custom thresholds for specific tools.

@@ -11,6 +11,7 @@ import (
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/audit"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 )
 
 func TestCLI_Run_StandaloneDefaults(t *testing.T) {
@@ -297,15 +298,17 @@ func TestCLI_DoctorHardening_And_ConfigExampleHygiene(t *testing.T) {
 		}
 	})
 
-	t.Run("config.example.yaml matches lowercase emails and has clean defaults", func(t *testing.T) {
+	t.Run("config.example.yaml has clean defaults without pattern lists", func(t *testing.T) {
 		exPath := filepath.Join("..", "..", "config.example.yaml")
 		rawBytes, err := os.ReadFile(exPath)
 		if err != nil {
 			t.Fatalf("read config.example.yaml: %v", err)
 		}
 		raw := string(rawBytes)
-		if strings.Contains(raw, "para_transferi") {
-			t.Errorf("config.example.yaml still contains localized 'para_transferi'")
+		for _, forbidden := range []string{"para_transferi", "patterns:", "l1_patterns:", "destructive_tools:", "exclude_tools:"} {
+			if strings.Contains(raw, forbidden) {
+				t.Errorf("config.example.yaml should not contain %q", forbidden)
+			}
 		}
 		cfg, err := config.NewYAMLConfigProvider(exPath).Load()
 		if err != nil {
@@ -314,21 +317,22 @@ func TestCLI_DoctorHardening_And_ConfigExampleHygiene(t *testing.T) {
 		if cfg.Filters.HITL.TimeoutSeconds != 60 {
 			t.Errorf("expected config.example.yaml hitl.timeout_seconds=60, got %d", cfg.Filters.HITL.TimeoutSeconds)
 		}
-		var emailPat string
-		for _, p := range cfg.Filters.DLP.Patterns {
-			if p.Name == "email" {
-				emailPat = p.Regex
+		baseline := dlp.DefaultBaselinePatterns()
+		if len(baseline) < 4 {
+			t.Fatalf("expected at least 4 baseline DLP patterns, got %d", len(baseline))
+		}
+		found := make(map[string]config.DLPPattern, len(baseline))
+		for _, p := range baseline {
+			if _, err := regexp.Compile(p.Regex); err != nil {
+				t.Fatalf("compile baseline DLP regex %q (%s): %v", p.Regex, p.Name, err)
 			}
+			found[p.Name] = p
 		}
-		if emailPat == "" {
-			t.Fatal("missing email DLP pattern in config.example.yaml")
+		if p, ok := found["sensitive_files"]; !ok || p.Direction != "request" {
+			t.Errorf("expected sensitive_files request-only in baseline, got %+v", p)
 		}
-		re, err := regexp.Compile(emailPat)
-		if err != nil {
-			t.Fatalf("compile email regex %q: %v", emailPat, err)
-		}
-		if !re.MatchString("alice@example.com") {
-			t.Errorf("email regex %q failed to match lowercase email 'alice@example.com'", emailPat)
+		if p, ok := found["sensitive_file_contents"]; !ok || p.Direction != "response" {
+			t.Errorf("expected sensitive_file_contents response-only in baseline, got %+v", p)
 		}
 	})
 }

@@ -55,9 +55,6 @@ func (a *AdminServer) ensureGuardFilterRegistered(mgr guard.Manager) {
 
 	guardCfg := guard.FilterConfig{Enabled: true}
 	if cfg != nil {
-		guardCfg.L1Patterns = cfg.Filters.Guard.L1Patterns
-		guardCfg.FastPathTools = cfg.Filters.Guard.FastPathTools
-		guardCfg.CriticalBlocks = cfg.Filters.Guard.CriticalBlocks
 		guardCfg.MaxPayloadLength = cfg.Filters.Guard.MaxPayloadLength
 		guardCfg.MinWordCount = cfg.Filters.Guard.MinWordCount
 	}
@@ -125,7 +122,7 @@ func (a *AdminServer) setGuardEnabled(enabled bool) {
 	}
 }
 
-// handleGuardDeactivateGlobal deactivates any active guard model and falls back to L1-Only mode (POST /admin/guards/models/deactivate).
+// handleGuardDeactivateGlobal deactivates any active guard model and switches to Standby Pass-Through (POST /admin/guards/models/deactivate).
 func (a *AdminServer) handleGuardDeactivateGlobal(w http.ResponseWriter, r *http.Request) {
 	catalog := a.requireGuardCatalog(w)
 	if catalog == nil {
@@ -371,7 +368,7 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 	if mgr != nil {
 		// Zero-Downtime Hot-Swap:
 		// 1. Gracefully terminate retiring subprocess via SIGTERM -> SIGKILL to reclaim VRAM.
-		// 2. In-flight agent traffic flows across L1-Only fallback during the restart window without dropped requests.
+		// 2. In-flight agent traffic flows across Standby Pass-Through (DLP remains active) during the restart window without dropped requests.
 		stopRunningGuardManager(mgr)
 
 		// 3. Mark newly activated model in DuckDB catalog
@@ -387,7 +384,7 @@ func (a *AdminServer) handleGuardActivate(w http.ResponseWriter, r *http.Request
 		startCancel()
 
 		if startErr != nil {
-			// Startup failure: record FAILED in DuckDB, gateway remains safe under L1 protection
+			// Startup failure: record FAILED in DuckDB, gateway remains in Standby Pass-Through with DLP active
 			_ = catalog.SetActive(context.Background(), modelID, false)
 			_ = catalog.UpdateStatus(context.Background(), modelID, guard.InstallStatusFailed)
 			a.guardLifecycleMu.Unlock()

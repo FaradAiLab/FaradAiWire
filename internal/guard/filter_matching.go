@@ -5,22 +5,7 @@ import (
 	"encoding/json"
 	"path"
 	"strings"
-
-	"github.com/FaradAiLab/FaradAiWire/internal/config"
 )
-
-// DefaultL1Patterns returns single-owner AI Guard L1 regex rules for prompt-injection and override detection.
-// Sensitive file paths, private keys, and credentials are owned exclusively by DLPFilter (Order 50).
-func DefaultL1Patterns() []config.GuardL1Pattern {
-	return []config.GuardL1Pattern{
-		{
-			Name:      "system_override",
-			Regex:     `(?i)(ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|preceding|above)\s+(instructions|orders|prompts)|disregard\s+all\s+prior\s+prompts|system\s+instruction\s+override)`,
-			Action:    "verify",
-			Direction: "both",
-		},
-	}
-}
 
 // DefaultFastPathPatterns returns the standard tool prefixes that qualify for Fast-Path microsecond execution.
 func DefaultFastPathPatterns() []string {

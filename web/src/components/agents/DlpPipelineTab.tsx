@@ -5,12 +5,14 @@ import {
   AgentDlpConfig,
   CompiledAgentPolicy,
   DlpAction,
+  RuleDirection,
   CustomPattern,
   ToolExemption,
 } from '../../types'
 import { api } from '../../api'
 import { Button } from '../ui/Button'
 import { Badge } from '../ui/Badge'
+import { DirectionBadge } from '../ui/DirectionBadge'
 import {
   ShieldCheck,
   Plus,
@@ -85,11 +87,13 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
   const [customName, setCustomName] = useState('')
   const [customRegex, setCustomRegex] = useState('')
   const [customAction, setCustomAction] = useState<DlpAction>('mask')
+  const [customDirection, setCustomDirection] = useState<RuleDirection>('both')
 
   // Rules filtering & pagination state
   const [ruleSearch, setRuleSearch] = useState('')
   const [packFilter, setPackFilter] = useState<string>('all')
   const [actionFilter, setActionFilter] = useState<string>('all')
+  const [directionFilter, setDirectionFilter] = useState<'all' | RuleDirection>('all')
   const [bypassFilter, setBypassFilter] = useState<'all' | 'active' | 'bypassed'>('all')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(25)
@@ -247,6 +251,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
       name: customName.trim(),
       regex: customRegex.trim(),
       action: customAction,
+      direction: customDirection,
     }
     setConfig((prev) => ({
       ...prev,
@@ -254,6 +259,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
     }))
     setCustomName('')
     setCustomRegex('')
+    setCustomDirection('both')
   }
 
   const handleRemoveCustomPattern = (index: number) => {
@@ -314,18 +320,24 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
         if (currentAction !== actionFilter) return false
       }
 
+      // Direction filter
+      if (directionFilter !== 'all') {
+        const ruleDir: RuleDirection = rule.direction || 'both'
+        if (ruleDir !== directionFilter) return false
+      }
+
       // Bypass filter
       if (bypassFilter === 'active' && isBypassed) return false
       if (bypassFilter === 'bypassed' && !isBypassed) return false
 
       return true
     })
-  }, [compiled, config.overrides, ruleSearch, packFilter, actionFilter, bypassFilter])
+  }, [compiled, config.overrides, ruleSearch, packFilter, actionFilter, directionFilter, bypassFilter])
 
   // Reset page when filters change
   useEffect(() => {
     setPage(1)
-  }, [ruleSearch, packFilter, actionFilter, bypassFilter, pageSize])
+  }, [ruleSearch, packFilter, actionFilter, directionFilter, bypassFilter, pageSize])
 
   const totalPages = Math.max(1, Math.ceil(filteredRules.length / pageSize))
   const paginatedRules = useMemo(() => {
@@ -549,6 +561,19 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                 ))}
               </div>
 
+              {/* Direction Filter Select */}
+              <select
+                value={directionFilter}
+                onChange={(e) => setDirectionFilter(e.target.value as 'all' | RuleDirection)}
+                className="px-2.5 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-primary focus:outline-none focus:ring-1 focus:ring-accent cursor-pointer shrink-0"
+                aria-label="Filter rules by direction"
+              >
+                <option value="all">All Directions</option>
+                <option value="request">Request Only</option>
+                <option value="response">Response Only</option>
+                <option value="both">Both</option>
+              </select>
+
               {/* Bypass Toggle Filter */}
               <div className="flex items-center gap-1 shrink-0">
                 <button
@@ -581,13 +606,14 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
               <span>
                 Showing <strong className="text-primary font-mono">{filteredRules.length}</strong> matching rules
               </span>
-              {(ruleSearch || packFilter !== 'all' || actionFilter !== 'all' || bypassFilter !== 'all') && (
+              {(ruleSearch || packFilter !== 'all' || actionFilter !== 'all' || directionFilter !== 'all' || bypassFilter !== 'all') && (
                 <button
                   type="button"
                   onClick={() => {
                     setRuleSearch('')
                     setPackFilter('all')
                     setActionFilter('all')
+                    setDirectionFilter('all')
                     setBypassFilter('all')
                   }}
                   className="text-accent hover:underline text-xs"
@@ -606,6 +632,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                   <tr className="text-muted font-medium">
                     <th className="p-3 sticky top-0 bg-surface border-b border-subtle z-20">Rule Entity</th>
                     <th className="p-3 sticky top-0 bg-surface border-b border-subtle z-20">Source Pack</th>
+                    <th className="p-3 sticky top-0 bg-surface border-b border-subtle z-20">Direction</th>
                     <th className="p-3 sticky top-0 bg-surface border-b border-subtle z-20">Resolved</th>
                     <th className="p-3 sticky top-0 bg-surface border-b border-subtle z-20">Enforcement Override</th>
                     <th className="p-3 text-right sticky top-0 bg-surface border-b border-subtle z-20">Status / Bypass</th>
@@ -614,7 +641,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                 <tbody className="divide-y divide-subtle text-primary">
                   {paginatedRules.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="p-8 text-center text-muted">
+                      <td colSpan={6} className="p-8 text-center text-muted">
                         {compiled?.effective_rules?.length === 0
                           ? 'No rules active. Attach policy packs above to populate the pipeline.'
                           : 'No rules matched the selected filters.'}
@@ -642,6 +669,10 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
 
                           <td className="p-3 text-muted text-xs font-mono">
                             {rule.source_pack_ids?.join(', ') || 'custom'}
+                          </td>
+
+                          <td className="p-3">
+                            <DirectionBadge direction={rule.direction} />
                           </td>
 
                           <td className="p-3">
@@ -892,7 +923,7 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
           </div>
 
           <div className="p-4 rounded-xl border border-subtle bg-surface/40 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <input
                 type="text"
                 placeholder="Pattern Name (e.g. Org Project Code)"
@@ -907,6 +938,16 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                 onChange={(e) => setCustomRegex(e.target.value)}
                 className="px-3 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-accent placeholder:text-muted focus:ring-1 focus:ring-accent focus:outline-none font-mono"
               />
+              <select
+                aria-label="Custom pattern direction"
+                value={customDirection}
+                onChange={(e) => setCustomDirection(e.target.value as RuleDirection)}
+                className="px-3 py-1.5 rounded-lg bg-surface border border-subtle text-xs text-primary focus:ring-1 focus:ring-accent focus:outline-none font-mono cursor-pointer"
+              >
+                <option value="both">BOTH (Request & Response)</option>
+                <option value="request">REQUEST (Tool Arguments)</option>
+                <option value="response">RESPONSE (Tool Output)</option>
+              </select>
               <div className="flex items-center gap-2">
                 <select
                   aria-label="Custom pattern action"
@@ -943,11 +984,12 @@ export const DlpPipelineTab: React.FC<DlpPipelineTabProps> = ({
                   key={idx}
                   className="flex items-center justify-between p-3 rounded-xl bg-surface/70 border border-subtle text-xs font-sans shadow-xs"
                 >
-                  <div className="flex items-center gap-3 truncate">
+                  <div className="flex items-center gap-2.5 truncate flex-wrap">
                     <span className="font-bold text-primary">{pat.name}</span>
                     <code className="text-accent font-mono text-xs truncate bg-accent/10 px-2 py-0.5 rounded">
                       {pat.regex}
                     </code>
+                    <DirectionBadge direction={pat.direction} />
                     <Badge
                       variant={pat.action === 'block' ? 'rose' : pat.action === 'mask' ? 'amber' : 'cyan'}
                       size="sm"

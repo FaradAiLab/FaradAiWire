@@ -533,7 +533,10 @@ export const api = {
 
   // Security Guards & Zero-Downtime Hot-Swap
   getGuardModels: (signal?: AbortSignal) =>
-    request<{ models: GuardModel[]; discovery?: GuardDiscoveryConfig }>('/admin/guards/models', { signal }),
+    request<{
+      models: GuardModel[]
+      discovery?: GuardDiscoveryConfig
+    }>('/admin/guards/models', { signal }),
   getGuardModel: (id: string, signal?: AbortSignal) => request<GuardModel>(`/admin/guards/models/${id}`, { signal }),
   installGuardModel: (id: string) =>
     request<{ status: string; model_id: string; message: string }>(`/admin/guards/models/${id}/install`, {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { DlpRule, DlpAction } from '../../types'
+import { DlpRule, DlpAction, RuleDirection } from '../../types'
 import { Modal } from '../ui/Modal'
 import { Input } from '../ui/Input'
 import { Button } from '../ui/Button'
@@ -23,6 +23,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
   const [category, setCategory] = useState('custom')
   const [regex, setRegex] = useState('')
   const [defaultAction, setDefaultAction] = useState<DlpAction>('mask')
+  const [direction, setDirection] = useState<RuleDirection>('both')
   const [description, setDescription] = useState('')
   const [regexError, setRegexError] = useState<string | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -35,6 +36,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
       setCategory(ruleToEdit.category || 'custom')
       setRegex(ruleToEdit.regex)
       setDefaultAction(ruleToEdit.default_action)
+      setDirection(ruleToEdit.direction || 'both')
       setDescription(ruleToEdit.description || '')
     } else {
       setId('')
@@ -42,6 +44,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
       setCategory('custom')
       setRegex('')
       setDefaultAction('mask')
+      setDirection('both')
       setDescription('')
     }
     setRegexError(null)
@@ -78,6 +81,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
         category: category.trim(),
         regex: regex.trim(),
         default_action: defaultAction,
+        direction,
         description: description.trim(),
       })
       onClose()
@@ -126,7 +130,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
           />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <Input
             label="Category"
             placeholder="e.g. security, pii, cloud"
@@ -137,10 +141,11 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
           />
 
           <div>
-            <label className="block text-xs font-semibold text-primary mb-1 font-mono">
+            <label htmlFor="rule-default-action" className="block text-xs font-semibold text-primary mb-1 font-mono">
               Default Action
             </label>
             <select
+              id="rule-default-action"
               value={defaultAction}
               onChange={(e) => setDefaultAction(e.target.value as DlpAction)}
               className="w-full px-3 py-2 rounded-xl bg-surface border border-subtle text-xs font-mono text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
@@ -148,6 +153,22 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
               <option value="mask">MASK (Redact / Sanitize)</option>
               <option value="block">BLOCK (Immediate 403 Stop)</option>
               <option value="audit">AUDIT (Log & Allow)</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="rule-direction" className="block text-xs font-semibold text-primary mb-1 font-mono">
+              Direction
+            </label>
+            <select
+              id="rule-direction"
+              value={direction}
+              onChange={(e) => setDirection(e.target.value as RuleDirection)}
+              className="w-full px-3 py-2 rounded-xl bg-surface border border-subtle text-xs font-mono text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary"
+            >
+              <option value="both">Both (Request &amp; Response)</option>
+              <option value="request">Request (Tool Arguments)</option>
+              <option value="response">Response (Tool Output)</option>
             </select>
           </div>
         </div>

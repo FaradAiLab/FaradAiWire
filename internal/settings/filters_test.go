@@ -116,8 +116,8 @@ func TestApplyFilterToggleToConfig(t *testing.T) {
 				if !cfg.Filters.HITL.Enabled {
 					t.Error("expected hitl enabled")
 				}
-				if len(cfg.Filters.HITL.DestructiveTools) == 0 {
-					t.Error("expected unconfigured DestructiveTools to be hydrated")
+				if cfg.Filters.HITL.ApprovalMode == "" {
+					t.Error("expected ApprovalMode default to be hydrated")
 				}
 				if cfg.Filters.HITL.TimeoutSeconds <= 0 {
 					t.Error("expected TimeoutSeconds default to be hydrated")

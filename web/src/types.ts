@@ -510,6 +510,7 @@ export interface GuardInstallProgress {
 
 // DLP & Policy Governance Types
 export type DlpAction = 'mask' | 'block' | 'audit' | 'hitl'
+export type RuleDirection = 'request' | 'response' | 'both'
 
 export interface DlpRule {
   id: string
@@ -518,6 +519,7 @@ export interface DlpRule {
   category: string
   regex: string
   default_action: DlpAction
+  direction?: RuleDirection
   cwe?: string
   severity?: string
   is_builtin: boolean
@@ -547,6 +549,7 @@ export interface CustomPattern {
   name: string
   regex: string
   action: DlpAction
+  direction?: RuleDirection
 }
 
 export interface ToolExemption {
@@ -573,6 +576,7 @@ export interface EffectiveRule {
   default_action: DlpAction
   resolved_action: DlpAction
   effective_action: DlpAction
+  direction?: RuleDirection
   is_bypassed: boolean
   is_overridden: boolean
   source_pack_ids: string[]
@@ -611,6 +615,7 @@ export interface PolicySimulateMatch {
   rule_name: string
   category: string
   action: DlpAction
+  direction?: RuleDirection
   severity?: string
   cwe?: string
   match_text: string

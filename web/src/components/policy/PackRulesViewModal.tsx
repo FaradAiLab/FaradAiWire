@@ -2,6 +2,7 @@ import React from 'react'
 import { PolicyPack, DlpRule } from '../../types'
 import { Modal } from '../ui/Modal'
 import { Badge } from '../ui/Badge'
+import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import { ShieldCheck, Lock } from 'lucide-react'
 
@@ -84,6 +85,7 @@ export const PackRulesViewModal: React.FC<PackRulesViewModalProps> = ({
                     <Badge variant="indigo" size="sm">
                       {rule.category}
                     </Badge>
+                    <DirectionBadge direction={rule.direction} />
                     {rule.cwe && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/40">
                         {rule.cwe}

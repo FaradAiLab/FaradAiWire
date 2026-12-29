@@ -72,6 +72,17 @@ func TestGuardEndpoints_ListModels(t *testing.T) {
 		t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("failed to decode raw models response: %v", err)
+	}
+	if _, exists := raw["l1_rules"]; exists {
+		t.Errorf("expected l1_rules to be omitted from /admin/guards/models response")
+	}
+	if _, exists := raw["l1_rules_source"]; exists {
+		t.Errorf("expected l1_rules_source to be omitted from /admin/guards/models response")
+	}
+
 	var resp struct {
 		Models []*guard.Model `json:"models"`
 	}

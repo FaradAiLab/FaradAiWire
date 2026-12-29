@@ -45,33 +45,10 @@ filters:
     baseline_pinning: true      # Pin first-seen schemas and alert on drift/poisoning
 
   # Scan parameters and results for sensitive data (PII, credentials & host files)
+  # Rules are managed via DuckDB Policy Packs and per-profile agents/<profile>/current/dlp.json
+  # (with code-owned baseline fallback when no profile dlp.json exists yet).
   dlp:
     enabled: true
-    exclude_tools: []
-    patterns:
-      - name: "private_keys"
-        regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
-        action: "block"          # "block" (fail request with -32004) or "mask" (redact to [REDACTED])
-      - name: "sensitive_files"
-        regex: '(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
-        action: "block"
-        direction: "request"
-      - name: "sensitive_file_contents"
-        regex: '(?m)(?:(?:^|[\n\r"'']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"'']+)|(?i)(?:^|[\n\r"'']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["''])?[^\s"''\\]{8,})'
-        action: "block"
-        direction: "response"
-      - name: "aws_credentials"
-        regex: '(?i)(?P<prefix>["'']?(?:aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?)[A-Za-z0-9/+=]{16,}'
-        action: "mask"
-      - name: "credit_card"
-        regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'
-        action: "mask"
-      - name: "email"
-        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-zA-Z]{2,}\b'
-        action: "mask"
-      - name: "tc_kimlik"
-        regex: '\b\d{11}\b'
-        action: "mask"
 
   # Extensible Semantic Security Guard Engine (Qwen3Guard-0.6B, Laya MLX, Granite Guardian)
   guard:
@@ -83,10 +60,10 @@ filters:
       custom_url: ""            # Custom OpenAI-compatible or Ollama endpoint (e.g. "http://remote-gpu:8000/v1")
 
   # Interrupt destructive tool calls for human verification
+  # Zero-config destructive tool defaults are code-owned in hitl.DefaultDestructiveTools().
   hitl:
     enabled: true
-    destructive_tools: ["write_to_db", "delete_records", "execute_sql", "send_email"]
-    approval_mode: "cli"        # "cli" (terminal prompt) or "webhook"
+    approval_mode: "tiered"     # "tiered" (default; "cli" alias) or "webhook"
     webhook_url: ""             # POST URL for webhook approval
     timeout_seconds: 60
 

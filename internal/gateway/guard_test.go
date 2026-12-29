@@ -307,7 +307,7 @@ func TestGateway_ZeroDowntimeHotSwap_Lifecycle(t *testing.T) {
 		t.Errorf("expected retiring model qwen3guard to be inactive")
 	}
 
-	// 7. Deactivate switches gateway to L1-Only mode
+	// 7. Deactivate switches gateway to Standby Pass-Through mode
 	deactReq := httptest.NewRequest(http.MethodPost, "/admin/guards/models/deactivate", nil)
 	deactRec := httptest.NewRecorder()
 	adminHandler.ServeHTTP(deactRec, deactReq)

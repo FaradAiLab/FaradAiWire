@@ -49,9 +49,8 @@ func TestBuildPipeline_CanonicalOrdering(t *testing.T) {
 		AgentsDir: t.TempDir(),
 		Filters: config.FiltersConfig{
 			Adaptive: config.AdaptiveConfig{
-				Enabled:       true,
-				DefaultPath:   "deep",
-				FastPathTools: []string{"ping"},
+				Enabled:     true,
+				DefaultPath: "deep",
 			},
 			PrefillBlock: config.PrefillBlockConfig{
 				Enabled: true,
@@ -71,17 +70,13 @@ func TestBuildPipeline_CanonicalOrdering(t *testing.T) {
 			},
 			DLP: config.DLPConfig{
 				Enabled: true,
-				Patterns: []config.DLPPattern{
-					{Name: "email", Regex: `\w+@\w+\.\w+`, Action: "mask"},
-				},
 			},
 			Guard: config.GuardConfig{
 				Enabled: true,
 			},
 			HITL: config.HITLConfig{
-				Enabled:          true,
-				DestructiveTools: []string{"delete"},
-				ApprovalMode:     "cli",
+				Enabled:      true,
+				ApprovalMode: "cli",
 			},
 		},
 	}
@@ -184,9 +179,6 @@ func TestBuildPipeline_CanonicalOrdering_WithGuard(t *testing.T) {
 		Filters: config.FiltersConfig{
 			DLP: config.DLPConfig{
 				Enabled: true,
-				Patterns: []config.DLPPattern{
-					{Name: "test", Regex: `test`, Action: "mask"},
-				},
 			},
 			Guard: config.GuardConfig{
 				Enabled: true,

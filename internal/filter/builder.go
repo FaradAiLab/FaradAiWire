@@ -38,8 +38,8 @@ func BuildPipeline(cfg *config.Config, auditLog AuditLogger) (*Pipeline, *adapti
 	router := adaptive.NewRouter(
 		cfg.Filters.Adaptive.Enabled,
 		cfg.Filters.Adaptive.DefaultPath,
-		cfg.Filters.Adaptive.FastPathTools,
-		cfg.Filters.Adaptive.DeepPathTools,
+		nil,
+		nil,
 	)
 	pipeline.SetAdaptiveRouter(router)
 
@@ -98,8 +98,8 @@ func BuildFilters(cfg *config.Config, auditLog AuditLogger) ([]SecurityFilter, e
 			true,
 			cfg.Filters.LoopProtection.MaxRepeat,
 			cfg.Filters.LoopProtection.WindowSeconds,
-			cfg.Filters.LoopProtection.ExcludeTools,
-			cfg.Filters.LoopProtection.Overrides,
+			nil,
+			nil,
 			loopStore,
 		))
 	}
@@ -116,11 +116,7 @@ func BuildFilters(cfg *config.Config, auditLog AuditLogger) ([]SecurityFilter, e
 
 	// 5. DLP/PII filter (Request/Response paths) - Order: 50
 	if cfg.Filters.DLP.Enabled {
-		patterns := cfg.Filters.DLP.Patterns
-		if len(patterns) == 0 {
-			patterns = dlp.DefaultBaselinePatterns()
-		}
-		dlpFilter, err := dlp.NewDLPFilter(true, cfg.Filters.DLP.ExcludeTools, patterns, agentsDir)
+		dlpFilter, err := dlp.NewDLPFilter(true, nil, dlp.DefaultBaselinePatterns(), agentsDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load DLP patterns: %w", err)
 		}
@@ -131,9 +127,6 @@ func BuildFilters(cfg *config.Config, auditLog AuditLogger) ([]SecurityFilter, e
 	if cfg.Filters.Guard.Enabled {
 		guardFilter := guard.NewFilter(guard.FilterConfig{
 			Enabled:          cfg.Filters.Guard.Enabled,
-			L1Patterns:       cfg.Filters.Guard.L1Patterns,
-			FastPathTools:    cfg.Filters.Guard.FastPathTools,
-			CriticalBlocks:   cfg.Filters.Guard.CriticalBlocks,
 			MaxPayloadLength: cfg.Filters.Guard.MaxPayloadLength,
 			MinWordCount:     cfg.Filters.Guard.MinWordCount,
 		})
@@ -144,7 +137,7 @@ func BuildFilters(cfg *config.Config, auditLog AuditLogger) ([]SecurityFilter, e
 	if cfg.Filters.HITL.Enabled {
 		filters = append(filters, hitl.NewHITLFilterWithSSRF(
 			true,
-			cfg.Filters.HITL.DestructiveTools,
+			hitl.DefaultDestructiveTools(),
 			cfg.Filters.HITL.ApprovalMode,
 			cfg.Filters.HITL.WebhookURL,
 			cfg.Filters.HITL.TimeoutSeconds,
