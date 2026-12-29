@@ -1,9 +1,9 @@
 ---
 title: "faradaiwire guard"
-description: "Inspect and manage AI Guard models and runtime health."
+description: "List, install, activate, uninstall, and inspect local AI Guard security models and inference provider health via the FaradAiWire CLI."
 ---
 
-# `faradaiwire guard` 🛡️
+# `faradaiwire guard`
 
 The `guard` command manages the 6 curated semantic security guard models in FaradAiWire's Deep-Path AI Guard catalog.
 

@@ -3,7 +3,7 @@ title: "faradaiwire adopt"
 description: "Discover installed IDE/agent MCP configurations, import Tool Sources into Security Profiles, and rewrite client configs safely with rollback backups."
 ---
 
-# `faradaiwire adopt` 🔌
+# `faradaiwire adopt`
 
 The `adopt` command scans local developer IDE and agent MCP configuration files (Google Antigravity, Claude Desktop, Cursor, Windsurf, Claude Code, Cline, Roo Code, plus optional workspace-local `.cursor/mcp.json`), probes discovered servers for tool schemas, imports them as FaradAiWire **Tool Sources** + **Security Profiles**, creates `.bak` backups, and rewrites client configurations to route through the FaradAiWire gateway.
 

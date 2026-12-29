@@ -1,6 +1,6 @@
 ---
-title: "Runtime JSON Schema Validation & Drift Pinning"
-description: "Prevent MCP tool poisoning and parameter injection by enforcing baseline schema invariants."
+title: "JSON Schema Validation & Drift Pinning"
+description: "Validate MCP tool arguments and block silent schema mutations using RFC 8785 JCS SHA-256 pinning, -32007 drift alerts, and $ref SSRF guards."
 ---
 
 # Runtime JSON Schema Validation & Drift Pinning

@@ -1,9 +1,9 @@
 ---
 title: "Security Filter Pipeline Overview"
-description: "How FaradAiWire executes in-memory filters, assigns precedence, and evaluates verdicts."
+description: "Execution order, precedence constants, adaptive fast-path routing, and verdict rules for FaradAiWire's ordered MCP security filter pipeline."
 ---
 
-# Security Filter Pipeline Overview 🛡️
+# Security Filter Pipeline Overview
 
 At the heart of FaradAiWire is an encapsulated, extensible security filter pipeline. Every message received at the Proxy Ingress port (`19410`) traverses a deterministic chain of filters before tool execution is permitted.
 

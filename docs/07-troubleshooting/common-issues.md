@@ -1,9 +1,9 @@
 ---
 title: "Common Issues & Troubleshooting"
-description: "Resolving port conflicts, SSE connection drops, AI Guard timeouts, and SSRF loopback blocking."
+description: "Diagnostic steps and fixes for common FaradAiWire port conflicts, SSE connection drops, AI Guard timeouts, and SSRF loopback blocks."
 ---
 
-# Common Issues & Troubleshooting 🩺
+# Common Issues & Troubleshooting
 
 This guide provides immediate diagnostic steps and solutions for frequent operational issues.
 

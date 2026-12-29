@@ -1,9 +1,9 @@
 ---
 title: "Runtime Configuration Hot-Reload"
-description: "Update DLP patterns, rate limits, and agent profiles at runtime without dropping active SSE connections."
+description: "Reload config.yaml, rate limits, loop thresholds, and Security Profiles atomically without dropping active MCP SSE connections."
 ---
 
-# Runtime Configuration Hot-Reload 🔄
+# Runtime Configuration Hot-Reload
 
 In an agentic workflow, dropping long-running Server-Sent Events (SSE) connections to reload a configuration file would break active agent reasoning sessions. FaradAiWire provides **Atomic Runtime Hot-Reloading** powered by Go's `fsnotify` library and atomic pointer swapping.
 
@@ -26,15 +26,15 @@ In an agentic workflow, dropping long-running Server-Sent Events (SSE) connectio
 
 ## What Can Be Hot-Reloaded?
 
-| Subsystem | Hot-Reloadable? | Behavior on Save |
+| Subsystem | Hot-Reloadable? | Behavior on Save / Update |
 | :--- | :--- | :--- |
-| **DLP Patterns & Actions** | ✅ Yes | Recompiles regex table and updates mask/block rules. |
-| **Agent Profiles (`agents/*.yaml`)** | ✅ Yes | In-memory agent catalog refreshes instantly. |
-| **Rate Limiter & Loop Limits** | ✅ Yes | Adjusts token bucket capacity and window without clearing current counts. |
-| **HITL Destructive Tools** | ✅ Yes | Updates the list of tools that require operator prompt. |
-| **AI Guard Thresholds** | ✅ Yes | Updates confidence thresholds and provider URLs. |
-| **Port Bindings (19410, 19415)** | ❌ No | Requires daemon restart to rebind operating system TCP sockets. |
-| **DuckDB Database Path** | ❌ No | Requires restart to cleanly close and reopen DuckDB locks. |
+| **DLP Rules & Policy Packs** | Yes | Recompiled automatically into `agents/<name>/current/dlp.json` via the Policy Compiler or Admin API (not read from `config.yaml`). |
+| **Agent Profiles (`agents/<name>/current/config.json`)** | Yes | Refreshed atomically via Admin API or Web Console (`ApplyConfigReload`). |
+| **Rate Limiter & Loop Limits** | Yes | Reloaded from `config.yaml` or DuckDB overlay without dropping active SSE streams. |
+| **HITL Approval Mode, Webhook & Timeout** | Yes | Updated via reload; `guard.hitl_timeout_sec` applies live from DuckDB (destructive tool defaults are code-owned in `hitl.DefaultDestructiveTools()`). |
+| **AI Guard Discovery & Thresholds** | Yes | Persisted live in the DuckDB `system_settings` overlay via [Runtime Settings](/docs/wire/04-configuration/runtime-settings/). |
+| **Port Bindings (`19410`, `19415`)** | No | Requires daemon restart to rebind operating system TCP sockets. |
+| **DuckDB Database Path** | No | Requires restart to cleanly close and reopen DuckDB locks. |
 
 ---
 
@@ -44,7 +44,7 @@ In addition to automated filesystem monitoring, you can trigger a configuration 
 
 ```bash
 curl -X POST http://127.0.0.1:19415/admin/reload \
-  -H "Authorization: Bearer faw_admin_your_admin_key"
+  -H "Authorization: Bearer faw_live_your_admin_key"
 ```
 
 (`/api/reload` is registered as a legacy alias.) Expected response:
@@ -54,4 +54,3 @@ curl -X POST http://127.0.0.1:19415/admin/reload \
   "message": "Gateway successfully reloaded"
 }
 ```
-

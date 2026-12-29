@@ -1,9 +1,9 @@
 ---
 title: "Strict Physical Port Segregation"
-description: "Understanding the security boundary between Port 19410 (Proxy Ingress) and Port 19415 (Admin Console)."
+description: "Security boundary separating FaradAiWire's Proxy Ingress on port 19410 from the loopback-default Admin Console and REST API on port 19415."
 ---
 
-# Strict Physical Port Segregation 🔌
+# Strict Physical Port Segregation
 
 A core security invariant of FaradAiWire is **Physical Port Segregation**. FaradAiWire refuses to multiplex administrative management endpoints and untrusted agent proxy traffic onto a single port.
 

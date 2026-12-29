@@ -1,13 +1,11 @@
 ---
 title: "faradaiwire doctor"
-description: "Inspect configuration validity, port bindings, data-directory writability, and AI Guard health."
+description: "Audit config.yaml validity, ingress and admin port bindings, data-directory permissions, and AI Guard readiness before startup."
 ---
 
-# `faradaiwire doctor` 🩺
+# `faradaiwire doctor`
 
-The `doctor` command audits your local host environment by checking YAML configuration loading, ingress/admin port availability, `$FARADAI_WIRE_HOME` write permissions, the AI Guard model catalog, and local/configured AI Guard inference endpoints—without creating `wire.duckdb` as a side effect.
-
----
+The `doctor` command audits your local host environment by checking YAML configuration loading, ingress/admin port availability, `$FARADAI_WIRE_HOME` write permissions, the AI Guard model catalog, and local/configured AI Guard inference endpoints without creating `wire.duckdb` as a side effect.
 
 ## Syntax
 
@@ -15,19 +13,15 @@ The `doctor` command audits your local host environment by checking YAML configu
 faradaiwire doctor [--config <path>]
 ```
 
----
-
 ## Diagnostic Checks Performed
 
 | Check Category | Validation Logic |
 | :--- | :--- |
-| **Configuration** | Discovers `./config.yaml` → `$FARADAI_WIRE_HOME/config.yaml` (or loads `--config`) without creating files on disk; fails closed on invalid explicit `--config`. |
+| **Configuration** | Discovers `./config.yaml` then `$FARADAI_WIRE_HOME/config.yaml` (or loads `--config`) without creating files on disk; fails closed on invalid explicit `--config`. |
 | **Ingress Port (`19410`)** | Probes the configured ingress host/port (`/health`) to report `Available`, `Active (FaradAiWire)`, or `Port conflict` (foreign process). |
 | **Admin Port (`19415`)** | Probes the configured admin host/port (`/admin/readyz`) over HTTP/HTTPS to verify FaradAiWire vs foreign listeners. |
-| **Storage (`$FARADAI_WIRE_HOME`)** | Non-destructively checks write permissions across all configured `--config` data directories (`telemetry.db_path`, `agents_dir`, `protocols_dir`, `audit_log.path`, `security.api_keys_path`) without creating directories or probe files. |
-| **AI Guard Catalog & Endpoint** | Honors `filters.guard.enabled: false` (reports `DISABLED`). When enabled and Admin is active, queries `GET /admin/guards/models` using the `--config`-scoped Admin token and TLS cert; when offline, reads existing `wire.duckdb` read-only (`?access_mode=read_only`) and probes configured custom/Docker (`:8088`)/Ollama (`:11434`) endpoints. |
-
----
+| **Storage (`$FARADAI_WIRE_HOME`)** | Non-destructively checks write permissions across all configured data directories (`telemetry.db_path`, `agents_dir`, `protocols_dir`, `audit_log.path`, `security.api_keys_path`) without creating directories or probe files. |
+| **AI Guard Catalog & Endpoint** | Honors `filters.guard.enabled: false` (reports `DISABLED`). When enabled and Admin is active, queries `GET /admin/guards/models` using the `--config`-scoped Admin token and TLS cert; when offline, reads existing `wire.duckdb` read-only and probes custom/Docker (`:8088`)/Ollama (`:11434`) endpoints. |
 
 ## Sample Output
 
@@ -45,5 +39,13 @@ FaradAiWire Diagnostic Report (Doctor)
 ==========================================
 ```
 
-> [!NOTE]
-> An active FaradAiWire gateway port or an uninitialized `wire.duckdb` on a fresh installation exits with code `0`. Configuration parse failures, invalid/colliding ports, foreign port conflicts, missing TLS files, unavailable catalogs, or unwritable data directories exit with code `1`.
+## Exit Codes & Common Remediation
+
+| Result / Symptom | Exit Code | Remediation |
+| :--- | :--- | :--- |
+| All checks pass (or fresh install without `wire.duckdb`) | `0` | Ready to start with `faradaiwire run`. |
+| Active FaradAiWire daemon already bound to ports | `0` | Healthy running instance detected; no action required. |
+| Foreign process occupies `:19410` or `:19415` | `1` | Stop the conflicting service or override with `--port` / `--admin-port`. |
+| Unwritable `$FARADAI_WIRE_HOME` path | `1` | Fix directory ownership/permissions or point `FARADAI_WIRE_HOME` to a writable directory. |
+| Missing `admin_tls` certificate or key file | `1` | Verify `admin_tls.cert_file` and `admin_tls.key_file` paths exist and are readable. |
+| AI Guard endpoint offline | `0` (warning) | Start Ollama, start the FaradAiGuard sidecar, or run `faradaiwire guard status`. Core DLP/Schema filters remain active. |

@@ -1,9 +1,9 @@
 ---
 title: "faradaiwire run"
-description: "Start the FaradAiWire PEP gateway daemon with optional CLI overrides."
+description: "Start the FaradAiWire Policy Enforcement Point daemon with optional host, port, admin listener, and config.yaml CLI flag overrides."
 ---
 
-# `faradaiwire run` 🚀
+# `faradaiwire run`
 
 The `run` command boots the FaradAiWire Policy Enforcement Point daemon, binding the physical Proxy Ingress listener (Port 19410) and Admin Console listener (Port 19415).
 

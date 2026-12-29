@@ -1,11 +1,11 @@
 ---
 title: "Installation Guide"
-description: "Deploy FaradAiWire via Homebrew, POSIX shell installer, PowerShell, Docker (GHCR), or compile from source."
+description: "Install FaradAiWire on macOS, Linux, or Windows using Homebrew Cask, POSIX shell, PowerShell, Docker (GHCR), or Go source builds."
 ---
 
-# Installation Guide 📦
+# Installation Guide
 
-FaradAiWire is distributed as a single-tenant host-native binary to ensure seamless compatibility with local MCP `stdio` subprocesses (`node`, `python`, `git`) and developer filesystem paths.
+FaradAiWire is distributed as a single-tenant host-native binary for direct compatibility with local MCP `stdio` subprocesses (`node`, `python`, `git`) and developer filesystem paths.
 
 ---
 
@@ -149,7 +149,7 @@ docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compo
    docker exec faradaiwire faradaiwire token --port 19425
    ```
 
-   Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...` for `docker run`, or `:19425` for Compose) or paste the key into the Web Console unlock dialog. Rotate with `faradaiwire token --rotate` (add `--port 19425` for Compose).
+   Open the printed Magic Link (`http://127.0.0.1:19415/admin/dashboard?token=...` for `docker run`, or `:19425` for Compose) or paste the key into the Web Console sign-in dialog. Rotate with `faradaiwire token --rotate` (add `--port 19425` for Compose).
 
 2. **Register upstreams and connect agents.** In the Web Console (**Tool Sources → Custom Tool Source**) add Remote SSE (`http://mcp-service:8080/sse`) or Streamable HTTP (`http://mcp-service:8080/mcp`) servers. Create an `Agent` API key and point host agents at `http://127.0.0.1:19410/sse/<profile>` (or `:19420` for Compose, or `http://faradaiwire:19410/sse/<profile>` from other containers) with `Authorization: Bearer <agent-key>`.
 

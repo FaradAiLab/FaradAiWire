@@ -1,9 +1,9 @@
 ---
 title: "Runtime Operational Settings"
-description: "Live-tunable operational settings stored in DuckDB, filter overlays, and restart requirements."
+description: "Configure live-tunable FaradAiWire operational settings, filter overlays, and AI Guard discovery keys stored in DuckDB system_settings."
 ---
 
-# Runtime Operational Settings ⚙️
+# Runtime Operational Settings
 
 FaradAiWire exposes **18 operational settings** (across `limits`, `timeouts`, `guard`, and `maintenance`), plus **4 AI Guard discovery keys** (`guard.discovery.*`) and **7 live filter toggle keys** (`filters.*`) in the **Settings** tab (`GET/PUT /admin/settings`). Overrides persist inside the local DuckDB `system_settings` table while leaving `config.yaml` read-only on disk.
 

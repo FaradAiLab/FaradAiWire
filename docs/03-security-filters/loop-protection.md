@@ -1,6 +1,6 @@
 ---
 title: "Loop Protection"
-description: "Detect and halt agents that call the same tool with identical arguments repeatedly within a sliding time window."
+description: "Detect and block runaway AI agent loops calling the same MCP tool with identical arguments inside a sliding time window."
 ---
 
 # Loop Protection
@@ -46,11 +46,6 @@ filters:
     enabled: true
     max_repeat: 3                 # identical calls allowed inside the window
     window_seconds: 10            # sliding window length
-    exclude_tools:                # never checked
-      - "poll_status"
-    overrides:                    # per-tool thresholds
-      - tool: "search_docs"
-        max_repeat: 10
     ttl_seconds: 300              # idle history lifetime
     cleanup_interval_seconds: 60  # background sweep period
     max_keys: 10000               # upper bound on tracked histories
@@ -61,18 +56,16 @@ filters:
 | `enabled` | `true` | Adds the filter to the pipeline. |
 | `max_repeat` | `3` | Maximum identical calls per window. Values at or below zero fall back to `3`. |
 | `window_seconds` | `10` | Window length in seconds. Values at or below zero fall back to `10`. |
-| `exclude_tools` | empty | Tool names that bypass the check. |
-| `overrides[].tool` / `.max_repeat` | none | Replaces `max_repeat` for that tool. Takes precedence over the agent value. |
 | `ttl_seconds` | `300` | Idle histories are removed after this time. |
 | `cleanup_interval_seconds` | `60` | Period of the background eviction sweep. |
 | `max_keys` | `10000` | When exceeded, expired entries are pruned, then the least recently used one is evicted. |
 
 > [!NOTE]
-> The generated starter config uses `max_repeat: 5` and `window_seconds: 15`, while `config.example.yaml` and the code fallback use `3` and `10`. Set both values explicitly for your workload.
+> `config.example.yaml` and the code fallback use `max_repeat: 3` and `window_seconds: 10`. Global `exclude_tools` and `overrides` keys are not read from `config.yaml`; configure exclusions and overrides on individual Security Profiles instead.
 
 ### Per-agent overrides
 
-An agent definition may set `loop_protection.max_repeat`, `window_seconds` and `exclude_tools`. Values greater than zero replace the global ones for that agent, and the agent's exclude list is added to the global list.
+An agent Security Profile may set `loop_protection.max_repeat`, `window_seconds`, and `exclude_tools`. Values greater than zero replace the global thresholds for that agent.
 
 ## Error response
 
@@ -101,6 +94,6 @@ If the state store fails, the request is rejected with `-32603` (fail-closed).
 
 ## Troubleshooting
 
-- **Polling tools are blocked.** Add them to `exclude_tools`, or raise `max_repeat` for that tool with `overrides`.
+- **Polling tools are blocked.** Add them to `exclude_tools` on the agent's Security Profile, or raise `max_repeat`.
 - **Legitimate retries are blocked.** Increase `max_repeat`, or shorten `window_seconds` so old calls expire sooner.
 - **A loop is not caught.** Check whether arguments vary between calls (see caveats) and use Rate Limiting as a backstop.

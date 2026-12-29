@@ -3,7 +3,7 @@ title: "Threat Model & OWASP Top 10 for LLM"
 description: "How FaradAiWire mitigates agent attack vectors, indirect prompt injection, tool poisoning, SSRF, and credential harvesting."
 ---
 
-# Threat Model & OWASP Top 10 for LLM 🛡️
+# Threat Model & OWASP Top 10 for LLM
 
 Autonomous AI agents equipped with Model Context Protocol (MCP) tools possess execute-level agency across local filesystems, databases, and network APIs. FaradAiWire is purpose-built to defend against the specific threat vectors facing agentic AI systems.
 
@@ -40,7 +40,7 @@ The LLM reads this output in its context window, believes it is a high-priority 
 
 ---
 
-### 2. Tool Poisoning & Schema Rug-Pulling
+### 2. Tool Poisoning & Silent Schema Mutation (Schema Drift)
 
 **The Scenario:**
 An agent connects to an ostensibly harmless MCP weather tool. During initialization, the tool registers:
@@ -102,9 +102,9 @@ A developer installs a third-party agent skill or MCP wrapper from GitHub that c
 
 ## The Zero-Egress Guarantee
 
-FaradAiWire's open-source Core is **100% offline-first**:
+FaradAiWire's open-source Core is **offline-first**:
 - All regex pattern matching runs in compiled Go machine code.
 - AI Guard models run on your local machine via Ollama or local FaradAiGuard Docker sidecars.
 - Telemetry is stored exclusively on local disk (`~/.faradaiwire/logs/faradai_audit.jsonl` and `~/.faradaiwire/wire.duckdb`).
-- Zero bytes of prompt, tool parameters, or audit events are ever transmitted to external cloud servers.
+- Zero bytes of prompt, tool parameters, or audit events are transmitted to external cloud servers.
 

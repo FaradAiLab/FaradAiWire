@@ -1,9 +1,9 @@
 ---
 title: "JSON-RPC Security Error Codes"
-description: "Standardized error code catalog (-32000 to -32010) returned by FaradAiWire's Policy Enforcement Point."
+description: "Reference catalog of JSON-RPC 2.0 security error codes (-32000 to -32010) returned by FaradAiWire across filters, HITL, and SSRF checks."
 ---
 
-# JSON-RPC Security Error Codes 🛑
+# JSON-RPC Security Error Codes
 
 When FaradAiWire's Policy Enforcement Point (PEP) intercepts an adversarial payload, policy violation, or rate limit breach, it returns a standard JSON-RPC 2.0 error response with a deterministic negative integer code (`pkg/mcp/protocol.go`).
 

@@ -1,9 +1,9 @@
 ---
 title: "MCP Ingress Protocol & Dual Transport"
-description: "JSON-RPC 2.0 streaming contracts over HTTP POST, SSE, and Stdio on Port 19410."
+description: "JSON-RPC 2.0 streaming contracts for FaradAiWire Proxy Ingress on port 19410, covering Streamable HTTP, SSE, stdio bridges, and Bearer auth."
 ---
 
-# MCP Ingress Protocol & Dual Transport 🔌
+# MCP Ingress Protocol & Dual Transport
 
 FaradAiWire's Proxy Ingress listener operates on **Port 19410**, implementing standard Model Context Protocol (MCP) transport specifications.
 

@@ -1,13 +1,13 @@
 ---
 title: "Human-In-The-Loop (HITL) Interceptor"
-description: "Zero-OS three-tier human approval via MCP Elicitation, Web Console WebSocket, Deferred Approval grants (-32005), or Webhook."
+description: "Pause destructive MCP tool calls for human approval via MCP Elicitation, Web Console WebSocket, deferred -32005 grants, or webhooks."
 ---
 
 # Human-In-The-Loop (HITL) Interceptor
 
 ## What it does
 
-Autonomous agents can call tools that are destructive or irreversible (dropping records, sending email, moving money). The `hitl` filter pauses a `tools/call` request for any tool listed in `destructive_tools` and obtains a human decision before forwarding upstream — with **zero operating-system notification or terminal-device dependencies**. It works identically across macOS, Windows, Linux, Docker, SSH, and CI.
+Autonomous agents can call tools that are destructive or irreversible (dropping records, sending email, moving money). The `hitl` filter pauses a `tools/call` request for any tool matching the destructive baseline (or escalated by DLP/AI Guard) and obtains a human decision before forwarding upstream, with **zero operating-system notification or terminal-device dependencies**. It works identically across macOS, Windows, Linux, Docker, SSH, and CI.
 
 ## How it works (Zero-OS Three-Tier Routing)
 
@@ -17,9 +17,9 @@ Autonomous agents can call tools that are destructive or irreversible (dropping 
 4. If `approval_mode` is `"webhook"` (case-insensitive), FaradAiWire sends a synchronous POST to `webhook_url`.
 5. Otherwise (`approval_mode: "tiered"`, default; `"cli"` accepted as a backward-compatible alias), the dispatcher evaluates:
    - **Pre-escalation grant/denial check:** Looks up `(session_id, agent_name, tool_name, SHA256(canonical_args))` in DuckDB `hitl_approvals` (hot-cached in memory). An unexpired `approved` grant is consumed atomically (single-use) with provenance `web_rest_deferred`. An unexpired `denied` decision returns `-32000`.
-   - **Tier 1 — MCP Elicitation (`elicitation/create`, Form Mode):** Sent inline over MCP `2025-06-18` when the client declared `capabilities.elicitation` and the Security Profile does not set `require_out_of_band_approval: true`. `accept` + `confirm: true` approves (`mcp_elicitation`); `decline`/`cancel`/`confirm: false` denies (`-32000`); transport error falls through to Tier 2/3; timeout escalates directly to Tier 3 (`-32005`).
-   - **Tier 2 — Web Console WebSocket (`/ws`, `HITLModal`):** Live blocking approval modal when an authenticated Admin Console WS client is connected (`web_ws` / `web_rest`). Timeout escalates to Tier 3 (`-32005`) when Admin is enabled.
-   - **Tier 3 — Deferred Approval (`-32005`, `PENDING` verdict):** Non-blocking challenge returning `approval_id` (`apr_<24-hex>`), `status: "pending"`, `expires_at` (5-minute default TTL), and a safe `approval_url` (emitted only for explicit `admin_public_url` or loopback hosts). Operators approve via the existing Admin Console / REST endpoints on `:19415` (zero extra ports), and the agent's identical retry consumes the grant once.
+   - **Tier 1 (MCP Elicitation, Form Mode):** Sent inline over MCP `2025-06-18` when the client declared `capabilities.elicitation` and the Security Profile does not set `require_out_of_band_approval: true`. `accept` + `confirm: true` approves (`mcp_elicitation`); `decline`/`cancel`/`confirm: false` denies (`-32000`); transport error falls through to Tier 2/3; timeout escalates directly to Tier 3 (`-32005`).
+   - **Tier 2 (Web Console WebSocket `/ws`, `HITLModal`):** Live blocking approval modal when an authenticated Admin Console WS client is connected (`web_ws` / `web_rest`). Timeout escalates to Tier 3 (`-32005`) when Admin is enabled.
+   - **Tier 3 (Deferred Approval `-32005`, `PENDING` verdict):** Non-blocking challenge returning `approval_id` (`apr_<24-hex>`), `status: "pending"`, `expires_at` (5-minute default TTL), and a safe `approval_url` (emitted only for explicit `admin_public_url` or loopback hosts). Operators approve via the existing Admin Console / REST endpoints on `:19415` (zero extra ports), and the agent's identical retry consumes the grant once.
    - **Headless fail-closed:** Fails closed immediately with `ErrHeadlessFailClosed` **only** when `AdminDisabled: true` and no live channel exists.
 
 ```mermaid
@@ -81,10 +81,6 @@ admin_public_url: "" # Optional operator-facing base URL used in safe approval_u
 filters:
   hitl:
     enabled: true
-    destructive_tools:
-      - "write_to_db"
-      - "delete_record"
-      - "send_email"
     approval_mode: "tiered"   # "tiered" (default; "cli" accepted as alias) or "webhook"
     webhook_url: ""           # required when approval_mode is "webhook"
     timeout_seconds: 60
@@ -93,11 +89,12 @@ filters:
 | Field | Default | Notes |
 | --- | --- | --- |
 | `enabled` | `true` in generated config | Disabled means the filter is not built at all. |
-| `destructive_tools` | `write_to_db`, `delete_record`, `send_email` | Exact tool names, case-insensitive. |
 | `approval_mode` | `tiered` | `"cli"` is accepted as a backward-compatible alias for `"tiered"`. `"webhook"` selects synchronous webhook mode. |
 | `webhook_url` | empty | Used only in webhook mode. |
 | `timeout_seconds` | `60` | Baseline wait budget for Tier 1/2 and webhook mode; overridable live via `guard.hitl_timeout_sec` (`10`–`600`s). |
 | `admin_public_url` | empty | Top-level optional `http://` / `https://` URL (no credentials). When unset, `approval_url` is emitted only for loopback hosts. |
+
+The baseline destructive tool list is code-owned in `hitl.DefaultDestructiveTools()` (`internal/filter/hitl/hitl.go`): `write_to_db`, `delete_records`, `execute_sql`, and `send_email`. It is no longer configured in `config.yaml`. Additional tools can trigger HITL via DLP rules with `action: "hitl"` or per-tool AI Guard governance modes (`guarded_hitl`, `strict_always_hitl`) on Security Profiles.
 
 Per-agent Separation of Duties: set `"require_out_of_band_approval": true` in a Security Profile's `config.json` to skip Tier 1 inline IDE elicitation and require out-of-band approval via Tier 2/3.
 

@@ -1,17 +1,17 @@
 ---
 title: "Admin REST API Endpoints"
-description: "HTTP endpoints on Port 19415 for gateway status, configuration toggles, schema management, AI Guard, and telemetry."
+description: "Admin REST API reference on port 19415 covering status, config, Tool Source revisions, Skill Audit L1/L2, AI Guard, and telemetry."
 ---
 
-# Admin REST API Endpoints 🛠️
+# Admin REST API Endpoints
 
 All endpoints documented here are hosted on FaradAiWire's **Admin Console Port (`19415`)** (bound to `127.0.0.1` by default via `--admin-host` / `admin_host`).
 
-### Authentication & CSRF Protections
+## Authentication & CSRF Protections
 
-- **Bearer & Session Authentication:** Server-side Admin authentication uses active `role: "Admin"` keys in `keys/api_keys.json` (`faradaiwire token [--rotate]`) exclusively. On non-loopback interfaces—or on loopback when `security.require_admin_auth_on_loopback: true` / `FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK=true` is enabled (fail-fast startup check if no active Admin key exists)—protected `/admin`, `/api`, and `/ws` endpoints require an `Admin` Bearer token or `faw_admin_session` `HttpOnly` cookie (`/admin/dashboard`, `/admin/assets/*`, `/admin/auth/session`, and `/admin/auth/logout` remain reachable for login). Even on unauthenticated loopback, an explicit `Authorization: Bearer` header carrying an `Agent` (or legacy `Developer`) key is rejected with `403 ADMIN_ROLE_REQUIRED`.
+- **Bearer & Session Authentication:** Server-side Admin authentication uses active `role: "Admin"` keys in `keys/api_keys.json` (`faradaiwire token [--rotate]`) exclusively. On non-loopback interfaces, or on loopback when `security.require_admin_auth_on_loopback: true` / `FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK=true` is enabled (fail-fast startup check if no active Admin key exists), protected `/admin`, `/api`, and `/ws` endpoints require an `Admin` Bearer token or `faw_admin_session` `HttpOnly` cookie (`/admin/dashboard`, `/admin/assets/*`, `/admin/auth/session`, and `/admin/auth/logout` remain reachable for login). Even on unauthenticated loopback, an explicit `Authorization: Bearer` header carrying an `Agent` (or legacy `Developer`) key is rejected with `403 ADMIN_ROLE_REQUIRED`.
 - **Session Lifecycle & Ephemeral Signing Key:**
-  - `POST /admin/auth/session`: Exchanges `{"token":"faw_admin_..."}` for an `HttpOnly`, `SameSite=Lax` `faw_admin_session` cookie (subject to F8 brute-force lockout: `429 TOO_MANY_ATTEMPTS` with `Retry-After` after `login_max_attempts` failures).
+  - `POST /admin/auth/session`: Exchanges `{"token":"faw_live_..."}` for an `HttpOnly`, `SameSite=Lax` `faw_admin_session` cookie (subject to F8 brute-force lockout: `429 TOO_MANY_ATTEMPTS` with `Retry-After` after `login_max_attempts` failures).
   - Cookies are HMAC-signed using a **32-byte ephemeral CSPRNG key held strictly in process memory** bound to the Admin key record. Offline reads of `keys/api_keys.json` cannot forge session cookies; restarting the daemon invalidates active browser sessions, and `faradaiwire token --rotate` invalidates them immediately without restart.
   - `POST /admin/auth/logout`: Clears the `faw_admin_session` cookie (`200 OK`).
 - **Admin Key Lifecycle:** `GET /admin/api-keys` and `GET /admin/api-keys/{id}` redact `raw_key` on `Admin` keys while returning `prefix`; `POST /admin/api-keys` always mints `role: "Agent"` ingress keys; `DELETE /admin/api-keys` / `DELETE /admin/api-keys/{id}` rejects `Admin` keys with `403 ADMIN_KEY_CLI_ONLY`.
@@ -361,7 +361,7 @@ All revision lifecycle mutations execute through the `:19415` Admin API (also wr
 
 ## 11. HTTP Skill Security Audit API
 
-Exposes `SkillSecurityAudit` v2 purely in Go on the Admin port (`:19415`), powering the Web Console **Skill Audit (`#skill-audit`)** tab and automated CI/CD or simulator callers.
+Exposes `SkillSecurityAudit` v2 (L1 static analysis plus optional L2 AI Guard semantic inspection) purely in Go on the Admin port (`:19415`), powering the Web Console **Skill Audit (`#skill-audit`)** tab and automated CI/CD or simulator callers.
 
 ### `GET /admin/skill-audit/rules`
 Returns the active and intentionally excluded static rule catalog plus runtime capabilities:
@@ -369,25 +369,34 @@ Returns the active and intentionally excluded static rule catalog plus runtime c
 {
   "capabilities": {
     "remote_git": true,
-    "encrypted_zip": false
+    "encrypted_zip": false,
+    "ai_guard_available": true,
+    "ai_guard_model": "qwen3guard"
   }
 }
 ```
-In minimal Docker images without `git`, `remote_git` is `false`.
+In minimal Docker images without `git`, `remote_git` is `false`. `ai_guard_model` is omitted when `ai_guard_available` is `false`.
 
 ### `POST /admin/skill-audit` (`application/json`)
 Scans either a remote Git repository URL or inline uploaded files (mutually exclusive):
 - **Remote URL:** `{"url": "https://github.com/org/repo/tree/main/skill"}` (`http://` / `https://` only; SSRF-checked; returns `501 REMOTE_AUDIT_UNAVAILABLE` if `git` is absent).
 - **Inline files:** `{"files": [{"path": "SKILL.md", "content": "..."}]}` (limits: **`4 MiB`** JSON wire size, **`100`** files, **`2 MiB`** per file).
-- **Optional fields:** `fail_on` (`info` | `warning` | `high` | `critical`, default `high`), `disabled_rules` (`string[]`), `timeout_seconds` (`1`–`60`, default `30`).
+- **Optional fields:** `fail_on` (`info` | `warning` | `high` | `critical`, default `high`), `disabled_rules` (`string[]`), `timeout_seconds` (`1`–`60`, default `30`), `enable_l1` (boolean, default `true`), `enable_l2` (boolean, defaults to `capabilities.ai_guard_available`).
 
 ### `POST /admin/skill-audit/archive` (`application/zip`)
-Accepts a raw unencrypted `.zip` **Upload Envelope** stream (never `multipart/form-data`) with an optional printable-ASCII `X-Archive-Filename` header.
+Accepts a raw unencrypted `.zip` **Upload Envelope** stream (never `multipart/form-data`) with an optional printable-ASCII `X-Archive-Filename` header and optional query parameters (`fail_on`, `disabled_rules`, `timeout_seconds`, `enable_l1`, `enable_l2`).
 - **Limits:** `10 MiB` compressed upload, `25 MiB` streamed decompressed content, `500` entries, `> 0` regular files, `Store`/`Deflate` compression only.
 - Encrypted outer archives are rejected with **`422 ENCRYPTED_ARCHIVE_UNSUPPORTED`**; nested archives are left unextracted and flagged as `HIGH opaque_archive`.
+
+### L2 AI Guard Response Fields & Bounds
+When L2 semantic inspection is enabled (`enable_l2: true`), reports include:
+- **`l2_guard_status`:** `disabled`, `completed`, `partial`, `skipped_static_fail`, or `unavailable`.
+- **`l1_duration_ms` / `l2_duration_ms`:** separate execution durations for each layer.
+- **`l2_truncated`:** `true` when per-skill L2 caps (`128 KiB` text volume or `32` chunks) were reached.
+- Sending both `enable_l1: false` and `enable_l2: false` returns **`400 INVALID_DETECTION_LAYERS`**.
 
 ### Operational Safeguards & Status Codes
 - **Bounded pre-body concurrency gate:** Allows **`4` active scans + `8` waiters (`2s`)** acquired *before* reading the request body; saturation returns **`503 SKILL_AUDIT_BUSY`** with `Retry-After: 2`.
 - **Body deadline:** `15s` read deadline (`408 REQUEST_TIMEOUT`).
-- **Other errors:** `403 SSRF_BLOCKED`, `413 PAYLOAD_TOO_LARGE` / `ARCHIVE_UNCOMPRESSED_LIMIT` / `FILE_TOO_LARGE`, `422 UNSUPPORTED_ARCHIVE_COMPRESSION`, `501 REMOTE_AUDIT_UNAVAILABLE`, `504 AUDIT_TIMEOUT`.
+- **Other errors:** `400 INVALID_DETECTION_LAYERS`, `403 SSRF_BLOCKED`, `413 PAYLOAD_TOO_LARGE` / `ARCHIVE_UNCOMPRESSED_LIMIT` / `FILE_TOO_LARGE`, `422 UNSUPPORTED_ARCHIVE_COMPRESSION`, `501 REMOTE_AUDIT_UNAVAILABLE`, `504 AUDIT_TIMEOUT`.
 - **Telemetry:** Every scan records metadata-only entries in `security_audit_logs` (ephemeral temp-dir paths and credentials are scrubbed).

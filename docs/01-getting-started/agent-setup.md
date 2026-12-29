@@ -1,9 +1,9 @@
 ---
 title: "AI Agent & IDE Integration"
-description: "Connect Claude Code, Cursor, Windsurf, Copilot, or custom Python/Node LLM clients to FaradAiWire."
+description: "Connect Claude Code, Cursor, Windsurf, Copilot, or custom Python and Node LLM clients to FaradAiWire using stdio bridges or Streamable HTTP."
 ---
 
-# AI Agent & IDE Integration 🤖
+# AI Agent & IDE Integration
 
 FaradAiWire sits as an inline Policy Enforcement Point (PEP) between your AI agent client and upstream Model Context Protocol (MCP) servers.
 

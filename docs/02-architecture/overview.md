@@ -1,9 +1,9 @@
 ---
 title: "System Architecture"
-description: "Deep-dive into FaradAiWire's Zero-Trust Policy Enforcement Point, pipeline ordering, and memory model."
+description: "Architectural overview of FaradAiWire's single-tenant Policy Enforcement Point, ordered filter pipeline, port segregation, and memory model."
 ---
 
-# System Architecture 🏗️
+# System Architecture
 
 FaradAiWire operates as a high-throughput, single-tenant Policy Enforcement Point (PEP) mediating all interactions between client AI agents and Model Context Protocol (MCP) tool execution engines.
 
@@ -22,7 +22,7 @@ graph TD
         subgraph CoreEngine [Core Security Engine]
             Router["Adaptive Fast/Deep Path Router"]
             
-            subgraph FastPath ["Fast Path (<1ms)"]
+            subgraph FastPath ["Fast Path (In-Memory Go)"]
                 F_Prefill["Assistant Prefill Guard"]
                 F_Rate["Token-Bucket Rate Limiter"]
                 F_Loop["Loop Protection (max_repeat)"]
@@ -30,7 +30,7 @@ graph TD
                 F_DLP["Deterministic DLP Engine (Mask / Block)"]
             end
             
-            subgraph DeepPath ["Deep Path (15-40ms)"]
+            subgraph DeepPath ["Deep Path (Local Model / HITL)"]
                 D_Guard["Local AI Guard\n(Ollama / Docker / Custom HTTP)"]
                 D_HITL["Human-in-the-Loop Interceptor\n(MCP Elicitation / WebSocket / Deferred / Webhook)"]
             end
@@ -63,8 +63,8 @@ graph TD
 Every frame passing through Port 19410 must present valid Bearer authentication. Unauthenticated requests are rejected immediately with HTTP 401 before any JSON parsing or downstream processing occurs.
 
 ### 2. Fast Path vs. Deep Path Adaptive Routing
-To maintain $<1\text{ ms}$ average latency overhead across high-frequency agent tool calls (e.g. `read_file`, `list_directory`), FaradAiWire implements an adaptive router:
-- **Fast Path:** Deterministic, in-memory filters executing compiled regexes, token-bucket math, and JSON schema checks in $<1\text{ ms}$.
+To keep overhead low across high-frequency agent tool calls (e.g. `read_file`, `list_directory`), FaradAiWire implements an adaptive router:
+- **Fast Path:** Deterministic, in-memory filters executing linear-time Go RE2 regexes, token-bucket math, and JSON schema checks without external network calls.
 - **Deep Path:** Activated for sensitive tools, untrusted web outputs, or ambiguous arguments. Hands off payloads to local AI Guard models (e.g., `qwen3guard`, `mica-v0.5`, or `granite-guardian`) or pauses execution for Human-In-The-Loop approval.
 
 ### 3. Hexagonal Proxy Layering & Zero-IO Core

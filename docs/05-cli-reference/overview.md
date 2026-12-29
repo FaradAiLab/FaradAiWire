@@ -1,9 +1,9 @@
 ---
 title: "CLI Command Reference Overview"
-description: "Command-line interface commands, configuration discovery, and exit codes for FaradAiWire."
+description: "Reference for all faradaiwire CLI subcommands, configuration discovery order, environment overrides, and standard exit codes."
 ---
 
-# CLI Command Reference Overview 💻
+# CLI Command Reference Overview
 
 The `faradaiwire` binary provides subcommands for daemon execution, client bridge connectivity, IDE adoption, native export, credential recovery, static skill auditing, audit log integrity verification, and local AI Guard management.
 

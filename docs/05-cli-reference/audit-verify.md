@@ -1,9 +1,9 @@
 ---
 title: "faradaiwire audit verify"
-description: "Verify tamper-evident integrity of DuckDB audit tables and rotated JSONL audit segments."
+description: "Verify tamper-evident v2 and HMAC-SHA256 hash chains across DuckDB audit tables and rotated JSONL audit log segments locally."
 ---
 
-# `faradaiwire audit verify` 🔐
+# `faradaiwire audit verify`
 
 The `audit verify` command recomputes the hash chain (and optional HMAC) over FaradAiWire's local audit stores and reports whether any record was modified, deleted, or reordered.
 
@@ -32,7 +32,7 @@ When neither `--db` nor `--jsonl` is given, paths come from `config.yaml` (when 
 ## Hash Chain & HMAC
 
 - JSONL logs use length-prefixed **v2 canonical hashing**. Each rotated segment starts with a **segment header** that anchors the previous segment's tail hash, so deleting or swapping whole segments is detected.
-- Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to additionally sign the chain with HMAC-SHA256 (`v2-hmac`). Use the same key when verifying.
+- Set `FARADAI_WIRE_AUDIT_HMAC_KEY` to sign the chain with HMAC-SHA256 (`v2-hmac`). Use the same key when verifying.
 
 ---
 

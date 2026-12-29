@@ -1,9 +1,9 @@
 ---
 title: "faradaiwire mcp"
-description: "Manage versioned Tool Source revisions, Two-Phase Promotion Gate reviews, and inline stdio-proxy schema baselines."
+description: "Manage versioned Tool Source revisions, Two-Phase Promotion Gate reviews, rollbacks, and inline stdio-proxy schema baselines from the CLI."
 ---
 
-# `faradaiwire mcp` 🛡️
+# `faradaiwire mcp`
 
 The `mcp` command operates in two modes:
 

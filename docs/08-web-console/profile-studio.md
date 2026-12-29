@@ -1,9 +1,9 @@
 ---
 title: "Profile Studio & Native MCP Export"
-description: "Configure per-agent Security Profiles, tool governance, schema pinning, snapshot rollback, and Direct Native Export."
+description: "Configure per-agent Security Profiles, tool governance, RFC 8785 schema pinning, snapshot rollback, and Direct Native Export in the console."
 ---
 
-# Profile Studio & Native MCP Export 🎛️
+# Profile Studio & Native MCP Export
 
 Each AI client profile (`agents/<name>/current/config.json`) isolates which **Tool Sources** an agent can reach, which tools are permitted, and how DLP, AI Guard, Rate Limiting, and Loop Protection behave for that identity.
 

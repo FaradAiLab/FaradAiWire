@@ -1,9 +1,9 @@
 ---
 title: "faradaiwire connect"
-description: "Run an interactive stdio-to-SSE/HTTP MCP bridge into a running FaradAiWire gateway instance."
+description: "Run an interactive stdio-to-SSE or Streamable HTTP MCP bridge from native IDE clients into a running FaradAiWire gateway on port 19410."
 ---
 
-# `faradaiwire connect` 🔗
+# `faradaiwire connect`
 
 The `connect` command acts as a local JSON-RPC stdio-to-SSE/HTTP bridge used by native MCP clients (Cursor, Claude Desktop, Windsurf, Antigravity, Gemini CLI) to connect through a running FaradAiWire gateway on port `19410`.
 

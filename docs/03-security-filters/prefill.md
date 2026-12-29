@@ -1,6 +1,6 @@
 ---
 title: "Prefill Guard"
-description: "Block assistant prefill injection (sockpuppeting) before a request ever reaches the model or tool."
+description: "Block assistant prefill injection (sockpuppeting) at pipeline order 5 before an MCP request reaches upstream servers or tool handlers."
 ---
 
 # Prefill Guard

@@ -1,68 +1,83 @@
 ---
 title: "Multi-Agent Domain Isolation"
-description: "Manage per-agent security profiles, tool authorizations, and DLP overrides using agents_dir."
+description: "Isolate per-agent Security Profiles, tool allowlists, governance modes, and DLP overrides inside FaradAiWire's agents_dir directory structure."
 ---
 
-# Multi-Agent Domain Isolation 👥
+# Multi-Agent Domain Isolation
 
-Developer environments frequently run multiple specialized AI agents simultaneously—for example, a `code-reviewer` agent, an autonomous `database-migrator`, and a `support-assistant`. Each agent requires different tool privileges and data access limits.
+Developer environments frequently run multiple specialized AI agents at the same time, such as a `code-reviewer` agent, a `database-migrator`, and a `support-assistant`. Each agent requires different tool privileges and data access limits.
 
-FaradAiWire supports **Per-Agent Domain Isolation**, allowing you to define granular security profiles for each agent persona in the `agents/` directory.
+FaradAiWire supports **Per-Agent Domain Isolation**, letting you define granular Security Profiles inside the `agents/` directory (`agents_dir` in `config.yaml`).
 
 ```mermaid
 graph TD
     A1["Client: /mcp/code-reviewer\n(or /sse/code-reviewer)"] --> Router["Profile URL Router"]
     A2["Client: /mcp/db-admin\n(or /sse/db-admin)"] --> Router
-    
-    Router --> P1["Profile: agents/code-reviewer/current/config.json\n- Read-only tools only\n- Strict DLP (Block all keys)"]
-    Router --> P2["Profile: agents/db-admin/current/config.json\n- SQL tools allowed\n- HITL approval required for DROP/DELETE"]
+
+    Router --> P1["Profile: agents/code-reviewer/current/config.json\n- Read-only tools only\n- Strict DLP (dlp.json)"]
+    Router --> P2["Profile: agents/db-admin/current/config.json\n- SQL tools allowed\n- strict_always_hitl for migrations"]
 ```
 
 ---
 
-## 1. Defining Agent Profiles
+## 1. Defining Security Profiles
 
-In your workspace's `agents/` directory (configured via `agents_dir: "~/.faradaiwire/agents"` in `config.yaml`), profiles can be managed either as versioned Web Console manifests (`agents/<profile>/current/config.json`) or standalone YAML files (`agents/<profile>.yaml`). See [Profile Studio](/docs/wire/08-web-console/profile-studio/) for visual profile authoring and version rollback.
+In your workspace's `agents/` directory (default `~/.faradaiwire/agents`), each Security Profile is stored as a versioned manifest (`agents/<profile>/current/config.json`) alongside its compiled DLP rule file (`agents/<profile>/current/dlp.json`). See [Profile Studio](/docs/wire/08-web-console/profile-studio/) for visual editing and snapshot rollback.
 
-### Example: `agents/code-reviewer.yaml`
-```yaml
-name: "code-reviewer"
-description: "Read-only agent for pull request code review"
-
-# Granular tool authorization
-tool_governance:
-  allowed_tools:
-    - "read_file"
-    - "list_directory"
-    - "git_diff"
-    - "git_status"
-  denied_tools:
-    - "write_file"
-    - "delete_file"
-    - "execute_command"
-
-# Per-agent DLP rules
-dlp:
-  # Stricter action for this agent: block instead of mask
-  overrides:
-    - pattern_name: "aws_credentials"
-      action: "block"
+### Example: `agents/code-reviewer/current/config.json`
+```json
+{
+  "agent_id": "code-reviewer",
+  "agent_name": "code-reviewer",
+  "description": "Read-only agent for pull request code review",
+  "routing_mode": "aggregated",
+  "protocols": [
+    {
+      "protocol_id": "github",
+      "protocol_name": "github",
+      "type": "stdio",
+      "allowed_tools": ["read_file", "list_directory", "git_diff", "git_status"]
+    }
+  ],
+  "enabled_tools": ["read_file", "list_directory", "git_diff", "git_status"],
+  "tool_governance": {
+    "read_file": "autonomous",
+    "git_diff": "autonomous"
+  },
+  "loop_protection": {
+    "max_repeat": 3,
+    "window_seconds": 10,
+    "exclude_tools": ["git_status"]
+  },
+  "schema_validation": { "mode": "enforce" },
+  "guard": { "mode": "enforce" }
+}
 ```
 
-### Example: `agents/db-admin.yaml`
-```yaml
-name: "db-admin"
-description: "Database maintenance agent"
-
-tool_governance:
-  allowed_tools:
-    - "query_db"
-    - "execute_migration"
-
-hitl:
-  destructive_tools:
-    - "execute_migration"
+### Example: `agents/db-admin/current/config.json`
+```json
+{
+  "agent_id": "db-admin",
+  "agent_name": "db-admin",
+  "description": "Database maintenance agent",
+  "routing_mode": "aggregated",
+  "protocols": [
+    {
+      "protocol_id": "postgres",
+      "protocol_name": "postgres",
+      "type": "stdio",
+      "allowed_tools": ["query_db", "execute_migration"]
+    }
+  ],
+  "tool_governance": {
+    "query_db": "guarded_block",
+    "execute_migration": "strict_always_hitl"
+  },
+  "require_out_of_band_approval": true
+}
 ```
+
+Supported `tool_governance` modes are `autonomous`, `guarded_block`, `guarded_hitl`, and `strict_always_hitl`. Set `require_out_of_band_approval: true` to skip inline IDE elicitation and require Tier 2/3 out-of-band approval. Per-agent DLP rules are compiled separately into `agents/<profile>/current/dlp.json` from attached Policy Packs (see [DLP](/docs/wire/03-security-filters/dlp/)).
 
 ---
 
@@ -106,4 +121,3 @@ If you want to migrate a curated Security Profile's MCP servers back to direct c
 Clients that cannot enforce per-tool allowlists natively emit fail-open or denylist-drift warnings, Claude Desktop omits remote SSE/HTTP Tool Sources (which must be added under Claude Desktop **Settings → Connectors**), and Claude Code generates an optional `.claude/settings.json` `permissions.deny` companion snippet when tools are restricted.
 
 For full target support, companion files, and step-by-step instructions on disconnecting FaradAiWire, see [`faradaiwire export`](/docs/wire/05-cli-reference/export/).
-

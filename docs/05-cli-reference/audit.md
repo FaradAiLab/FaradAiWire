@@ -3,7 +3,7 @@ title: "faradaiwire skill-audit"
 description: "Run deterministic, skill-clustered static security analysis on AI agent skills, skill packs, and remote Git repositories."
 ---
 
-# `faradaiwire skill-audit` 🔍
+# `faradaiwire skill-audit`
 
 The `skill-audit` command performs zero-database static security analysis across local AI agent skill directories, single skill files, multi-skill packs, and isolated remote Git repositories before ingestion or execution.
 
@@ -75,7 +75,7 @@ To prevent chronic false positives on source code, SQL docs, and agent manifests
 - **Skill Clustering:** Discovers `SKILL.md`, `.aisop/workflow.aisop.json`, `.cursorrules`, `.mdc`, `.claude/commands/*.md`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `mcp.json` / `.mcp.json`, grouping files under their owning `Skill` cluster and routing root out-of-skill files under `_shared`. Single-file scans use the file basename.
 - **3-Context Segmentation & Normalization:** Distinguishes source code, Markdown fenced code blocks, and Markdown prose (reducing prose/table/comment false positives while always scanning prose and comments for `prompt_injection`, `unicode_steganography`, and secrets), joins backslash/call-split multi-line payloads, and applies RFC 3986 URL canonicalization. Inline `# faradaiwire-ignore` comments are never honored.
 - **Bounded Reads, Finding Caps & Symlink Containment:** Enforces a **2 MiB per-file limit** (replacing legacy 64 KiB scanner truncation) and resolves symlinks safely (`EvalSymlinks` + `filepath.Rel`). Oversized, unreadable, or root-escaping files populate `unscanned_files[]` and force verdict `INCOMPLETE`. Findings are capped at **`100` per file** and **`500` per target** (`issues_truncated: true`) across both CLI and HTTP while continuing severity evaluation past the cap: any dropped finding `>= fail_on` forces `FAILED`, and any dropped finding `< fail_on` fails closed to `INCOMPLETE`.
-- **HTTP API & Web Console:** The same engine powers the Admin Console **Skill Audit (`#skill-audit`)** tab and HTTP endpoints (`GET /admin/skill-audit/rules`, `POST /admin/skill-audit`, `POST /admin/skill-audit/archive`) for inline `files[]`, raw `.zip` uploads, and (when `git` is installed) remote URLs. See [Admin REST API — HTTP Skill Security Audit API](/docs/wire/06-api-reference/admin-endpoints/#11-http-skill-security-audit-api).
+- **HTTP API & Web Console:** The same L1 static engine powers the Admin Console **Skill Audit (`#skill-audit`)** tab and HTTP endpoints (`GET /admin/skill-audit/rules`, `POST /admin/skill-audit`, `POST /admin/skill-audit/archive`) for inline `files[]`, raw `.zip` uploads, and (when `git` is installed) remote URLs. While the CLI runs zero-database L1 static checks only (`50` active rules), the HTTP API also supports optional L2 AI Guard semantic inspection (`enable_l1` / `enable_l2`) when a local AI Guard engine is active. See [Admin REST API: HTTP Skill Security Audit API](/docs/wire/06-api-reference/admin-endpoints/#11-http-skill-security-audit-api).
 - **Isolated Remote Sandbox:** `file://` URLs are rejected cleanly (use a local path instead). `http(s)` targets undergo pre-clone DNS/IP SSRF blocking (`localhost`, RFC1918, link-local, `169.254.169.254`), run `git` with hardened non-interactive/no-hook/no-symlink flags and GitHub `/tree/<ref>/<subdir>` sparse-checkout, abort downloads exceeding **25 MiB** via process-group termination, and delete the ephemeral scratch workspace in `defer`.
 
 ---
@@ -98,10 +98,10 @@ Precedence across all scanned targets and skills is **`Exit 2` > `Exit 1` > `Exi
 Scanning skill target: ./my-skill
 Scanned 4 files across Python, Markdown, Shell (1 skill cluster(s)).
 
-  [SKILL: my-skill] [SKILL.md] — FAILED (4 files scanned, 2 findings, 0 unscanned)
+  [SKILL: my-skill] [SKILL.md] - FAILED (4 files scanned, 2 findings, 0 unscanned)
     [ALERT: CRITICAL] (rule:cmd-destructive-rm) Destructive forced deletion targeting root or wildcard path (rm -rf) in install.sh:3
       ↳ Matched: 'rm -rf /'
-    [ALERT: HIGH] (audit:opaque-archive) Opaque archive detected; archives are not unpacked automatically—extract and inspect contents manually before use in assets.zip:1
+    [ALERT: HIGH] (audit:opaque-archive) Opaque archive detected; archives are not unpacked automatically. Extract and inspect contents manually before use in assets.zip:1
       ↳ Matched: '[OPAQUE ARCHIVE: Archive Extension .zip]'
 
 Disclaimer: Static analysis checks files only against the active ruleset and is not a 100% safety guarantee.

@@ -1,13 +1,13 @@
 ---
 title: "faradaiwire export"
-description: "Export a Security Profile's MCP servers to native client JSON without routing through FaradAiWire."
+description: "Export a Security Profile's MCP servers to native client JSON with secret placeholders for Claude Code, Cursor, Windsurf, and Cline."
 ---
 
-# `faradaiwire export` 📤
+# `faradaiwire export`
 
 The `export` command serializes a FaradAiWire **Security Profile**'s attached Tool Sources into a target client's native MCP JSON format so your IDE or CLI can connect directly to upstream MCP servers without routing through FaradAiWire.
 
-Offline mode reads strictly from your local `agents/` and `protocols/` directories and does **not** acquire the daemon single-instance lock—you can run it even while `faradaiwire run` is active.
+Offline mode reads strictly from your local `agents/` and `protocols/` directories and does **not** acquire the daemon single-instance lock, so you can run it even while `faradaiwire run` is active.
 
 ---
 
@@ -23,12 +23,12 @@ faradaiwire export --profile <name> --client <target> [flags]
 
 | Flag | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
-| **`--profile <name>`** | Yes | — | Security Profile name to export. |
-| **`--client <id>`** | Yes | — | Target client ID (see matrix below). |
+| **`--profile <name>`** | Yes | None | Security Profile name to export. |
+| **`--client <id>`** | Yes | None | Target client ID (see matrix below). |
 | **`--scope <global\|project>`** | No | Client default | Target configuration scope (`project` or `global`). |
 | **`--out <new-file>`** | No | `stdout` | Write primary MCP JSON to a brand-new file (`0600`). Refuses existing files and protected live client config paths. |
 | **`--companion-out <new-file>`** | No | *(stderr notice)* | Write optional companion snippet (e.g., Claude Code `.claude/settings.json`) to a brand-new file (`0600`). |
-| **`--admin-url <url>`** | No | — | Query a running Admin Console (e.g. Docker). Uses `ADMIN_API_KEY` (or local active `Admin` key on loopback); requires `https://` for non-loopback hosts and blocks HTTP redirects. |
+| **`--admin-url <url>`** | No | None | Query a running Admin Console (e.g. Docker). Uses `ADMIN_API_KEY` (or local active `Admin` key on loopback); requires `https://` for non-loopback hosts and blocks HTTP redirects. |
 | **`--config <path>`** | No | Auto-discovered | Path to `config.yaml` when running in offline mode. |
 
 ---
@@ -87,7 +87,7 @@ By design, `faradaiwire export` **never emits raw plaintext secrets** into stdou
 2. **Review warnings before applying:**
    Check stderr (CLI) or the warnings panel (Studio UI) for:
    - `SECURITY_POLICIES_EXCLUDED`: FaradAiWire runtime policies are not portable to native client JSON.
-   - `VERSION_ISOLATION_NOT_ENFORCED_BY_CLIENT`: Exported configs emit the canonical version-pinned package spec or original binary path—never ephemeral `$FARADAI_WIRE_HOME/mcp-store/<id>/versions/<rev>/` paths—so native clients do not enforce FaradAiWire's immutable store isolation.
+   - `VERSION_ISOLATION_NOT_ENFORCED_BY_CLIENT`: Exported configs emit the canonical version-pinned package spec or original binary path (never ephemeral `$FARADAI_WIRE_HOME/mcp-store/<id>/versions/<rev>/` paths), so native clients do not enforce FaradAiWire's immutable store isolation.
    - `UNSUPPORTED_TRANSPORT_OMITTED`: Remote SSE/HTTP servers omitted for `claude-desktop` (configure those in Claude Desktop **Settings → Connectors**).
    - `SELECTED_TOOLS_UNSUPPORTED` / `UNCATALOGED_ALLOWLIST_FAIL_OPEN` / `DENYLIST_UPSTREAM_DRIFT`: Per-tool restrictions could not be exported natively or rely on denylists.
 
@@ -95,7 +95,7 @@ By design, `faradaiwire export` **never emits raw plaintext secrets** into stdou
    Open the target client config file shown in the `Target Config Hint` (for example `~/.cursor/mcp.json` or `.mcp.json`):
    - Delete the `"farad-ai-wire"` entry under `"mcpServers"`.
    - Paste or merge the exported `"mcpServers"` entries into `"mcpServers"`.
-   - **Merge hazard warning:** Never replace `~/.claude.json` or `claude_desktop_config.json` wholesale—those files hold non-MCP client preferences alongside `mcpServers`. Always merge only the `"mcpServers"` object.
+   - **Merge hazard warning:** Never replace `~/.claude.json` or `claude_desktop_config.json` wholesale, because those files hold non-MCP client preferences alongside `mcpServers`. Always merge only the `"mcpServers"` object.
 
 4. **Populate credential placeholders:**
    Replace every `[KEY_NAME]` placeholder in the merged config with your real credential, or export the referenced `${ENV_VAR}` variables in your shell/environment before launching the client.

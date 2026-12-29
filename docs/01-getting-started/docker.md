@@ -3,7 +3,7 @@ title: "Docker Deployment & Capabilities"
 description: "Run FaradAiWire as a hardened HTTP/SSE-only containerized gateway, understand what works vs. what is disabled, and configure AI Guard and TLS."
 ---
 
-# Docker Deployment & Capabilities 🐳
+# Docker Deployment & Capabilities
 
 FaradAiWire supports two deployment topologies:
 
@@ -114,7 +114,7 @@ docker exec faradaiwire faradaiwire token --port 19425
 
 FaradAiWire automatically checks `/.dockerenv` and `/run/.containerenv` at runtime:
 
-- **Host Ollama (default):** `DefaultOllamaURL()` resolves to `http://host.docker.internal:11434`. Compose includes `extra_hosts: ["host.docker.internal:host-gateway"]` so Linux hosts reach Ollama seamlessly. Override with `FARADAI_WIRE_GUARD_OLLAMA_URL`.
+- **Host Ollama (default):** `DefaultOllamaURL()` resolves to `http://host.docker.internal:11434`. Compose includes `extra_hosts: ["host.docker.internal:host-gateway"]` so Linux hosts reach Ollama directly. Override with `FARADAI_WIRE_GUARD_OLLAMA_URL`.
 - **Bundled FaradAiGuard sidecar:** Start both containers on the same Compose network (`http://faradai-guard:8088`):
   ```bash
   docker compose -f deploy/docker/docker-compose.yml --profile guard up -d

@@ -1,11 +1,11 @@
 ---
 title: "Telemetry & Audit Logging"
-description: "Offline-first audit trails via structured JSONL logs and embedded DuckDB analytics."
+description: "Offline-first MCP audit telemetry stored in hash-chained JSONL segments and embedded DuckDB tables with SQL query and export examples."
 ---
 
-# Telemetry & Audit Logging 📊
+# Telemetry & Audit Logging
 
-FaradAiWire provides comprehensive, tamper-evident audit logging for every MCP tool call without transmitting data to external cloud monitoring services.
+FaradAiWire records tamper-evident audit telemetry for every MCP tool call locally without transmitting data to external cloud monitoring services.
 
 ---
 
@@ -13,7 +13,7 @@ FaradAiWire provides comprehensive, tamper-evident audit logging for every MCP t
 
 Telemetry is recorded across two synchronized local stores:
 1. **Structured JSONL File (`~/.faradaiwire/logs/faradai_audit.jsonl`):** Append-only newline-delimited JSON stream (`JSONLAuditLine` envelopes chained after an initial `segment_header` anchor line) for SIEM ingestion, `jq` parsing, or `tail -f`.
-2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** High-performance analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, `security_audit_logs`, `mcp_session_clients`, `hitl_approvals`, and `mcp_toolset_baselines`) for microsecond SQL queries, cold-miss client identity recovery across daemon restarts, deferred approval grants, pinned toolset drift tracking, and Web Console reporting.
+2. **Embedded DuckDB Database (`~/.faradaiwire/wire.duckdb`):** Analytical columnar database (`tool_audit_logs`, `tool_audit_responses`, `security_audit_logs`, `mcp_session_clients`, `hitl_approvals`, and `mcp_toolset_baselines`) for local SQL queries, cold-miss client identity recovery across daemon restarts, deferred approval grants, pinned toolset drift tracking, and Web Console reporting.
 
 ```mermaid
 graph LR

@@ -1,9 +1,9 @@
 ---
 title: "Request Lifecycle & Frame Dispatch"
-description: "End-to-end trace of a JSON-RPC 2.0 tool execution frame through FaradAiWire's inspection and transport layers."
+description: "Step-by-step trace of an MCP JSON-RPC 2.0 tool call through FaradAiWire authentication, ordered filters, upstream transport, and audit logging."
 ---
 
-# Request Lifecycle & Frame Dispatch 🔄
+# Request Lifecycle & Frame Dispatch
 
 This document traces the complete execution lifecycle of an MCP tool call (`tools/call`) as it travels through FaradAiWire's ingress socket, security filters, upstream transport, and audit engine.
 
@@ -20,7 +20,7 @@ sequenceDiagram
     Note over Ingress: Phase 1: Bearer Auth & Envelope Sanity Check
     
     Ingress->>Pipeline: Dispatch canonical mcp.Message
-    Note over Pipeline: Phase 2: Fast-Path (<1ms)<br/>- Prefill Check<br/>- Rate Limit & Loop Guard<br/>- Schema Drift Check<br/>- DLP Param Scan (Mask/Block)
+    Note over Pipeline: Phase 2: Fast-Path (In-Memory Go)<br/>- Prefill Check<br/>- Rate Limit & Loop Guard<br/>- Schema Drift Check<br/>- DLP Param Scan (Mask/Block)
 
     alt Security Violation Triggered
         Pipeline-->>Ingress: Return JSON-RPC error (e.g. -32004)
@@ -28,7 +28,7 @@ sequenceDiagram
         Pipeline-)Telemetry: Enqueue BLOCKED Audit Event
     else Payload Cleared
         opt High-Risk Tool / Untrusted Input
-            Note over Pipeline: Phase 3: Deep-Path (15-40ms)<br/>- AI Guard Prompt Inspection<br/>- Human-in-the-Loop Intercept
+            Note over Pipeline: Phase 3: Deep-Path (Local Model / HITL)<br/>- AI Guard Prompt Inspection<br/>- Human-in-the-Loop Intercept
         end
 
         Pipeline->>Target: Phase 4: Upstream Execution<br/>(Stdio Subprocess or SSRF-Safe HTTP)
@@ -64,7 +64,7 @@ FaradAiWire resolves the target Security Profile and caller identity strictly fr
 
 ---
 
-## Phase 3: Fast-Path Filter Pipeline ($<1\text{ ms}$)
+## Phase 3: Fast-Path Filter Pipeline (In-Memory Go)
 
 The message travels through the ordered in-memory filter chain:
 
@@ -79,7 +79,7 @@ The message travels through the ordered in-memory filter chain:
 
 ---
 
-## Phase 4: Deep-Path Adaptive Branching (15–40 ms)
+## Phase 4: Deep-Path Adaptive Branching (Local AI Guard / HITL)
 
 If the tool is categorized as high-risk or external input inspection is required:
 - **[AI Guard Prompt Inspection](/docs/wire/03-security-filters/prompt-guard/) (`Order: 55`):** Runs regex rules, then sends the tool name and arguments to a local AI Guard inference engine (for example Ollama or a FaradAiGuard Docker sidecar) depending on the tool's governance mode. A threat verdict (or a malicious probability at or above the configurable threshold score, default 0.50) blocks the call with `-32004` or escalates it to human approval. If the engine is unavailable, only the regex rules apply.

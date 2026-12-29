@@ -1,11 +1,11 @@
 ---
 title: "Environment Variables"
-description: "Configuration precedence, CLI overrides, and system environment variables for FaradAiWire."
+description: "Reference for FaradAiWire environment variables, precedence hierarchy, subprocess credential scrubbing, and installer flags."
 ---
 
-# Environment Variables 🌐
+# Environment Variables
 
-FaradAiWire supports comprehensive configuration through environment variables for CI/CD, Docker containers, and automated workstation scripts. Depending on the setting, environment variables either serve as fallbacks below explicit `config.yaml` host/port bindings or override `config.yaml` directly (see precedence below).
+FaradAiWire supports configuration through environment variables for CI/CD, Docker containers, and automated workstation scripts. Depending on the setting, environment variables either serve as fallbacks below explicit `config.yaml` host/port bindings or override `config.yaml` directly (see precedence below).
 
 ---
 
@@ -51,16 +51,33 @@ Settings are resolved in the following order (highest precedence first):
 | **`FARADAI_WIRE_NO_BANNER`** | `false` | Set `true` to suppress the terminal startup banner (also suppressed when `CI=true` / `GITHUB_ACTIONS=true`, and colors disabled when `NO_COLOR` is set). |
 | **`LISTEN_PORT`** | `19410` | Ingress proxy port for agent traffic (`FARADAI_WIRE_PORT` is also honored and takes precedence over `LISTEN_PORT`). |
 | **`ADMIN_PORT`** | `19415` | Admin Console and REST API port (`FARADAI_WIRE_ADMIN_PORT` also honored). |
-| **`FARADAI_WIRE_WEB_DEV_PORT`** | `19418` | Configures the Vite dev server port in `web/vite.config.ts` and `Makefile` during frontend development. |
 | **`CLINE_MCP_SETTINGS_PATH`** / **`CLINE_DATA_DIR`** | *(OS default)* | Optional path overrides used by `faradaiwire adopt` / `faradaiwire export` when locating Cline MCP settings outside default IDE paths. |
 
 ---
 
-## Installer & Maintenance Variables
+## Subprocess Environment Scrubbing
+
+When FaradAiWire spawns local `stdio` MCP subprocesses, it scrubs sensitive gateway credentials from the child process environment (`internal/protocol/model.go` and `internal/session/dialer.go`):
+
+- `AGENT_API_KEY`
+- `ADMIN_API_KEY`
+- `FARADAI_WIRE_ADMIN_KEY`
+- `FARADAI_WIRE_API_KEY`
+- `FARADAI_WIRE_HMAC_SECRET`
+- `FARADAI_WIRE_MASTER_KEY`
+
+These variables are never inherited by untrusted MCP tool subprocesses unless explicitly managed outside the gateway's credential isolation rules.
+
+---
+
+## Development & Installer Variables
+
+The variables below apply to build scripts, frontend development, and installer/uninstaller scripts rather than the `faradaiwire` Go binary itself:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| **`FARADAI_WIRE_VERSION`** | *(Latest release)* | Pin a specific release tag (e.g. `v0.1.3`) in `install.sh` or `install.ps1` instead of auto-discovering the latest GitHub release. |
+| **`FARADAI_WIRE_WEB_DEV_PORT`** | `19418` | Configures the Vite dev server port in `web/vite.config.ts` and `Makefile` during frontend development. |
+| **`FARADAI_WIRE_VERSION`** | *(Latest release)* | Pin a specific release tag (e.g. `v0.1.10`) in `install.sh` or `install.ps1` instead of auto-discovering the latest GitHub release. |
 | **`FARADAI_WIRE_PURGE`** | `0` | Set to `1` (or `true`) to remove `~/.faradaiwire` runtime data during `uninstall.sh` / `uninstall.ps1`. |
 
 ---

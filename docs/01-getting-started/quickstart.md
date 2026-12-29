@@ -1,9 +1,9 @@
 ---
 title: "5-Minute Quickstart"
-description: "Launch FaradAiWire locally and route your first secure MCP tool call in under 5 minutes."
+description: "Install FaradAiWire, verify gateway health with doctor, and send your first inspected MCP tool call in under five minutes."
 ---
 
-# 5-Minute Quickstart ⚡
+# 5-Minute Quickstart
 
 Get FaradAiWire running on your workstation, verify its security filters, and send your first inspected Model Context Protocol (MCP) tool call.
 
@@ -106,11 +106,11 @@ curl -X POST http://127.0.0.1:19410/mcp/default \
 
 The request passes through FaradAiWire's Fast-Path pipeline:
 1. **Bearer Authentication:** Validates authorization token (`faw_live_...`) against `keys/api_keys.json` (fail-closed; Admin-role keys are rejected with `403 INGRESS_ROLE_REQUIRED`).
-2. **Assistant Prefill Guard:** Confirms no prompt hijack payloads are embedded.
-3. **Loop Protection:** Verifies tool call is not part of a runaway recursive loop.
-4. **Rate Limiting:** Enforces token-bucket quota (and HTTP rate limit when enabled).
-5. **Schema Validation:** Verifies parameter structure matches tool definition.
-6. **Data Loss Prevention (DLP):** Confirms arguments do not contain forbidden credentials.
+2. **Assistant Prefill Guard (`Order 5`):** Confirms no prompt hijack payloads are embedded.
+3. **Rate Limiting (`Order 10`):** Enforces token-bucket quota (and HTTP rate limit when enabled).
+4. **Loop Protection (`Order 15`):** Verifies tool call is not part of a runaway recursive loop.
+5. **Schema Validation (`Order 30`):** Verifies parameter structure matches tool definition.
+6. **Data Loss Prevention (`Order 50`):** Confirms arguments do not contain forbidden credentials.
 
 ---
 
@@ -135,7 +135,7 @@ curl -X POST http://127.0.0.1:19410/mcp/default \
   }'
 ```
 
-FaradAiWire immediately aborts the call in **$<0.5\text{ ms}$** without forwarding it to the upstream tool:
+FaradAiWire immediately aborts the call synchronously in memory before forwarding it to the upstream tool:
 
 ```json
 {
@@ -153,7 +153,7 @@ FaradAiWire immediately aborts the call in **$<0.5\text{ ms}$** without forwardi
 ## Step 5: Inspect Audit Telemetry
 
 Open the Web Console in your browser:
-👉 **[http://localhost:19415/admin/dashboard](http://localhost:19415/admin/dashboard)**
+**[http://localhost:19415/admin/dashboard](http://localhost:19415/admin/dashboard)**
 
 You can view:
 - **Verdict breakdown:** Allowed, Masked, Audit, Pending, and Blocked counts.
@@ -177,7 +177,7 @@ FaradAiWire requires **no OS notification permissions or terminal prompts** on m
 
 ## Next Steps
 
-- 🐳 **[Docker Deployment](/docs/wire/01-getting-started/docker/):** Run the HTTP/SSE-only containerized gateway with a full feature support matrix.
-- 🤖 **[Configure Your Agent](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, or Windsurf.
-- 🛡️ **[Enable AI Guard](/docs/wire/03-security-filters/prompt-guard/):** Add local Laya MLX Guard, Qwen3Guard, or Granite Guardian inference.
-- ⚙️ **[Customize DLP Rules](/docs/wire/04-configuration/config-yaml/):** Add regex patterns for internal tokens or proprietary database identifiers.
+- **[Docker Deployment](/docs/wire/01-getting-started/docker/):** Run the HTTP/SSE-only containerized gateway with a full feature support matrix.
+- **[Configure Your Agent](/docs/wire/01-getting-started/agent-setup/):** Connect Claude Code, Cursor, or Windsurf.
+- **[Enable AI Guard](/docs/wire/03-security-filters/prompt-guard/):** Add local Laya MLX Guard, Qwen3Guard, or Granite Guardian inference.
+- **[Customize DLP Rules](/docs/wire/08-web-console/policy-packs/):** Manage built-in Policy Packs, custom regex rules, and direction filters in the Web Console.

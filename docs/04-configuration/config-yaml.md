@@ -1,15 +1,26 @@
 ---
 title: "config.yaml Reference"
-description: "Full schema reference and field descriptions for FaradAiWire's YAML configuration."
+description: "Complete config.yaml schema, field defaults, discovery order, and DuckDB overlay rules for FaradAiWire gateway deployments."
 ---
 
-# config.yaml Reference ⚙️
+# config.yaml Reference
 
-FaradAiWire uses YAML for its primary configuration file (`config.yaml`). The file is automatically generated with sensible defaults on first run if missing.
+FaradAiWire loads its baseline configuration from `config.yaml`. If no file exists on first startup, FaradAiWire generates a standalone config with default settings.
+
+## Discovery & Runtime Overlay Rules
+
+FaradAiWire resolves configuration files in this order:
+
+1. Explicit `--config <path>` CLI flag
+2. `./config.yaml` in the current working directory
+3. `$FARADAI_WIRE_HOME/config.yaml` (defaults to `~/.faradaiwire/config.yaml`, or `/data/config.yaml` in Docker)
 
 > [!NOTE]
-> - **Read-only at runtime:** FaradAiWire treats `config.yaml` as a read-only baseline after startup. Changes made via the Web Console or Admin API (such as filter toggles under `filters.*`, AI Guard discovery under `guard.discovery.*`, and runtime tuning) persist in the local DuckDB `system_settings` overlay rather than rewriting `config.yaml`.
-> - **Home-directory (`~/`) expansion:** All path fields (`agents_dir`, `protocols_dir`, `filters.schema_validation.schemas_dir`, `audit_log.path`, `telemetry.db_path`, `security.api_keys_path`, `admin_tls.cert_file`, `admin_tls.key_file`) and `FARADAI_WIRE_HOME` expand leading `~/` automatically.
+> - **Read-only baseline at runtime:** After startup, `config.yaml` is treated as read-only. Changes made through the Web Console or Admin API (`filters.*`, `guard.discovery.*`, and live operational settings) are persisted in the embedded DuckDB `system_settings` overlay instead of rewriting `config.yaml`.
+> - **Home-directory (`~/`) expansion:** Path fields (`agents_dir`, `protocols_dir`, `filters.schema_validation.schemas_dir`, `audit_log.path`, `telemetry.db_path`, `security.api_keys_path`, `admin_tls.cert_file`, `admin_tls.key_file`) and `FARADAI_WIRE_HOME` expand leading `~/` automatically.
+> - **Rule and list ownership:** DLP rules are managed via DuckDB Policy Packs and per-profile `agents/<profile>/current/dlp.json` (with code-owned baseline fallback). HITL destructive defaults are code-owned in `hitl.DefaultDestructiveTools()`. AI Guard fast-path and critical-block patterns use code-owned defaults (`DefaultFastPathPatterns()`, `DefaultCriticalBlocks()`) with per-tool governance modes on Security Profiles.
+
+## Baseline YAML Template
 
 ```yaml
 # ==============================================================================
@@ -17,124 +28,96 @@ FaradAiWire uses YAML for its primary configuration file (`config.yaml`). The fi
 # ==============================================================================
 
 # Network Port Bindings
-# listen_host: "127.0.0.1"         # Ingress listener host (default 127.0.0.1; keep commented to allow FARADAI_WIRE_HOST override)
+# listen_host: "127.0.0.1"         # Ingress listener host (leave commented to allow FARADAI_WIRE_HOST override)
 listen_port: 19410                 # Ingress Proxy port (Fail-Closed Bearer Auth)
-# admin_host: "127.0.0.1"          # Admin Console host (default 127.0.0.1; non-loopback requires an active Admin key in keys/api_keys.json)
+# admin_host: "127.0.0.1"          # Admin Console host (non-loopback requires an active Admin key)
 admin_port: 19415                  # Admin Console & REST API port (Loopback by default)
-# admin_public_url: ""             # Optional externally reachable http/https URL for Deferred HITL -32005 approval_url hints (no userinfo/query/fragment)
-agents_dir: "~/.faradaiwire/agents"       # Directory containing per-agent Security Profiles
-protocols_dir: "~/.faradaiwire/protocols" # Directory containing upstream Tool Source definitions
+# admin_public_url: ""             # Optional http/https URL for Deferred HITL -32005 approval_url hints
+# agents_dir: "~/.faradaiwire/agents"
+# protocols_dir: "~/.faradaiwire/protocols"
 mode: "sse"                        # Default proxy transport mode
 allow_stdio: true                  # Overridden to false when FARADAI_WIRE_ALLOW_STDIO=false
 
 # Security & Access Guardrails
 security:
-  # Explicit browser origins allowed for CORS, Admin CSRF checks, and WebSocket upgrades.
-  # Note: "*" does NOT bypass CSRF / Sec-Fetch-Site or WebSocket CSWSH origin validation.
   cors_allowed_origins:
     - "http://localhost:19418"
     - "http://localhost:19410"
-    - "http://127.0.0.1:19410"
     - "http://localhost:19415"
-    - "http://127.0.0.1:19415"
   # api_keys_path: "~/.faradaiwire/keys/api_keys.json"
   ssrf_protection:
-    enabled: true                  # Block requests to cloud metadata and untrusted private targets
-    block_private_ips: false       # Auto-generated standalone config defaults to false; Go DefaultSafeOptions() defaults to true
-    allowed_domains: []            # Explicit whitelist of permitted upstream remote domains
+    enabled: true
+    block_private_ips: false       # Allow local/Docker bridge MCPs; cloud metadata stays blocked
+    allowed_domains: []
   rate_limiting:
-    enabled: true                  # Active whenever omitted unless explicitly set to false
+    enabled: true
     rate: 50.0                     # Requests/sec per client IP (/health and /admin/assets/* exempt)
     burst: 100                     # Token capacity per client IP
-    login_max_attempts: 5          # Failed admin auth attempts before lockout
-    login_lockout_sec: 900         # Flat lockout duration in seconds
-  strict_stdio_pinning: false      # Reject unpinned runners (npx/uvx/bunx), shell wrappers (sh -c, env, node -e), and unpinned container runs
-  require_admin_auth_on_loopback: false # Opt-in: enforce Admin key auth even on 127.0.0.1:19415 (override: FARADAI_WIRE_REQUIRE_ADMIN_AUTH_LOOPBACK)
+    login_max_attempts: 5
+    login_lockout_sec: 900
+  strict_stdio_pinning: false      # Reject unpinned npx/uvx/bunx, shell wrappers, and unpinned container runs
+  require_admin_auth_on_loopback: false
+
+# Versioned Tool Source Revision Defaults (Zero-Egress)
+# update_check:
+#   enabled: false                 # Opt-in polling only; zero outbound traffic by default
+#   poll_interval_minutes: 60
+# retention:
+#   archived_revisions: 2          # Keep 1 active + <=1 staged + N archived revisions
+# cutover:
+#   drain_timeout_sec: 30          # Drain in-flight calls before closing displaced upstream
+# strict_promotion: false          # If true, L2_SKIPPED_GUARD_OFFLINE fails closed even with ack
 
 # Security Filter Pipelines
 filters:
-  # Risk-tiered adaptive fast-path routing
   adaptive:
-    enabled: false                 # When true, fast_path_tools skip deep-only filters such as HITL
+    enabled: false                 # Route read-only fast-path tools around deep-only filters
     default_path: "deep"           # "deep" (default) or "fast"
-    fast_path_tools: []            # e.g. ["read_*", "get_*"]
-    deep_path_tools: []            # Always overrides fast_path_tools on overlap
 
-  # Assistant prefill hijack prevention
   prefill_block:
     enabled: true
 
-  # Runtime JSON Schema validation for tool parameters & drift detection
   schema_validation:
     enabled: true
-    schemas_dir: "~/.faradaiwire/schemas" # Directory for pinned baseline schemas
-    dynamic_capture: true          # Intercept tools/list responses to cache schemas
-    baseline_pinning: true         # Pin RFC 8785 JCS contract/toolset baselines; reject drift on pinned tools with -32007
+    # schemas_dir: "~/.faradaiwire/schemas"
+    dynamic_capture: true
+    baseline_pinning: true
 
-  # Sensitive data loss prevention (PII, credentials, and files)
+  # DLP rules live in DuckDB Policy Packs and per-profile dlp.json
   dlp:
     enabled: true
-    exclude_tools: []              # Tool names exempt from DLP inspection
-    debug_retain_unmasked_diff: false # Store bounded pre-mask diff previews when telemetry retains local payloads
-    patterns:
-      - name: "private_keys"
-        regex: '-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----'
-        action: "block"            # "block", "mask", "hitl", or "audit"
-      - name: "sensitive_files"
-        regex: '(?i)(\.env|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)'
-        action: "block"
-      - name: "aws_credentials"
-        regex: '(?i)["'']?(aws_secret_access_key|aws_access_key_id)["'']?\s*[:=]?\s*["'']?[A-Za-z0-9/+=]{16,}["'']?'
-        action: "mask"
-      - name: "credit_card"
-        regex: '\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b'
-        action: "mask"
-      - name: "email"
-        regex: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-zA-Z]{2,}\b'
-        action: "mask"
+    debug_retain_unmasked_diff: false
 
-  # AI Guard Engine (Laya MLX, Qwen3Guard, Granite Guardian, Liquid D1, PPLX Decider, Mica)
+  # AI Guard inference discovery and fast-path promotion thresholds
   guard:
     enabled: true
     discovery:
       mode: "auto"                 # "auto", "ollama", "docker", or "custom"
-      ollama_url: "http://127.0.0.1:11434" # Auto-defaults to http://host.docker.internal:11434 inside containers (/.dockerenv or /run/.containerenv)
+      ollama_url: "http://127.0.0.1:11434"
       docker_url: "http://127.0.0.1:8088"
-      custom_url: ""               # Custom OpenAI-compatible URL
+      custom_url: ""
     max_payload_length: 128        # Fast-path promotion threshold (chars)
     min_word_count: 5              # Fast-path promotion threshold (words)
-    fast_path_tools: []            # Optional custom override for built-in fast-path globs
-    critical_blocks: []            # Optional custom override for built-in critical-block globs
-    l1_patterns: []                # Optional custom override for built-in L1 rules
 
-  # Human-in-the-Loop Interceptor for destructive tool calls
+  # Destructive defaults are code-owned in hitl.DefaultDestructiveTools()
   hitl:
     enabled: true
-    destructive_tools:
-      - "write_to_db"
-      - "delete_records"
-      - "execute_sql"
-      - "send_email"
-    approval_mode: "tiered"        # "tiered" (default; "cli" accepted as alias) or "webhook"
-    webhook_url: ""                # Webhook URL for synchronous remote approval
-    timeout_seconds: 60            # Baseline wait seconds (overridden live by guard.hitl_timeout_sec)
+    approval_mode: "tiered"        # "tiered" (default; "cli" alias) or "webhook"
+    webhook_url: ""
+    timeout_seconds: 60
 
-  # Infinite loop prevention
   loop_protection:
     enabled: true
-    max_repeat: 5                  # Standalone generated config default: 5 (code fallback: 3)
-    window_seconds: 15             # Standalone generated config default: 15s (code fallback: 10s)
-    exclude_tools: []
-    overrides: []
-    ttl_seconds: 300               # Idle entry lifetime
-    cleanup_interval_seconds: 60   # Eviction sweep interval
-    max_keys: 10000                # LRU cap across tracked call histories
+    max_repeat: 3                  # Code fallback: 3 (generated starter config may set 5)
+    window_seconds: 10             # Code fallback: 10 (generated starter config may set 15)
+    ttl_seconds: 300
+    cleanup_interval_seconds: 60
+    max_keys: 10000
 
-  # Token-Bucket Rate Limiter
   rate_limiting:
     enabled: true
-    max_burst: 50                  # Standalone generated config default: 50 (code fallback: 5)
-    refill_rate: 10.0              # Standalone generated config default: 10.0 tokens/sec (code fallback: 1.0)
+    max_burst: 5                   # Code fallback: 5 (generated starter config may set 50)
+    refill_rate: 1.0               # Code fallback: 1.0 (generated starter config may set 10.0)
     ttl_seconds: 300
     cleanup_interval_seconds: 60
     max_keys: 10000
@@ -142,31 +125,86 @@ filters:
 # Audit Telemetry Log File
 audit_log:
   enabled: true
-  path: "~/.faradaiwire/logs/faradai_audit.jsonl"
-  max_size_mb: 10                  # Baseline segment size (1-100 MB, live override via maintenance.audit_jsonl_max_size_mb)
-  max_files: 10                    # Baseline rotated files (1-100, live override via maintenance.audit_jsonl_max_files)
+  # path: "~/.faradaiwire/logs/faradai_audit.jsonl"
+  max_size_mb: 10
+  max_files: 10
 
 # Local DuckDB Telemetry & Analytics
 telemetry:
   enabled: true
   # db_path: "~/.faradaiwire/wire.duckdb"
-  retention_days: 30               # Default: 30 days (live override via maintenance.audit_retention_days)
-  max_size_bytes: 1073741824       # Default: 1 GB
-  max_payload_bytes: 524288        # Default: 512 KB
-  buffer_size: 4096                # Async channel capacity
-  batch_flush_ms: 100              # Batch flush interval in ms
+  retention_days: 30
+  max_size_bytes: 1073741824
+  max_payload_bytes: 524288
+  buffer_size: 4096
+  batch_flush_ms: 100
 
-# Structured Runtime Logging
 logging:
-  level: "info"                    # debug | info | warn | error (override: FARADAI_WIRE_LOG_LEVEL)
+  level: "info"                    # debug | info | warn | error
 
-# Runtime Configuration Hot-Reload
-hot_reload: true                   # Enable zero-downtime config reloading via fsnotify
+hot_reload: true
 
-# Admin Console TLS (Optional)
 admin_tls:
   enabled: false
   cert_file: "/path/to/cert.pem"
   key_file: "/path/to/key.pem"
 ```
 
+## Field Reference
+
+### Network & Admin Plane
+
+| Field | Default | Notes |
+| :--- | :--- | :--- |
+| `listen_host` / `listen_port` | `127.0.0.1` / `19410` | Ingress listener for MCP traffic. Leave `listen_host` commented when relying on `FARADAI_WIRE_HOST`. |
+| `admin_host` / `admin_port` | `127.0.0.1` / `19415` | Admin Console and REST API listener. Non-loopback binds require an active Admin key. |
+| `admin_public_url` | empty | Optional `http`/`https` base URL (no userinfo, query, or fragment) emitted in Deferred HITL `-32005` `approval_url` hints. |
+| `agents_dir` / `protocols_dir` | `$FARADAI_WIRE_HOME/{agents,protocols}` | Storage paths for Security Profiles and upstream Tool Source definitions. |
+| `allow_stdio` | `true` | Enables local `stdio` MCP subprocesses. Set to `false` in containerized deployments. |
+| `admin_tls.{enabled,cert_file,key_file}` | `false` | Optional TLS termination on the Admin Console listener. |
+
+### Security Guardrails
+
+| Field | Default | Notes |
+| :--- | :--- | :--- |
+| `security.cors_allowed_origins` | localhost ports | Explicit browser origins permitted for CORS, CSRF, and WebSocket upgrades. `"*"` never disables origin checks. |
+| `security.api_keys_path` | `$FARADAI_WIRE_HOME/keys/api_keys.json` | Hashed API key store for `Admin` and `Agent` keys. |
+| `security.ssrf_protection.enabled` | `true` | Validates outbound URL schemes and resolved IPs before dialing. |
+| `security.ssrf_protection.block_private_ips` | `false` (starter) / `true` (library default) | Controls private/loopback IP blocking; cloud metadata (`169.254.169.254`) remains blocked. |
+| `security.ssrf_protection.allowed_domains` | `[]` | Optional explicit allowlist of permitted remote upstream domains. |
+| `security.rate_limiting.*` | `enabled: true`, `rate: 50.0`, `burst: 100` | Per-IP HTTP ingress rate limiter and Admin login lockout (`5` attempts / `900s`). |
+| `security.strict_stdio_pinning` | `false` | Rejects unpinned `npx`/`uvx`/`bunx`, shell wrappers, and unpinned container runs. |
+| `security.require_admin_auth_on_loopback` | `false` | Opt-in Admin key enforcement even on loopback (`127.0.0.1`, `localhost`, `::1`). |
+
+### Revision & Promotion Defaults
+
+| Field | Default | Notes |
+| :--- | :--- | :--- |
+| `update_check.enabled` | `false` | Zero-egress default. When `true`, stages and scans updates on `poll_interval_minutes` without auto-promoting. |
+| `retention.archived_revisions` | `2` | Maximum archived Tool Source revisions kept on disk alongside active and staged revisions. |
+| `cutover.drain_timeout_sec` | `30` | Grace period waiting for in-flight tool calls before closing a displaced upstream session. |
+| `strict_promotion` | `false` | When `true`, `L2_SKIPPED_GUARD_OFFLINE` blocks promotion even if partial-scan acknowledgement is sent. |
+
+### Security Filters
+
+| Field | Notes |
+| :--- | :--- |
+| `filters.adaptive.{enabled,default_path}` | Optional fast-path routing (`"deep"` default or `"fast"`). |
+| `filters.prefill_block.enabled` | Blocks assistant prefill injection on ingress (`Order 5`). |
+| `filters.schema_validation.{enabled,schemas_dir,dynamic_capture,baseline_pinning}` | JSON Schema validation and RFC 8785 JCS baseline drift pinning (`Order 30`). |
+| `filters.dlp.{enabled,debug_retain_unmasked_diff}` | Rule definitions live in DuckDB Policy Packs and per-profile `dlp.json` (`Order 50`). |
+| `filters.guard.{enabled,discovery,max_payload_length,min_word_count}` | L2 AI Guard model discovery and promotion thresholds (`Order 55`). |
+| `filters.hitl.{enabled,approval_mode,webhook_url,timeout_seconds}` | Approval mode (`"tiered"` or `"webhook"`). Destructive tool defaults live in `hitl.DefaultDestructiveTools()` (`Order 70`). |
+| `filters.loop_protection.*` | Duplicate-call sliding window bounds (`Order 15`). Per-agent exclusions live on Security Profiles. |
+| `filters.rate_limiting.*` | Token-bucket tool call limits (`Order 10`). |
+
+### Telemetry, Audit & Logging
+
+| Field | Default | Notes |
+| :--- | :--- | :--- |
+| `audit_log.{enabled,path,max_size_mb,max_files}` | `true`, `10 MB`, `10` files | Hash-chained JSONL audit trail with rotation. |
+| `telemetry.{enabled,db_path,retention_days,max_size_bytes,max_payload_bytes,buffer_size,batch_flush_ms}` | `true`, `30d`, `1 GB`, `512 KB`, `4096`, `100ms` | Embedded DuckDB analytics engine and async write buffer. |
+| `logging.level` | `"info"` | Structured runtime log level (`debug`, `info`, `warn`, `error`). |
+| `hot_reload` | `true` | Watches `config.yaml` via `fsnotify` for zero-downtime pipeline swaps. |
+
+See also [Environment Variables](/docs/wire/04-configuration/environment-variables/) and [Runtime Operational Settings](/docs/wire/04-configuration/runtime-settings/).
