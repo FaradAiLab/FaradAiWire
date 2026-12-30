@@ -81,15 +81,82 @@ func (d RuleDirection) AppliesTo(dir RuleDirection) bool {
 	}
 }
 
-// CompiledPattern encapsulates an immutable regular expression rule with its associated action and direction.
+// CompiledPattern encapsulates an immutable regular expression rule with its associated action, direction, and optional validator guards.
 type CompiledPattern struct {
-	Regex       *regexp.Regexp
-	Name        string
-	Action      Action
-	Direction   RuleDirection
-	Placeholder string
-	CWE         string
-	Severity    string
+	Regex                *regexp.Regexp
+	RuleID               string
+	Name                 string
+	Action               Action
+	Direction            RuleDirection
+	Placeholder          string
+	Validator            string
+	ValidatorFn          MatchValidator
+	ContextKeywords      []string
+	CWE                  string
+	Severity             string
+	prepared             bool
+	formattedPlaceholder string
+	prefixGroupIdx       int
+	lowerContextKeywords []string
+}
+
+// Prepare precomputes hot-path metadata (placeholder text, prefix capture group index,
+// and lowercased context keywords) so per-request scanning avoids repeated allocations.
+func (p *CompiledPattern) Prepare() {
+	if p == nil {
+		return
+	}
+	p.formattedPlaceholder = FormatPlaceholder(p.Name, p.Placeholder)
+	if p.Regex != nil {
+		p.prefixGroupIdx = p.Regex.SubexpIndex("prefix")
+	} else {
+		p.prefixGroupIdx = -1
+	}
+	if len(p.ContextKeywords) > 0 {
+		kws := make([]string, 0, len(p.ContextKeywords))
+		for _, kw := range p.ContextKeywords {
+			if k := strings.ToLower(strings.TrimSpace(kw)); k != "" {
+				kws = append(kws, k)
+			}
+		}
+		p.lowerContextKeywords = kws
+	} else {
+		p.lowerContextKeywords = nil
+	}
+	p.prepared = true
+}
+
+func (p *CompiledPattern) resolvedPlaceholder() string {
+	if p.prepared {
+		return p.formattedPlaceholder
+	}
+	return FormatPlaceholder(p.Name, p.Placeholder)
+}
+
+func (p *CompiledPattern) prefixIndex() int {
+	if p.prepared {
+		return p.prefixGroupIdx
+	}
+	if p.Regex == nil {
+		return -1
+	}
+	return p.Regex.SubexpIndex("prefix")
+}
+
+func (p *CompiledPattern) contextKeywordsLower() []string {
+	if p.prepared {
+		return p.lowerContextKeywords
+	}
+	if len(p.ContextKeywords) == 0 {
+		return nil
+	}
+	kws := make([]string, 0, len(p.ContextKeywords))
+	for _, kw := range p.ContextKeywords {
+		if k := strings.ToLower(strings.TrimSpace(kw)); k != "" {
+			kws = append(kws, k)
+		}
+	}
+	return kws
 }
 
 // DirectionFlags defines bitmask flags for directional tool exemptions.

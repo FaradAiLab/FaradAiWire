@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -240,6 +242,124 @@ func TestValidateAgentPolicyConfig(t *testing.T) {
 		cfg.CustomPatterns = []CustomPattern{{Name: "test", Regex: "[unclosed", Action: ActionMask}}
 		if err := ValidateAgentPolicyConfig(&cfg); err == nil {
 			t.Fatal("expected error for invalid custom pattern regex, got nil")
+		}
+	})
+}
+
+func TestValidateRule_ValidatorAndContextKeywords(t *testing.T) {
+	base := DlpPatternRule{
+		ID:            "rule:test-validator",
+		Name:          "Test Validator Rule",
+		Category:      "pii",
+		Regex:         `\b[0-9]{10,16}\b`,
+		DefaultAction: ActionMask,
+		Direction:     DirectionBoth,
+	}
+
+	t.Run("accepts core and regional validators", func(t *testing.T) {
+		for _, id := range []string{"luhn", "tr_tckn", "br_cpf", "fr_insee"} {
+			r := base
+			r.Validator = id
+			if err := ValidateRule(&r); err != nil {
+				t.Errorf("ValidateRule with validator %q failed: %v", id, err)
+			}
+		}
+	})
+
+	t.Run("rejects unknown validator", func(t *testing.T) {
+		r := base
+		r.Validator = "does_not_exist"
+		err := ValidateRule(&r)
+		if !errors.Is(err, ErrInvalidValidator) {
+			t.Fatalf("expected ErrInvalidValidator, got %v", err)
+		}
+	})
+
+	t.Run("rejects more than 32 context keywords", func(t *testing.T) {
+		r := base
+		kws := make([]string, 33)
+		for i := range kws {
+			kws[i] = "kw" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+		}
+		r.ContextKeywords = kws
+		if err := ValidateRule(&r); !errors.Is(err, ErrInvalidContextKeywords) {
+			t.Fatalf("expected ErrInvalidContextKeywords for >32 keywords, got %v", err)
+		}
+	})
+
+	t.Run("rejects keyword longer than 64 bytes", func(t *testing.T) {
+		r := base
+		r.ContextKeywords = []string{strings.Repeat("a", 65)}
+		if err := ValidateRule(&r); !errors.Is(err, ErrInvalidContextKeywords) {
+			t.Fatalf("expected ErrInvalidContextKeywords for >64-byte keyword, got %v", err)
+		}
+	})
+
+	t.Run("trims and deduplicates context keywords", func(t *testing.T) {
+		r := base
+		r.Validator = "tr_vkn"
+		r.ContextKeywords = []string{"  vkn ", "vergi", "vkn", "", "tax"}
+		if err := ValidateRule(&r); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"vkn", "vergi", "tax"}
+		if len(r.ContextKeywords) != len(want) {
+			t.Fatalf("ContextKeywords = %v, want %v", r.ContextKeywords, want)
+		}
+		for i := range want {
+			if r.ContextKeywords[i] != want[i] {
+				t.Fatalf("ContextKeywords[%d] = %q, want %q", i, r.ContextKeywords[i], want[i])
+			}
+		}
+	})
+}
+
+func TestValidateAgentPolicyConfig_CustomPatternValidatorAndKeywords(t *testing.T) {
+	baseCfg := func(cp CustomPattern) AgentPolicyConfig {
+		return AgentPolicyConfig{
+			AgentName:      "validator-agent",
+			CustomPatterns: []CustomPattern{cp},
+		}
+	}
+
+	t.Run("rejects unknown validator on custom pattern", func(t *testing.T) {
+		cfg := baseCfg(CustomPattern{
+			Name:      "Bad Validator",
+			Regex:     `\d{10}`,
+			Action:    ActionMask,
+			Validator: "unknown_id",
+		})
+		if err := ValidateAgentPolicyConfig(&cfg); !errors.Is(err, ErrInvalidValidator) {
+			t.Fatalf("expected ErrInvalidValidator, got %v", err)
+		}
+	})
+
+	t.Run("rejects oversized context keyword on custom pattern", func(t *testing.T) {
+		cfg := baseCfg(CustomPattern{
+			Name:            "Long KW",
+			Regex:           `\d{10}`,
+			Action:          ActionMask,
+			ContextKeywords: []string{strings.Repeat("x", 65)},
+		})
+		if err := ValidateAgentPolicyConfig(&cfg); !errors.Is(err, ErrInvalidContextKeywords) {
+			t.Fatalf("expected ErrInvalidContextKeywords, got %v", err)
+		}
+	})
+
+	t.Run("normalizes valid custom pattern validator and keywords", func(t *testing.T) {
+		cfg := baseCfg(CustomPattern{
+			Name:            "Vendor VKN",
+			Regex:           `\b[0-9]{10}\b`,
+			Action:          ActionMask,
+			Validator:       "tr_vkn",
+			ContextKeywords: []string{" vkn ", "vergi", "vkn", "  "},
+		})
+		if err := ValidateAgentPolicyConfig(&cfg); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got := cfg.CustomPatterns[0]
+		if got.Validator != "tr_vkn" || len(got.ContextKeywords) != 2 || got.ContextKeywords[0] != "vkn" || got.ContextKeywords[1] != "vergi" {
+			t.Fatalf("unexpected normalized custom pattern: %+v", got)
 		}
 	})
 }

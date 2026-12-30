@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 )
 
@@ -44,6 +45,13 @@ func writeRuleStorageError(w http.ResponseWriter, ruleID string, err error, fail
 		return
 	}
 	writeError(w, http.StatusInternalServerError, failCode, err.Error())
+}
+
+// handleListDlpValidators returns the read-only catalog of registered deterministic Rule Validators (GET /admin/dlp/validators).
+func (a *AdminServer) handleListDlpValidators(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"validators": dlp.ListValidators(),
+	})
 }
 
 // handleListDlpRules lists all DLP pattern rules with optional ?category= filtering (GET /admin/dlp/rules).
@@ -95,9 +103,11 @@ func (a *AdminServer) handleCreateDlpRule(w http.ResponseWriter, r *http.Request
 	}
 
 	a.logSecurityAudit(r, "dlp_rule_mutated", "create", "dlp_rule", rule.ID, "allowed", "DLP rule created", map[string]any{
-		"category":       rule.Category,
-		"default_action": rule.DefaultAction,
-		"direction":      rule.Direction,
+		"category":               rule.Category,
+		"default_action":         rule.DefaultAction,
+		"direction":              rule.Direction,
+		"validator":              rule.Validator,
+		"context_keywords_count": len(rule.ContextKeywords),
 	})
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"rule": rule})
@@ -152,9 +162,11 @@ func (a *AdminServer) handleUpdateDlpRule(w http.ResponseWriter, r *http.Request
 	}
 
 	a.logSecurityAudit(r, "dlp_rule_mutated", "update", "dlp_rule", ruleID, "allowed", "DLP rule updated", map[string]any{
-		"category":       rule.Category,
-		"default_action": rule.DefaultAction,
-		"direction":      rule.Direction,
+		"category":               rule.Category,
+		"default_action":         rule.DefaultAction,
+		"direction":              rule.Direction,
+		"validator":              rule.Validator,
+		"context_keywords_count": len(rule.ContextKeywords),
 	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"rule": rule})

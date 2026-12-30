@@ -59,6 +59,7 @@ export const SecurityGuardrailsTab: React.FC<SecurityGuardrailsTabProps> = ({
   const {
     packs,
     rules,
+    validators,
     isLoading,
     error,
     testRule,
@@ -302,6 +303,7 @@ export const SecurityGuardrailsTab: React.FC<SecurityGuardrailsTabProps> = ({
         isOpen={isRuleEditorOpen}
         onClose={() => setIsRuleEditorOpen(false)}
         ruleToEdit={ruleToEdit}
+        validators={validators}
         onSave={(data) => saveRule(data, ruleToEdit)}
       />
     </div>

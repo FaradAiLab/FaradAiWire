@@ -5,6 +5,7 @@ import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import { dlpActionBadgeVariant } from './actionStyles'
+import { ValidatorBadges } from './ValidatorBadges'
 import {
   Play,
   Sparkles,
@@ -29,7 +30,7 @@ const PRESET_SAMPLES = [
   {
     label: 'TR KVKK Sample',
     category: 'compliance',
-    text: 'Müşteri Mehmet Yılmaz TC Kimlik No: 28472910384 ve telefon: 0532 555 1234 üzerinden teyit alındı.',
+    text: 'Müşteri Mehmet Yılmaz TC Kimlik No: 10000000146 ve telefon: 0532 555 1234 üzerinden teyit alındı.',
   },
   {
     label: 'Cloud Credential',
@@ -39,7 +40,7 @@ const PRESET_SAMPLES = [
   {
     label: 'Financial Card',
     category: 'financial',
-    text: 'Payment received for card number 4532-1234-5678-9012 CVV 891 valid until 12/28.',
+    text: 'Payment received for card number 4532-0151-1283-0366 CVV 891 valid until 12/28.',
   },
   {
     label: 'Qatar QCB Sample',
@@ -232,6 +233,11 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                   {activeRule.severity}
                 </Badge>
               )}
+              <ValidatorBadges
+                validator={activeRule.validator}
+                contextKeywords={activeRule.context_keywords}
+                showKeywordPreview
+              />
             </div>
 
             <span className="text-[11px] font-mono text-muted">
@@ -366,6 +372,7 @@ export const RegexTesterCard: React.FC<RegexTesterCardProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <ValidatorBadges validator={m.validator} tone="dark" />
                     {m.direction && <DirectionBadge direction={m.direction} />}
                     <Badge variant={dlpActionBadgeVariant(m.action)} size="sm">
                       {m.action}

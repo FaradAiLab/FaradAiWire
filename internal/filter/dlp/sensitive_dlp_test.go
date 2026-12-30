@@ -471,6 +471,33 @@ func TestSensitiveDLP_ToolsListStillDetectsRequestOnlyRules(t *testing.T) {
 	}
 }
 
+func TestSensitiveDLP_UnifiedPrivateKeys_PKCS8AndEncrypted(t *testing.T) {
+	f, err := NewDLPFilter(true, nil, DefaultBaselinePatterns())
+	if err != nil {
+		t.Fatalf("Failed to create DLP filter: %v", err)
+	}
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"PKCS#8", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"},
+		{"ENCRYPTED", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"key": tc.content})
+			req := &mcp.Request{Method: "tools/call", Params: raw}
+			if _, mcpErr := f.FilterRequest(context.Background(), req); mcpErr == nil || mcpErr.Code != mcp.ErrDLPViolation {
+				t.Fatalf("expected request block for %s key, got %+v", tc.name, mcpErr)
+			}
+			resp := &mcp.Response{JSONRPC: "2.0", ID: 1, Result: raw}
+			if _, mcpErr := f.FilterResponse(context.Background(), resp); mcpErr == nil || mcpErr.Code != mcp.ErrDLPViolation {
+				t.Fatalf("expected response block for %s key, got %+v", tc.name, mcpErr)
+			}
+		})
+	}
+}
+
 func BenchmarkDLPFilter_FilterResponse_Clean(b *testing.B) {
 	f, err := NewDLPFilter(true, nil, DefaultBaselinePatterns())
 	if err != nil {

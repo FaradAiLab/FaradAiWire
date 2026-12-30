@@ -5,6 +5,7 @@ import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import { dlpActionBadgeVariant } from './actionStyles'
+import { ValidatorBadges } from './ValidatorBadges'
 import { ShieldCheck, Lock } from 'lucide-react'
 
 export interface PackRulesViewModalProps {
@@ -92,6 +93,10 @@ export const PackRulesViewModal: React.FC<PackRulesViewModalProps> = ({
                         {rule.cwe}
                       </span>
                     )}
+                    <ValidatorBadges
+                      validator={rule.validator}
+                      contextKeywords={rule.context_keywords}
+                    />
                     {rule.severity && (
                       <Badge variant={getSeverityBadgeVariant(rule.severity)} size="sm">
                         {rule.severity}

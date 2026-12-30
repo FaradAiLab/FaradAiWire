@@ -487,3 +487,78 @@ func TestHITLDispatcher_SafeApprovalURLDisclosure(t *testing.T) {
 		})
 	}
 }
+
+func TestHITLDispatcher_MatchedRulesAndCWEs_CloneAndBroadcast(t *testing.T) {
+	hub := &mockWSHub{clientCount: 1}
+	dispatcher := NewHITLDispatcher(HITLDispatcherConfig{
+		Timeout: 2 * time.Second,
+		WSHub:   hub,
+	})
+
+	req := &HITLRequest{
+		CallID:       "multi-hitl-call-1",
+		ToolName:     "deploy_prod",
+		Arguments:    map[string]interface{}{"env": "prod"},
+		RiskScore:    1.0,
+		ThreatDomain: "DLP_POLICY",
+		CWE:          "CWE-200",
+		MatchedRules: []string{"rule:a", "rule:b"},
+		MatchedCWEs:  []string{"CWE-200", "CWE-359"},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := dispatcher.RequestApproval(context.Background(), req)
+		errCh <- err
+	}()
+
+	deadline := time.Now().Add(1 * time.Second)
+	var snap []*HITLRequest
+	for time.Now().Before(deadline) {
+		snap = dispatcher.ListPending()
+		if len(snap) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(snap) != 1 {
+		t.Fatalf("expected 1 pending request, got %d", len(snap))
+	}
+
+	// Mutate returned snapshot slices and confirm internal pending state is unaffected.
+	snap[0].MatchedRules[0] = "MUTATED"
+	snap[0].MatchedCWEs[0] = "MUTATED"
+
+	snap2 := dispatcher.ListPending()
+	if snap2[0].MatchedRules[0] != "rule:a" || snap2[0].MatchedCWEs[0] != "CWE-200" {
+		t.Fatalf("ListPending did not deep-clone slices: rules=%v cwes=%v", snap2[0].MatchedRules, snap2[0].MatchedCWEs)
+	}
+
+	// Verify WS broadcast carries matched_rules and matched_cwes.
+	var foundBroadcast bool
+	for _, ev := range hub.Events() {
+		m, ok := ev.(map[string]interface{})
+		if !ok || m["type"] != "HITL_APPROVAL_REQUIRED" {
+			continue
+		}
+		foundBroadcast = true
+		rules, _ := m["matched_rules"].([]string)
+		cwes, _ := m["matched_cwes"].([]string)
+		if len(rules) != 2 || rules[0] != "rule:a" || rules[1] != "rule:b" {
+			t.Fatalf("unexpected broadcast matched_rules: %#v", m["matched_rules"])
+		}
+		if len(cwes) != 2 || cwes[0] != "CWE-200" || cwes[1] != "CWE-359" {
+			t.Fatalf("unexpected broadcast matched_cwes: %#v", m["matched_cwes"])
+		}
+	}
+	if !foundBroadcast {
+		t.Fatal("expected HITL_APPROVAL_REQUIRED broadcast event")
+	}
+
+	if !dispatcher.Resolve("multi-hitl-call-1", true) {
+		t.Fatal("expected Resolve to return true")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("unexpected RequestApproval error: %v", err)
+	}
+}

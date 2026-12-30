@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
+	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 	"github.com/FaradAiLab/FaradAiWire/internal/protocol"
 	"github.com/FaradAiLab/FaradAiWire/internal/session"
 	duckdbTelemetry "github.com/FaradAiLab/FaradAiWire/internal/telemetry/duckdb"
@@ -426,5 +428,105 @@ func TestDuckDBClientBackingAdapter_ColdMissRehydration(t *testing.T) {
 	// Fail-closed: wrong owner APIKeyID must NOT rehydrate across tenants
 	if nameWrong, _, okWrong := store2.Get(context.Background(), "sess_boot_1", "alpha", "key_other"); okWrong || nameWrong != "" {
 		t.Fatalf("expected fail-closed mismatch on different APIKeyID, got name=%q ok=%v", nameWrong, okWrong)
+	}
+}
+
+func TestBuilder_Build_SyncsStaleBuiltinRuleAndPropagatesDLPJSON(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "wire.duckdb")
+	agentsDir := filepath.Join(tempDir, "agents")
+	ctx := context.Background()
+
+	// Pre-seed DuckDB with stale built-in regex and an operator override on that rule.
+	ps, err := policy.OpenDuckDBStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDuckDBStore failed: %v", err)
+	}
+	if err := ps.Migrate(ctx); err != nil {
+		_ = ps.Close()
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if err := policy.Seed(ctx, ps); err != nil {
+		_ = ps.Close()
+		t.Fatalf("Seed failed: %v", err)
+	}
+
+	staleRule := &policy.DlpPatternRule{
+		ID:            "rule:path-encoded",
+		Name:          "Encoded Path Traversal Sequences",
+		Description:   "stale",
+		Category:      "security",
+		Regex:         `(?i)%2e%2e[%2f%5c]`,
+		DefaultAction: policy.ActionAudit,
+		Direction:     policy.DirectionRequest,
+		CWE:           "CWE-22",
+		Severity:      "HIGH",
+		IsBuiltin:     true,
+	}
+	if err := ps.UpdateBuiltinRule(ctx, staleRule); err != nil {
+		_ = ps.Close()
+		t.Fatalf("UpdateBuiltinRule failed: %v", err)
+	}
+
+	agentCfg := &policy.AgentPolicyConfig{
+		AgentName: "sync-agent",
+		PackIDs:   []string{"pack:path-traversal"},
+		Overrides: []policy.RuleOverride{
+			{RuleID: "rule:path-encoded", Action: policy.ActionBlock, Enabled: true},
+		},
+	}
+	compiler := policy.NewCompiler(ps, policy.WithAgentsDir(agentsDir))
+	if err := compiler.SaveConfigAndCompile(ctx, agentCfg); err != nil {
+		_ = ps.Close()
+		t.Fatalf("SaveConfigAndCompile failed: %v", err)
+	}
+	if err := ps.Close(); err != nil {
+		t.Fatalf("close pre-seeded store failed: %v", err)
+	}
+
+	// Boot via Build(): must run SyncBuiltinRules + PropagatePackUpdate.
+	enabled := true
+	cfg := &config.Config{
+		Mode:       "sse",
+		ListenPort: 8080,
+		AdminPort:  9090,
+		AgentsDir:  agentsDir,
+		Telemetry: config.TelemetryConfig{
+			Enabled: &enabled,
+			DBPath:  dbPath,
+		},
+		SSE: config.SSEConfig{
+			TargetURL: "http://localhost:8081/sse",
+		},
+	}
+	deps, err := Build(cfg, nil)
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	defer deps.Cleanup()
+
+	syncedRule, err := deps.PolicyStore.GetRule(ctx, "rule:path-encoded")
+	if err != nil {
+		t.Fatalf("GetRule after Build failed: %v", err)
+	}
+	if !strings.Contains(syncedRule.Regex, `(?:%2f|%5c)`) {
+		t.Fatalf("expected synced regex with (?:%%2f|%%5c), got %q", syncedRule.Regex)
+	}
+
+	savedCfg, err := deps.PolicyStore.GetAgentConfig(ctx, "sync-agent")
+	if err != nil {
+		t.Fatalf("GetAgentConfig after Build failed: %v", err)
+	}
+	if len(savedCfg.Overrides) != 1 || savedCfg.Overrides[0].RuleID != "rule:path-encoded" || savedCfg.Overrides[0].Action != policy.ActionBlock || !savedCfg.Overrides[0].Enabled {
+		t.Fatalf("expected operator override preserved verbatim, got %+v", savedCfg.Overrides)
+	}
+
+	dlpBytes, err := os.ReadFile(filepath.Join(agentsDir, "sync-agent", "current", "dlp.json"))
+	if err != nil {
+		t.Fatalf("read propagated dlp.json failed: %v", err)
+	}
+	dlpText := string(dlpBytes)
+	if !strings.Contains(dlpText, `(?:%2f|%5c)`) || !strings.Contains(dlpText, `"action": "block"`) {
+		t.Fatalf("expected propagated dlp.json with fixed regex and block override, got %s", dlpText)
 	}
 }

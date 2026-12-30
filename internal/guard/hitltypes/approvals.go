@@ -68,6 +68,8 @@ type ApprovalRecord struct {
 	ClientName        string         `json:"client_name,omitempty"`
 	ThreatDomain      string         `json:"threat_domain,omitempty"`
 	CWE               string         `json:"cwe,omitempty"`
+	MatchedRules      []string       `json:"matched_rules,omitempty"`
+	MatchedCWEs       []string       `json:"matched_cwes,omitempty"`
 	RiskScore         float64        `json:"risk_score"`
 	DecisionEngine    string         `json:"decision_engine,omitempty"`
 	Arguments         map[string]any `json:"arguments,omitempty"`
@@ -105,6 +107,12 @@ func (r *ApprovalRecord) Clone() *ApprovalRecord {
 	}
 	if r.Arguments != nil {
 		cp.Arguments = cloneMapAny(r.Arguments)
+	}
+	if r.MatchedRules != nil {
+		cp.MatchedRules = append([]string(nil), r.MatchedRules...)
+	}
+	if r.MatchedCWEs != nil {
+		cp.MatchedCWEs = append([]string(nil), r.MatchedCWEs...)
 	}
 	return &cp
 }

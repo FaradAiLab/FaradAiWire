@@ -40,6 +40,7 @@ type PolicySimulateMatch struct {
 	Direction     string `json:"direction,omitempty"`
 	Severity      string `json:"severity,omitempty"`
 	CWE           string `json:"cwe,omitempty"`
+	Validator     string `json:"validator,omitempty"`
 	MatchText     string `json:"match_text"`
 	Index         int    `json:"index"`
 	End           int    `json:"end"`
@@ -99,14 +100,21 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			continue
 		}
-		compiled = append(compiled, dlp.CompiledPattern{
-			Name:      rule.Name,
-			Regex:     re,
-			Action:    rule.DefaultAction,
-			Direction: rule.Direction,
-			CWE:       rule.CWE,
-			Severity:  rule.Severity,
-		})
+		valFn, _, _ := dlp.LookupValidator(rule.Validator)
+		cp := dlp.CompiledPattern{
+			RuleID:          rule.ID,
+			Name:            rule.Name,
+			Regex:           re,
+			Action:          rule.DefaultAction,
+			Direction:       rule.Direction,
+			Validator:       rule.Validator,
+			ValidatorFn:     valFn,
+			ContextKeywords: rule.ContextKeywords,
+			CWE:             rule.CWE,
+			Severity:        rule.Severity,
+		}
+		cp.Prepare()
+		compiled = append(compiled, cp)
 		compiledMeta = append(compiledMeta, rule)
 	}
 
@@ -129,19 +137,27 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 			matchedDirect := false
 
 			remaining := maxSimulateMatches - len(matches)
-			locs := pat.Regex.FindAllStringIndex(req.Payload, remaining)
-			for _, loc := range locs {
-				if len(loc) != 2 || loc[0] >= loc[1] {
+			subMatches := pat.Regex.FindAllStringSubmatchIndex(req.Payload, remaining)
+			prefixIdx := pat.Regex.SubexpIndex("prefix")
+			for _, m := range subMatches {
+				if len(m) < 2 || m[0] >= m[1] {
+					continue
+				}
+				valueStart := m[0]
+				if prefixIdx > 0 && 2*prefixIdx+1 < len(m) && m[2*prefixIdx] >= 0 {
+					valueStart = m[2*prefixIdx+1]
+				}
+				if !dlp.MatchPassesPattern(&pat, req.Payload, valueStart, m[1], "") {
 					continue
 				}
 				matchedDirect = true
-				startIdx, endIdx := loc[0], loc[1]
+				startIdx, endIdx := valueStart, m[1]
 				if !pureASCII {
 					if utf16Offsets == nil {
 						utf16Offsets = buildUTF16OffsetTable(req.Payload)
 					}
-					startIdx = utf16Offsets[loc[0]]
-					endIdx = utf16Offsets[loc[1]]
+					startIdx = utf16Offsets[valueStart]
+					endIdx = utf16Offsets[m[1]]
 				}
 				matches = append(matches, PolicySimulateMatch{
 					RuleID:    rule.ID,
@@ -151,7 +167,8 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 					Direction: string(rule.Direction),
 					Severity:  rule.Severity,
 					CWE:       rule.CWE,
-					MatchText: req.Payload[loc[0]:loc[1]],
+					Validator: rule.Validator,
+					MatchText: req.Payload[valueStart:m[1]],
 					Index:     startIdx,
 					End:       endIdx,
 				})
@@ -164,8 +181,22 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 			// (block, hitl, audit); Pass 3 (mask) operates strictly on raw input.
 			if !matchedDirect && pat.Action != dlp.ActionMask && len(extraVariants) > 0 && len(matches) < maxSimulateMatches {
 				for _, variant := range extraVariants {
-					loc := pat.Regex.FindStringIndex(variant)
-					if len(loc) == 2 && loc[1] > loc[0] {
+					sub := pat.Regex.FindAllStringSubmatchIndex(variant, -1)
+					found := false
+					for _, m := range sub {
+						if len(m) < 2 || m[0] >= m[1] {
+							continue
+						}
+						valueStart := m[0]
+						if prefixIdx > 0 && 2*prefixIdx+1 < len(m) && m[2*prefixIdx] >= 0 {
+							valueStart = m[2*prefixIdx+1]
+						}
+						if dlp.MatchPassesPattern(&pat, variant, valueStart, m[1], "") {
+							found = true
+							break
+						}
+					}
+					if found {
 						matches = append(matches, PolicySimulateMatch{
 							RuleID:        rule.ID,
 							RuleName:      rule.Name,
@@ -174,6 +205,7 @@ func (a *AdminServer) handlePolicySimulate(w http.ResponseWriter, r *http.Reques
 							Direction:     string(rule.Direction),
 							Severity:      rule.Severity,
 							CWE:           rule.CWE,
+							Validator:     rule.Validator,
 							MatchText:     "(URL-decoded match)",
 							Index:         -1,
 							End:           -1,

@@ -392,3 +392,115 @@ func TestDuckDBStore_Migrate_BackfillsDirectionOnLegacyTable(t *testing.T) {
 		}
 	}
 }
+
+func TestDuckDBStore_Migrate_ValidatorColumnsAndBuiltinSyncGuard(t *testing.T) {
+	store, err := OpenDuckDBStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to open in-memory duckdb store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	legacySchema := `
+	CREATE TABLE dlp_rules (
+		id VARCHAR PRIMARY KEY,
+		name VARCHAR NOT NULL,
+		description VARCHAR DEFAULT '',
+		category VARCHAR NOT NULL,
+		regex VARCHAR NOT NULL,
+		default_action VARCHAR NOT NULL,
+		cwe VARCHAR DEFAULT '',
+		severity VARCHAR DEFAULT 'MEDIUM',
+		is_builtin BOOLEAN DEFAULT FALSE,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO dlp_rules (id, name, category, regex, default_action, is_builtin) VALUES
+		('rule:legacy-builtin', 'Legacy Builtin', 'security', 'legacy_b', 'block', TRUE),
+		('rule:legacy-custom', 'Legacy Custom', 'custom', 'legacy_c', 'mask', FALSE);
+	`
+	if _, err := store.db.ExecContext(ctx, legacySchema); err != nil {
+		t.Fatalf("failed to seed legacy schema: %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate failed on legacy table: %v", err)
+	}
+
+	legacyBuiltin, err := store.GetRule(ctx, "rule:legacy-builtin")
+	if err != nil {
+		t.Fatalf("GetRule legacy-builtin failed: %v", err)
+	}
+	if legacyBuiltin.Validator != "" || len(legacyBuiltin.ContextKeywords) != 0 {
+		t.Fatalf("expected empty validator/context on legacy row, got %+v", legacyBuiltin)
+	}
+
+	// Custom rule round-trip with Validator & ContextKeywords
+	custom := &DlpPatternRule{
+		ID:              "rule:custom-vkn",
+		Name:            "Custom VKN",
+		Category:        "pii",
+		Regex:           `\b[0-9]{10}\b`,
+		DefaultAction:   ActionMask,
+		Direction:       DirectionBoth,
+		Validator:       "tr_vkn",
+		ContextKeywords: []string{"vkn", "vergi"},
+		IsBuiltin:       false,
+	}
+	if err := store.CreateRule(ctx, custom); err != nil {
+		t.Fatalf("CreateRule failed: %v", err)
+	}
+	gotCustom, err := store.GetRule(ctx, custom.ID)
+	if err != nil {
+		t.Fatalf("GetRule custom failed: %v", err)
+	}
+	if gotCustom.Validator != "tr_vkn" || len(gotCustom.ContextKeywords) != 2 {
+		t.Fatalf("custom create round-trip mismatch: %+v", gotCustom)
+	}
+
+	custom.Validator = "tr_tckn"
+	custom.ContextKeywords = []string{"tckn"}
+	if err := store.UpdateRule(ctx, custom); err != nil {
+		t.Fatalf("UpdateRule custom failed: %v", err)
+	}
+	gotUpdated, err := store.GetRule(ctx, custom.ID)
+	if err != nil {
+		t.Fatalf("GetRule updated custom failed: %v", err)
+	}
+	if gotUpdated.Validator != "tr_tckn" || len(gotUpdated.ContextKeywords) != 1 || gotUpdated.ContextKeywords[0] != "tckn" {
+		t.Fatalf("custom update round-trip mismatch: %+v", gotUpdated)
+	}
+
+	// UpdateBuiltinRule MUST reject and NOT mutate is_builtin = FALSE rows
+	if err := store.UpdateBuiltinRule(ctx, &DlpPatternRule{
+		ID:              custom.ID,
+		Name:            "Overwritten?",
+		Category:        "pii",
+		Regex:           `SHOULD_NOT_APPLY`,
+		DefaultAction:   ActionBlock,
+		Direction:       DirectionRequest,
+		Validator:       "luhn",
+		ContextKeywords: []string{"card"},
+		IsBuiltin:       true,
+	}); !errors.Is(err, ErrImmutableBuiltin) {
+		t.Fatalf("expected ErrImmutableBuiltin when UpdateBuiltinRule targets custom rule, got %v", err)
+	}
+	afterSyncAttempt, err := store.GetRule(ctx, custom.ID)
+	if err != nil {
+		t.Fatalf("GetRule after UpdateBuiltinRule failed: %v", err)
+	}
+	if afterSyncAttempt.Regex != custom.Regex || afterSyncAttempt.Validator != "tr_tckn" {
+		t.Fatalf("UpdateBuiltinRule mutated custom rule! got %+v", afterSyncAttempt)
+	}
+
+	// Operator UpdateRule MUST still fail with ErrImmutableBuiltin on is_builtin = TRUE rows
+	if err := store.UpdateRule(ctx, &DlpPatternRule{
+		ID:            "rule:legacy-builtin",
+		Name:          "Tampered",
+		Category:      "security",
+		Regex:         `tampered`,
+		DefaultAction: ActionAudit,
+		Direction:     DirectionBoth,
+	}); !errors.Is(err, ErrImmutableBuiltin) {
+		t.Fatalf("expected ErrImmutableBuiltin, got %v", err)
+	}
+}

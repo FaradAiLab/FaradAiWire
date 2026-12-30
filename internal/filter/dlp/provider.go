@@ -30,11 +30,14 @@ type agentDLPPayload struct {
 }
 
 type rawPatternJSON struct {
-	Name        string `json:"name"`
-	Regex       string `json:"regex"`
-	Action      string `json:"action"`
-	Direction   string `json:"direction,omitempty"`
-	Placeholder string `json:"placeholder,omitempty"`
+	RuleID          string   `json:"rule_id,omitempty"`
+	Name            string   `json:"name"`
+	Regex           string   `json:"regex"`
+	Action          string   `json:"action"`
+	Direction       string   `json:"direction,omitempty"`
+	Placeholder     string   `json:"placeholder,omitempty"`
+	Validator       string   `json:"validator,omitempty"`
+	ContextKeywords []string `json:"context_keywords,omitempty"`
 }
 
 type agentDLPConfig struct {
@@ -240,13 +243,20 @@ func (p *AgentFileProvider) loadAndCompile(path string) (*agentDLPConfig, error)
 				slog.String("path", path),
 			)
 		}
-		compiled = append(compiled, CompiledPattern{
-			Name:        raw.Name,
-			Regex:       re,
-			Action:      action,
-			Direction:   dir,
-			Placeholder: raw.Placeholder,
-		})
+		validatorName, validatorFn := resolveCompiledValidator(raw.Name, raw.Validator)
+		cp := CompiledPattern{
+			RuleID:          raw.RuleID,
+			Name:            raw.Name,
+			Regex:           re,
+			Action:          action,
+			Direction:       dir,
+			Placeholder:     raw.Placeholder,
+			Validator:       validatorName,
+			ValidatorFn:     validatorFn,
+			ContextKeywords: raw.ContextKeywords,
+		}
+		cp.Prepare()
+		compiled = append(compiled, cp)
 	}
 
 	toolExemptions := make(map[string]DirectionFlags, len(payload.ToolExemptions))

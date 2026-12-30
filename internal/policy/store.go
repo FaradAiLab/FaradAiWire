@@ -14,6 +14,35 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 )
 
+func scanContextKeywords(ruleID string, raw sql.NullString) []string {
+	if !raw.Valid || raw.String == "" || raw.String == "[]" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw.String), &out); err != nil {
+		slog.Warn("Invalid DLP context_keywords_json loaded from DuckDB; ignoring",
+			slog.String("rule_id", ruleID),
+			slog.String("error", err.Error()),
+		)
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalContextKeywords(keywords []string) string {
+	if len(keywords) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(keywords)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
 func scanRuleDirection(ruleID string, raw sql.NullString) Direction {
 	if !raw.Valid {
 		return DirectionBoth
@@ -92,6 +121,8 @@ func (s *DuckDBStore) Migrate(ctx context.Context) error {
 		direction VARCHAR DEFAULT 'both',
 		cwe VARCHAR DEFAULT '',
 		severity VARCHAR DEFAULT 'MEDIUM',
+		validator VARCHAR DEFAULT '',
+		context_keywords_json VARCHAR DEFAULT '[]',
 		is_builtin BOOLEAN DEFAULT FALSE,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -100,6 +131,8 @@ func (s *DuckDBStore) Migrate(ctx context.Context) error {
 	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS direction VARCHAR DEFAULT 'both';
 	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS cwe VARCHAR DEFAULT '';
 	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS severity VARCHAR DEFAULT 'MEDIUM';
+	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS validator VARCHAR DEFAULT '';
+	ALTER TABLE dlp_rules ADD COLUMN IF NOT EXISTS context_keywords_json VARCHAR DEFAULT '[]';
 	UPDATE dlp_rules SET direction = 'request'
 	WHERE is_builtin = TRUE
 	  AND (category = 'security' OR id LIKE 'rule:db-sql-%' OR id = 'rule:db-dump-query')
@@ -163,11 +196,11 @@ func (s *DuckDBStore) ListRules(ctx context.Context, category string) ([]DlpPatt
 	var query string
 	var args []any
 	if category != "" {
-		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
+		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, validator, context_keywords_json, is_builtin, created_at, updated_at
 		         FROM dlp_rules WHERE category = ? ORDER BY name ASC`
 		args = append(args, category)
 	} else {
-		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
+		query = `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, validator, context_keywords_json, is_builtin, created_at, updated_at
 		         FROM dlp_rules ORDER BY name ASC`
 	}
 
@@ -181,9 +214,9 @@ func (s *DuckDBStore) ListRules(ctx context.Context, category string) ([]DlpPatt
 	for rows.Next() {
 		var r DlpPatternRule
 		var act string
-		var dir, desc, cwe, sev sql.NullString
+		var dir, desc, cwe, sev, val, kwJSON sql.NullString
 		if err := rows.Scan(
-			&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+			&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &val, &kwJSON, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan dlp_rule: %w", err)
 		}
@@ -197,6 +230,10 @@ func (s *DuckDBStore) ListRules(ctx context.Context, category string) ([]DlpPatt
 		if sev.Valid {
 			r.Severity = sev.String
 		}
+		if val.Valid {
+			r.Validator = val.String
+		}
+		r.ContextKeywords = scanContextKeywords(r.ID, kwJSON)
 		r.DefaultAction = Action(act)
 		rules = append(rules, r)
 	}
@@ -217,14 +254,14 @@ func (s *DuckDBStore) GetRule(ctx context.Context, id string) (*DlpPatternRule, 
 		return nil, errors.New("database connection is nil")
 	}
 
-	query := `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at
+	query := `SELECT id, name, description, category, regex, default_action, direction, cwe, severity, validator, context_keywords_json, is_builtin, created_at, updated_at
 	          FROM dlp_rules WHERE id = ?`
 
 	var r DlpPatternRule
 	var act string
-	var dir, desc, cwe, sev sql.NullString
+	var dir, desc, cwe, sev, val, kwJSON sql.NullString
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
-		&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+		&r.ID, &r.Name, &desc, &r.Category, &r.Regex, &act, &dir, &cwe, &sev, &val, &kwJSON, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -242,6 +279,10 @@ func (s *DuckDBStore) GetRule(ctx context.Context, id string) (*DlpPatternRule, 
 	if sev.Valid {
 		r.Severity = sev.String
 	}
+	if val.Valid {
+		r.Validator = val.String
+	}
+	r.ContextKeywords = scanContextKeywords(r.ID, kwJSON)
 	r.DefaultAction = Action(act)
 	return &r, nil
 }
@@ -281,12 +322,14 @@ func (s *DuckDBStore) CreateRule(ctx context.Context, rule *DlpPatternRule) erro
 	dir, _ := dlp.NormalizeDirection(string(rule.Direction))
 	rule.Direction = dir
 	insertQuery := `
-	INSERT INTO dlp_rules (id, name, description, category, regex, default_action, direction, cwe, severity, is_builtin, created_at, updated_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO dlp_rules (id, name, description, category, regex, default_action, direction, cwe, severity, validator, context_keywords_json, is_builtin, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err = s.db.ExecContext(ctx, insertQuery,
 		rule.ID, rule.Name, rule.Description, rule.Category, rule.Regex,
-		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity, rule.IsBuiltin, rule.CreatedAt, rule.UpdatedAt,
+		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity,
+		rule.Validator, marshalContextKeywords(rule.ContextKeywords),
+		rule.IsBuiltin, rule.CreatedAt, rule.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert dlp_rule %s: %w", rule.ID, err)
@@ -330,18 +373,137 @@ func (s *DuckDBStore) UpdateRule(ctx context.Context, rule *DlpPatternRule) erro
 	rule.Direction = dir
 	updateQuery := `
 	UPDATE dlp_rules
-	SET name = ?, description = ?, category = ?, regex = ?, default_action = ?, direction = ?, cwe = ?, severity = ?, updated_at = ?
+	SET name = ?, description = ?, category = ?, regex = ?, default_action = ?, direction = ?, cwe = ?, severity = ?, validator = ?, context_keywords_json = ?, updated_at = ?
 	WHERE id = ?
 	`
 	_, err = s.db.ExecContext(ctx, updateQuery,
 		rule.Name, rule.Description, rule.Category, rule.Regex,
-		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity, rule.UpdatedAt, rule.ID,
+		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity,
+		rule.Validator, marshalContextKeywords(rule.ContextKeywords),
+		rule.UpdatedAt, rule.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update dlp_rule %s: %w", rule.ID, err)
 	}
 
 	return nil
+}
+
+// UpdateBuiltinRule updates a system-owned built-in rule during idempotent startup sync.
+// It refuses to mutate non-builtin operator rules.
+func (s *DuckDBStore) UpdateBuiltinRule(ctx context.Context, rule *DlpPatternRule) error {
+	if err := ValidateRule(rule); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return errors.New("database connection is nil")
+	}
+
+	var isBuiltin bool
+	err := s.db.QueryRowContext(ctx, "SELECT is_builtin FROM dlp_rules WHERE id = ?", rule.ID).Scan(&isBuiltin)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrRuleNotFound
+		}
+		return fmt.Errorf("check builtin rule %s: %w", rule.ID, err)
+	}
+	if !isBuiltin {
+		return fmt.Errorf("%w: rule %s is not builtin", ErrImmutableBuiltin, rule.ID)
+	}
+
+	rule.UpdatedAt = time.Now()
+	if rule.Severity == "" {
+		rule.Severity = "MEDIUM"
+	}
+	dir, _ := dlp.NormalizeDirection(string(rule.Direction))
+	rule.Direction = dir
+
+	updateQuery := `
+	UPDATE dlp_rules
+	SET name = ?, description = ?, category = ?, regex = ?, default_action = ?, direction = ?, cwe = ?, severity = ?, validator = ?, context_keywords_json = ?, updated_at = ?
+	WHERE id = ? AND is_builtin = TRUE
+	`
+	if _, err := s.db.ExecContext(ctx, updateQuery,
+		rule.Name, rule.Description, rule.Category, rule.Regex,
+		string(rule.DefaultAction), string(rule.Direction), rule.CWE, rule.Severity,
+		rule.Validator, marshalContextKeywords(rule.ContextKeywords),
+		rule.UpdatedAt, rule.ID,
+	); err != nil {
+		return fmt.Errorf("update builtin dlp_rule %s: %w", rule.ID, err)
+	}
+	return nil
+}
+
+// SyncBuiltinPackRules reconciles rule membership for a built-in Policy Pack during startup sync.
+// It returns true when membership changed.
+func (s *DuckDBStore) SyncBuiltinPackRules(ctx context.Context, packID string, ruleIDs []string) (bool, error) {
+	if err := ValidateIdentifier(packID); err != nil {
+		return false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return false, errors.New("database connection is nil")
+	}
+
+	var isBuiltin bool
+	err := s.db.QueryRowContext(ctx, "SELECT is_builtin FROM dlp_packs WHERE id = ?", packID).Scan(&isBuiltin)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrPackNotFound
+		}
+		return false, fmt.Errorf("check builtin pack %s: %w", packID, err)
+	}
+	if !isBuiltin {
+		return false, fmt.Errorf("%w: pack %s is not builtin", ErrImmutableBuiltin, packID)
+	}
+
+	existingIDs, err := s.queryPackRuleIDs(ctx, packID)
+	if err != nil {
+		return false, err
+	}
+	existingSet := make(map[string]struct{}, len(existingIDs))
+	for _, id := range existingIDs {
+		existingSet[id] = struct{}{}
+	}
+	desiredSet := make(map[string]struct{}, len(ruleIDs))
+	for _, id := range ruleIDs {
+		desiredSet[id] = struct{}{}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin builtin pack sync tx %s: %w", packID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	changed := false
+	for _, id := range ruleIDs {
+		if _, ok := existingSet[id]; !ok {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO dlp_pack_rules (pack_id, rule_id) VALUES (?, ?)", packID, id); err != nil {
+				return false, fmt.Errorf("add rule %s to builtin pack %s: %w", id, packID, err)
+			}
+			changed = true
+		}
+	}
+	for _, id := range existingIDs {
+		if _, ok := desiredSet[id]; !ok {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM dlp_pack_rules WHERE pack_id = ? AND rule_id = ?", packID, id); err != nil {
+				return false, fmt.Errorf("remove rule %s from builtin pack %s: %w", id, packID, err)
+			}
+			changed = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit builtin pack sync tx %s: %w", packID, err)
+	}
+	return changed, nil
 }
 
 // DeleteRule removes a non-builtin rule and cleans up its pack associations.
@@ -465,7 +627,7 @@ func (s *DuckDBStore) GetPack(ctx context.Context, id string) (*PolicyPack, erro
 	// Populate full rule objects
 	if len(ruleIDs) > 0 {
 		rulesQuery := `
-		SELECT r.id, r.name, r.description, r.category, r.regex, r.default_action, r.direction, r.cwe, r.severity, r.is_builtin, r.created_at, r.updated_at
+		SELECT r.id, r.name, r.description, r.category, r.regex, r.default_action, r.direction, r.cwe, r.severity, r.validator, r.context_keywords_json, r.is_builtin, r.created_at, r.updated_at
 		FROM dlp_rules r
 		JOIN dlp_pack_rules pr ON r.id = pr.rule_id
 		WHERE pr.pack_id = ?
@@ -481,9 +643,9 @@ func (s *DuckDBStore) GetPack(ctx context.Context, id string) (*PolicyPack, erro
 		for rows.Next() {
 			var r DlpPatternRule
 			var act string
-			var rDir, rDesc, rCWE, rSev sql.NullString
+			var rDir, rDesc, rCWE, rSev, rVal, rKwJSON sql.NullString
 			if err := rows.Scan(
-				&r.ID, &r.Name, &rDesc, &r.Category, &r.Regex, &act, &rDir, &rCWE, &rSev, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
+				&r.ID, &r.Name, &rDesc, &r.Category, &r.Regex, &act, &rDir, &rCWE, &rSev, &rVal, &rKwJSON, &r.IsBuiltin, &r.CreatedAt, &r.UpdatedAt,
 			); err != nil {
 				return nil, fmt.Errorf("scan pack rule: %w", err)
 			}
@@ -497,6 +659,10 @@ func (s *DuckDBStore) GetPack(ctx context.Context, id string) (*PolicyPack, erro
 			if rSev.Valid {
 				r.Severity = rSev.String
 			}
+			if rVal.Valid {
+				r.Validator = rVal.String
+			}
+			r.ContextKeywords = scanContextKeywords(r.ID, rKwJSON)
 			r.DefaultAction = Action(act)
 			rules = append(rules, r)
 		}

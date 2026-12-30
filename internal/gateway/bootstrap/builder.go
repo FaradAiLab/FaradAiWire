@@ -354,8 +354,27 @@ func Build(cfg *config.Config, provider config.Provider, cb ...Callbacks) (*Depe
 		if err := ps.Migrate(ctx); err != nil {
 			slog.Warn("Failed to migrate policy tables in DuckDB", slog.String("error", err.Error()))
 		}
-		if err := policy.Seed(ctx, ps); err != nil {
-			slog.Warn("Failed to seed canonical policy packs into DuckDB", slog.String("error", err.Error()))
+		changedPacks, syncErr := policy.SyncBuiltinRules(ctx, ps)
+		if syncErr != nil {
+			slog.Warn("Failed to seed/sync canonical policy packs into DuckDB", slog.String("error", syncErr.Error()))
+		} else if len(changedPacks) > 0 {
+			bootCompiler := policy.NewCompiler(ps, policy.WithAgentsDir(cfg.GetAgentsDir()))
+			propagatedAgents := 0
+			for _, packID := range changedPacks {
+				agents, propErr := bootCompiler.PropagatePackUpdate(ctx, packID)
+				if propErr != nil {
+					slog.Warn("Failed to propagate synced built-in policy pack to profiles",
+						slog.String("pack_id", packID),
+						slog.String("error", propErr.Error()),
+					)
+					continue
+				}
+				propagatedAgents += len(agents)
+			}
+			slog.Info("Synchronized built-in DLP policy packs",
+				slog.Any("packs", changedPacks),
+				slog.Int("propagated_agents", propagatedAgents),
+			)
 		}
 
 		ss := schema.NewDuckDBSchemaStore(dbMgr.DB())

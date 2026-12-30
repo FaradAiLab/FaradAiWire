@@ -14,6 +14,7 @@ import {
   GuardProcessStatus,
   GuardInstallProgress,
   GuardThreatAction,
+  DlpValidatorMeta,
   DlpRule,
   PolicyPack,
   AgentDlpConfig,
@@ -593,7 +594,9 @@ export const api = {
     ),
   getGuardStatus: (signal?: AbortSignal) => request<GuardProcessStatus>('/admin/guards/status', { signal }),
  
-  // DLP Catalog Rules
+  // DLP Catalog Rules & Validators
+  getDlpValidators: (signal?: AbortSignal) =>
+    request<{ validators: DlpValidatorMeta[] }>('/admin/dlp/validators', { signal }),
   getDlpRules: (category?: string, signal?: AbortSignal) =>
     request<{ rules: DlpRule[] }>(
       category ? `/admin/dlp/rules?category=${encodeURIComponent(category)}` : '/admin/dlp/rules',

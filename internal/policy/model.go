@@ -29,6 +29,10 @@ var (
 	ErrInvalidAction = errors.New("invalid dlp action: must be 'mask', 'block', 'hitl', or 'audit'")
 	// ErrInvalidDirection is returned when an unknown direction is supplied.
 	ErrInvalidDirection = errors.New("invalid dlp direction: must be 'request', 'response', or 'both'")
+	// ErrInvalidValidator is returned when an unknown Rule Validator ID is supplied.
+	ErrInvalidValidator = errors.New("invalid dlp validator")
+	// ErrInvalidContextKeywords is returned when context keywords exceed bounds.
+	ErrInvalidContextKeywords = errors.New("invalid dlp context_keywords")
 	// ErrImmutableBuiltin is returned when attempting to delete or overwrite a builtin item.
 	ErrImmutableBuiltin = errors.New("cannot delete or modify immutable builtin policy rule or pack")
 	// ErrInvalidIdentifier is returned when an identifier contains illegal characters.
@@ -105,18 +109,20 @@ func IsValidAction(a Action) bool {
 // DlpPatternRule defines an individual regex-based data loss prevention pattern.
 // Struct fields are ordered by alignment to minimize padding overhead.
 type DlpPatternRule struct {
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`
-	Description   string    `json:"description"`
-	Category      string    `json:"category"`
-	Regex         string    `json:"regex"`
-	DefaultAction Action    `json:"default_action"`
-	Direction     Direction `json:"direction,omitempty"`
-	CWE           string    `json:"cwe,omitempty"`
-	Severity      string    `json:"severity,omitempty"`
-	IsBuiltin     bool      `json:"is_builtin"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Description     string    `json:"description"`
+	Category        string    `json:"category"`
+	Regex           string    `json:"regex"`
+	DefaultAction   Action    `json:"default_action"`
+	Direction       Direction `json:"direction,omitempty"`
+	Validator       string    `json:"validator,omitempty"`
+	ContextKeywords []string  `json:"context_keywords,omitempty"`
+	CWE             string    `json:"cwe,omitempty"`
+	Severity        string    `json:"severity,omitempty"`
+	IsBuiltin       bool      `json:"is_builtin"`
 }
 
 // PolicyPack groups a collection of rules for regional compliance or technical domains.
@@ -141,10 +147,53 @@ type RuleOverride struct {
 
 // CustomPattern allows specifying agent-scoped regex rules without modifying global packs.
 type CustomPattern struct {
-	Name      string    `json:"name"`
-	Regex     string    `json:"regex"`
-	Action    Action    `json:"action"`
-	Direction Direction `json:"direction,omitempty"`
+	Name            string    `json:"name"`
+	Regex           string    `json:"regex"`
+	Action          Action    `json:"action"`
+	Direction       Direction `json:"direction,omitempty"`
+	Validator       string    `json:"validator,omitempty"`
+	ContextKeywords []string  `json:"context_keywords,omitempty"`
+}
+
+const (
+	maxContextKeywords    = 32
+	maxContextKeywordSize = 64
+)
+
+func normalizeAndValidateValidatorAndKeywords(validator string, keywords []string) (string, []string, error) {
+	normVal := strings.ToLower(strings.TrimSpace(validator))
+	if normVal != "" {
+		if _, _, ok := dlp.LookupValidator(normVal); !ok {
+			return "", nil, fmt.Errorf("%w: %q", ErrInvalidValidator, validator)
+		}
+	}
+	if len(keywords) == 0 {
+		return normVal, nil, nil
+	}
+	if len(keywords) > maxContextKeywords {
+		return "", nil, fmt.Errorf("%w: exceeds maximum of %d keywords", ErrInvalidContextKeywords, maxContextKeywords)
+	}
+	out := make([]string, 0, len(keywords))
+	seen := make(map[string]struct{}, len(keywords))
+	for _, kw := range keywords {
+		trimmed := strings.TrimSpace(kw)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) > maxContextKeywordSize {
+			return "", nil, fmt.Errorf("%w: keyword %q exceeds maximum length of %d bytes", ErrInvalidContextKeywords, trimmed, maxContextKeywordSize)
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return normVal, nil, nil
+	}
+	return normVal, out, nil
 }
 
 // ToolExemption defines directional bypass controls for an MCP tool.
@@ -216,6 +265,12 @@ func ValidateRule(rule *DlpPatternRule) error {
 	if _, err := regexp.Compile(rule.Regex); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRegex, err)
 	}
+	normVal, normKws, err := normalizeAndValidateValidatorAndKeywords(rule.Validator, rule.ContextKeywords)
+	if err != nil {
+		return err
+	}
+	rule.Validator = normVal
+	rule.ContextKeywords = normKws
 	return nil
 }
 
@@ -259,7 +314,8 @@ func ValidateAgentPolicyConfig(cfg *AgentPolicyConfig) error {
 			return fmt.Errorf("invalid override action '%s': %w", o.Action, ErrInvalidAction)
 		}
 	}
-	for _, cp := range cfg.CustomPatterns {
+	for i := range cfg.CustomPatterns {
+		cp := &cfg.CustomPatterns[i]
 		if strings.TrimSpace(cp.Name) == "" {
 			return errors.New("custom pattern name cannot be empty")
 		}
@@ -272,6 +328,12 @@ func ValidateAgentPolicyConfig(cfg *AgentPolicyConfig) error {
 		if _, err := regexp.Compile(cp.Regex); err != nil {
 			return fmt.Errorf("invalid custom pattern regex: %w", err)
 		}
+		normVal, normKws, err := normalizeAndValidateValidatorAndKeywords(cp.Validator, cp.ContextKeywords)
+		if err != nil {
+			return fmt.Errorf("invalid custom pattern %q: %w", cp.Name, err)
+		}
+		cp.Validator = normVal
+		cp.ContextKeywords = normKws
 	}
 	for toolName := range cfg.ToolExemptions {
 		if strings.TrimSpace(toolName) == "" {
@@ -292,6 +354,7 @@ type Store interface {
 	GetRule(ctx context.Context, id string) (*DlpPatternRule, error)
 	CreateRule(ctx context.Context, rule *DlpPatternRule) error
 	UpdateRule(ctx context.Context, rule *DlpPatternRule) error
+	UpdateBuiltinRule(ctx context.Context, rule *DlpPatternRule) error
 	DeleteRule(ctx context.Context, id string) error
 
 	// Packs
@@ -299,6 +362,7 @@ type Store interface {
 	GetPack(ctx context.Context, id string) (*PolicyPack, error)
 	CreatePack(ctx context.Context, pack *PolicyPack) error
 	UpdatePack(ctx context.Context, pack *PolicyPack) error
+	SyncBuiltinPackRules(ctx context.Context, packID string, ruleIDs []string) (bool, error)
 	DeletePack(ctx context.Context, id string) error
 
 	// Agent Policy Configurations

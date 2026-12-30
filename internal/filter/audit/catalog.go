@@ -293,6 +293,66 @@ func buildAuditRuleCatalog() ([]AuditRule, error) {
 			reason:   "Hardcoded Google Cloud API key detected",
 			scope:    ScopeAll,
 		},
+		{
+			ruleID:   "rule:token-anthropic",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded Anthropic API key detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-github-extended",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded GitHub OAuth/app/action/refresh token detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-huggingface",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded Hugging Face access token detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-gitlab",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded GitLab personal access token detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-npm",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded npm access token detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-pypi",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded PyPI upload token detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-stripe-extended",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded Stripe restricted or webhook secret key detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-slack-webhook",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded Slack incoming webhook URL detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-sendgrid",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded SendGrid API key detected",
+			scope:    ScopeAll,
+		},
+		{
+			ruleID:   "rule:token-vault",
+			category: CategoryCredentialHarvesting,
+			reason:   "Hardcoded HashiCorp Vault service token detected",
+			scope:    ScopeAll,
+		},
 
 		// pack:db-sanitization (credential URI subset only)
 		{

@@ -438,6 +438,8 @@ export interface HITLApprovalRequest {
   risk_score: number
   threat_domain: string
   cwe: string
+  matched_rules?: string[]
+  matched_cwes?: string[]
   decision_engine: string
   created_at: string
   expires_at: string
@@ -511,6 +513,14 @@ export interface GuardInstallProgress {
 // DLP & Policy Governance Types
 export type DlpAction = 'mask' | 'block' | 'audit' | 'hitl'
 export type RuleDirection = 'request' | 'response' | 'both'
+export type DlpValidatorCategory = 'core' | 'regional_pii'
+
+export interface DlpValidatorMeta {
+  id: string
+  label: string
+  category: DlpValidatorCategory
+  description: string
+}
 
 export interface DlpRule {
   id: string
@@ -522,6 +532,8 @@ export interface DlpRule {
   direction?: RuleDirection
   cwe?: string
   severity?: string
+  validator?: string
+  context_keywords?: string[]
   is_builtin: boolean
   created_at?: string
   updated_at?: string
@@ -550,6 +562,8 @@ export interface CustomPattern {
   regex: string
   action: DlpAction
   direction?: RuleDirection
+  validator?: string
+  context_keywords?: string[]
 }
 
 export interface ToolExemption {
@@ -577,6 +591,8 @@ export interface EffectiveRule {
   resolved_action: DlpAction
   effective_action: DlpAction
   direction?: RuleDirection
+  validator?: string
+  context_keywords?: string[]
   is_bypassed: boolean
   is_overridden: boolean
   source_pack_ids: string[]
@@ -618,6 +634,7 @@ export interface PolicySimulateMatch {
   direction?: RuleDirection
   severity?: string
   cwe?: string
+  validator?: string
   match_text: string
   index: number
   end: number

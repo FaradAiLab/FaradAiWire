@@ -660,11 +660,14 @@ type DLPConfig struct {
 
 // DLPPattern defines a single regex rule for sensitive data.
 type DLPPattern struct {
-	Name        string `yaml:"name" json:"name"`
-	Regex       string `yaml:"regex" json:"regex"`
-	Action      string `yaml:"action" json:"action"`                           // "mask", "block", "hitl", or "audit"
-	Direction   string `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
-	Placeholder string `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
+	Name            string   `yaml:"name" json:"name"`
+	Regex           string   `yaml:"regex" json:"regex"`
+	Action          string   `yaml:"action" json:"action"`                           // "mask", "block", "hitl", or "audit"
+	Direction       string   `yaml:"direction,omitempty" json:"direction,omitempty"` // "request", "response", or "both"
+	Placeholder     string   `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
+	RuleID          string   `yaml:"rule_id,omitempty" json:"rule_id,omitempty"`
+	Validator       string   `yaml:"validator,omitempty" json:"validator,omitempty"`
+	ContextKeywords []string `yaml:"context_keywords,omitempty" json:"context_keywords,omitempty"`
 }
 
 // DiscoveryConfig configures AI Guard inference provider auto-detection and custom endpoints.

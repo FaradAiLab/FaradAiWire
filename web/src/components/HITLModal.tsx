@@ -138,6 +138,8 @@ export const HITLModal: React.FC<HITLModalProps> = ({ enabled = true, onSecurity
                 risk_score: data.risk_score || 0,
                 threat_domain: data.threat_domain || 'SEMANTIC_RISK',
                 cwe: data.cwe || 'CWE-UNKNOWN',
+                matched_rules: Array.isArray(data.matched_rules) ? data.matched_rules : undefined,
+                matched_cwes: Array.isArray(data.matched_cwes) ? data.matched_cwes : undefined,
                 decision_engine: data.decision_engine || 'Semantic Security Guard',
                 created_at: data.created_at,
                 expires_at: data.expires_at,
@@ -303,6 +305,47 @@ export const HITLModal: React.FC<HITLModalProps> = ({ enabled = true, onSecurity
             </span>
           </div>
         </div>
+
+        {/* Consolidated Multi-Rule & CWE Escalation Chips */}
+        {((activeRequest.matched_rules && activeRequest.matched_rules.length > 0) ||
+          (activeRequest.matched_cwes && activeRequest.matched_cwes.length > 1)) && (
+          <div className="bg-canvas border border-subtle rounded-xl p-3 space-y-2 text-xs font-mono">
+            {activeRequest.matched_rules && activeRequest.matched_rules.length > 0 && (
+              <div className="flex items-start gap-2 flex-wrap">
+                <span className="text-[10px] uppercase tracking-wider text-muted pt-0.5 shrink-0">
+                  Matched Rules ({activeRequest.matched_rules.length}):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {activeRequest.matched_rules.map((ruleId) => (
+                    <span
+                      key={ruleId}
+                      className="px-2 py-0.5 rounded-md text-[11px] bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-700/50 font-semibold"
+                    >
+                      {ruleId}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {activeRequest.matched_cwes && activeRequest.matched_cwes.length > 1 && (
+              <div className="flex items-start gap-2 flex-wrap">
+                <span className="text-[10px] uppercase tracking-wider text-muted pt-0.5 shrink-0">
+                  Matched CWEs:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {activeRequest.matched_cwes.map((cwe) => (
+                    <span
+                      key={cwe}
+                      className="px-2 py-0.5 rounded-md text-[11px] bg-purple-50 dark:bg-purple-950/50 text-purple-800 dark:text-purple-200 border border-purple-200 dark:border-purple-700/50 font-semibold"
+                    >
+                      {cwe}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Target Tool and Arguments */}
         <div className="space-y-2">

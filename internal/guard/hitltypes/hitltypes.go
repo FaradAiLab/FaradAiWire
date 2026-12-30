@@ -99,6 +99,8 @@ type HITLRequest struct {
 	RiskScore       float64                `json:"risk_score"`
 	ThreatDomain    string                 `json:"threat_domain"`
 	CWE             string                 `json:"cwe"`
+	MatchedRules    []string               `json:"matched_rules,omitempty"`
+	MatchedCWEs     []string               `json:"matched_cwes,omitempty"`
 	DecisionEngine  string                 `json:"decision_engine"`
 	CreatedAt       time.Time              `json:"created_at"`
 	ExpiresAt       time.Time              `json:"expires_at"`

@@ -1,14 +1,17 @@
-import React, { useState, useEffect } from 'react'
-import { DlpRule, DlpAction, RuleDirection } from '../../types'
+import React, { useState, useEffect, useMemo } from 'react'
+import { DlpRule, DlpAction, RuleDirection, DlpValidatorMeta } from '../../types'
+import { api } from '../../api'
 import { Modal } from '../ui/Modal'
 import { Input } from '../ui/Input'
 import { Button } from '../ui/Button'
+import { ValidatorSelect } from './ValidatorSelect'
 import { FileCode, AlertCircle } from 'lucide-react'
 
 export interface RuleEditorModalProps {
   isOpen: boolean
   onClose: () => void
   ruleToEdit?: DlpRule | null
+  validators?: DlpValidatorMeta[]
   onSave: (rule: Partial<DlpRule>) => Promise<void>
 }
 
@@ -16,6 +19,7 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
   isOpen,
   onClose,
   ruleToEdit,
+  validators: validatorsProp,
   onSave,
 }) => {
   const [id, setId] = useState('')
@@ -24,10 +28,34 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
   const [regex, setRegex] = useState('')
   const [defaultAction, setDefaultAction] = useState<DlpAction>('mask')
   const [direction, setDirection] = useState<RuleDirection>('both')
+  const [validator, setValidator] = useState('')
+  const [contextKeywordsText, setContextKeywordsText] = useState('')
+  const [fetchedValidators, setFetchedValidators] = useState<DlpValidatorMeta[]>([])
   const [description, setDescription] = useState('')
   const [regexError, setRegexError] = useState<string | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+
+  const validators = useMemo(
+    () => (validatorsProp && validatorsProp.length > 0 ? validatorsProp : fetchedValidators),
+    [validatorsProp, fetchedValidators]
+  )
+
+  useEffect(() => {
+    if (!isOpen || (validatorsProp && validatorsProp.length > 0)) return
+    const controller = new AbortController()
+    api
+      .getDlpValidators(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setFetchedValidators(res.validators || [])
+        }
+      })
+      .catch(() => {
+        // Non-blocking fallback when validator catalog endpoint is unavailable
+      })
+    return () => controller.abort()
+  }, [isOpen, validatorsProp])
 
   useEffect(() => {
     if (ruleToEdit) {
@@ -37,6 +65,8 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
       setRegex(ruleToEdit.regex)
       setDefaultAction(ruleToEdit.default_action)
       setDirection(ruleToEdit.direction || 'both')
+      setValidator(ruleToEdit.validator || '')
+      setContextKeywordsText((ruleToEdit.context_keywords || []).join(', '))
       setDescription(ruleToEdit.description || '')
     } else {
       setId('')
@@ -45,6 +75,8 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
       setRegex('')
       setDefaultAction('mask')
       setDirection('both')
+      setValidator('')
+      setContextKeywordsText('')
       setDescription('')
     }
     setRegexError(null)
@@ -75,6 +107,14 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
     try {
       setIsSubmitting(true)
       setSubmitError(null)
+      const contextKeywords = Array.from(
+        new Set(
+          contextKeywordsText
+            .split(',')
+            .map((kw) => kw.trim())
+            .filter(Boolean)
+        )
+      )
       await onSave({
         id: id.trim(),
         name: name.trim(),
@@ -82,6 +122,8 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
         regex: regex.trim(),
         default_action: defaultAction,
         direction,
+        validator: validator.trim(),
+        context_keywords: contextKeywords,
         description: description.trim(),
       })
       onClose()
@@ -198,6 +240,30 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
               Supports standard Go and ECMAScript regex syntax.
             </p>
           )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="rule-validator" className="block text-xs font-semibold text-primary mb-1 font-mono">
+              Deterministic Validator
+            </label>
+            <ValidatorSelect
+              id="rule-validator"
+              value={validator}
+              onChange={setValidator}
+              validators={validators}
+              showDescription
+            />
+          </div>
+
+          <Input
+            label="Context Keywords (±50 char)"
+            placeholder="e.g. vkn, vergi, tax, tin"
+            value={contextKeywordsText}
+            onChange={(e) => setContextKeywordsText(e.target.value)}
+            isMono
+            helperText="Comma-separated. At least one must appear near the match."
+          />
         </div>
 
         <div>

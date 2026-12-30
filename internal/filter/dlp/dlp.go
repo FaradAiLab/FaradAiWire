@@ -14,6 +14,7 @@ import (
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/types"
 	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 	"github.com/FaradAiLab/FaradAiWire/internal/settings"
 	"github.com/FaradAiLab/FaradAiWire/pkg/filter"
 	"github.com/FaradAiLab/FaradAiWire/pkg/mcp"
@@ -180,7 +181,26 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 		return req, nil
 	}
 
-	result := SanitizeForDirection(string(req.Params), rules.Patterns, DirectionRequest)
+	result, hybErr := SanitizeJSONHybrid(string(req.Params), rules.Patterns, DirectionRequest)
+	if errors.Is(hybErr, ErrDuplicateJSONKey) {
+		types.SetBlockedRule(ctx, "dlp:duplicate_json_key")
+		metrics.Default().IncDLPDuplicateJSONKey("request")
+		slog.WarnContext(ctx, "DLP rejected duplicate JSON object key",
+			slog.String("phase", "request"),
+			slog.String("tool_name", toolName),
+			slog.String("agent", types.GetAgentName(ctx)),
+		)
+		return nil, mcp.NewError(mcp.ErrInvalidParams, "Invalid JSON payload: duplicate object key rejected", nil)
+	}
+	if errors.Is(hybErr, ErrJSONDepthExceeded) {
+		types.SetBlockedRule(ctx, "dlp:json_depth_exceeded")
+		slog.WarnContext(ctx, "DLP rejected overly nested JSON payload",
+			slog.String("phase", "request"),
+			slog.String("tool_name", toolName),
+			slog.String("agent", types.GetAgentName(ctx)),
+		)
+		return nil, mcp.NewError(mcp.ErrInvalidParams, "Invalid JSON payload: nesting depth exceeded", nil)
+	}
 	if result.Blocked {
 		types.SetBlockedRule(ctx, result.BlockingRule)
 		return nil, mcp.NewError(
@@ -206,7 +226,7 @@ func (d *DLPFilter) FilterRequest(ctx context.Context, req *mcp.Request) (*mcp.R
 			return nil, mcpErr
 		}
 		// Apply remaining audit and mask rules now that human approval has been granted.
-		result = applyAuditAndMaskForDirection(string(req.Params), nil, rules.Patterns, DirectionRequest)
+		result = applyAuditAndMaskJSONHybrid(string(req.Params), rules.Patterns, DirectionRequest)
 	}
 
 	if result.Audited {
@@ -276,7 +296,26 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 		}
 	}
 
-	result := SanitizeForDirection(rawResult, rules.Patterns, DirectionResponse)
+	result, hybErr := SanitizeJSONHybrid(rawResult, rules.Patterns, DirectionResponse)
+	if errors.Is(hybErr, ErrDuplicateJSONKey) {
+		types.SetBlockedRule(ctx, "dlp:duplicate_json_key")
+		metrics.Default().IncDLPDuplicateJSONKey("response")
+		slog.WarnContext(ctx, "DLP rejected duplicate JSON object key",
+			slog.String("phase", "response"),
+			slog.String("tool_name", toolName),
+			slog.String("agent", types.GetAgentName(ctx)),
+		)
+		return nil, mcp.NewError(mcp.ErrInvalidParams, "Invalid JSON response payload: duplicate object key rejected", nil)
+	}
+	if errors.Is(hybErr, ErrJSONDepthExceeded) {
+		types.SetBlockedRule(ctx, "dlp:json_depth_exceeded")
+		slog.WarnContext(ctx, "DLP rejected overly nested JSON payload",
+			slog.String("phase", "response"),
+			slog.String("tool_name", toolName),
+			slog.String("agent", types.GetAgentName(ctx)),
+		)
+		return nil, mcp.NewError(mcp.ErrInvalidParams, "Invalid JSON response payload: nesting depth exceeded", nil)
+	}
 	if result.Blocked {
 		types.SetBlockedRule(ctx, result.BlockingRule)
 		return nil, mcp.NewError(
@@ -305,7 +344,7 @@ func (d *DLPFilter) FilterResponse(ctx context.Context, resp *mcp.Response) (*mc
 			return nil, mcpErr
 		}
 		// Apply remaining audit and mask rules now that human approval has been granted.
-		result = applyAuditAndMaskForDirection(rawResult, nil, rules.Patterns, DirectionResponse)
+		result = applyAuditAndMaskJSONHybrid(rawResult, rules.Patterns, DirectionResponse)
 	}
 
 	if result.Audited {
@@ -347,8 +386,26 @@ func (d *DLPFilter) requestHITLApproval(
 	hitlCtx, cancel := context.WithTimeout(ctx, hitlTimeout+hitltypes.OuterDeadlineBuffer)
 	defer cancel()
 
+	matchedRules := res.HITLRules
+	if len(matchedRules) == 0 && res.HITLRule != "" {
+		matchedRules = []string{res.HITLRule}
+	}
+	var matchedCWEs []string
+	cweSeen := make(map[string]struct{})
+	for i := range res.HITLRuleDetails {
+		c := res.HITLRuleDetails[i].CWE
+		if c == "" {
+			continue
+		}
+		if _, dup := cweSeen[c]; !dup {
+			cweSeen[c] = struct{}{}
+			matchedCWEs = append(matchedCWEs, c)
+		}
+	}
 	cwe := "CWE-UNKNOWN"
-	if res.HITLRuleDetail != nil && res.HITLRuleDetail.CWE != "" {
+	if len(matchedCWEs) > 0 {
+		cwe = matchedCWEs[0]
+	} else if res.HITLRuleDetail != nil && res.HITLRuleDetail.CWE != "" {
 		cwe = res.HITLRuleDetail.CWE
 	} else if res.HITLRule != "" {
 		cwe = res.HITLRule
@@ -370,6 +427,8 @@ func (d *DLPFilter) requestHITLApproval(
 		RiskScore:      1.0,
 		ThreatDomain:   "DLP_POLICY",
 		CWE:            cwe,
+		MatchedRules:   matchedRules,
+		MatchedCWEs:    matchedCWEs,
 		DecisionEngine: "DLP_HITL_GATE",
 	}
 	approved, err := dispatcher.RequestApproval(hitlCtx, hitlReq)
@@ -448,13 +507,20 @@ func compileBaselinePatterns(patterns []config.DLPPattern) ([]CompiledPattern, e
 				slog.String("direction", p.Direction),
 			)
 		}
-		compiled = append(compiled, CompiledPattern{
-			Name:        p.Name,
-			Regex:       re,
-			Action:      act,
-			Direction:   dir,
-			Placeholder: p.Placeholder,
-		})
+		validatorName, validatorFn := resolveCompiledValidator(p.Name, p.Validator)
+		cp := CompiledPattern{
+			RuleID:          p.RuleID,
+			Name:            p.Name,
+			Regex:           re,
+			Action:          act,
+			Direction:       dir,
+			Placeholder:     p.Placeholder,
+			Validator:       validatorName,
+			ValidatorFn:     validatorFn,
+			ContextKeywords: p.ContextKeywords,
+		}
+		cp.Prepare()
+		compiled = append(compiled, cp)
 	}
 	return compiled, nil
 }
@@ -504,7 +570,7 @@ func extractToolName(ctx context.Context, params json.RawMessage) string {
 
 // Canonical baseline DLP regex patterns shared across runtime defaults and presets.
 const (
-	PrivateKeysRegex           = `-----BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY-----`
+	PrivateKeysRegex           = `-----BEGIN (?:(?:RSA|EC|OPENSSH|DSA|PGP|ENCRYPTED) )?PRIVATE KEY-----`
 	SensitiveFilesRegex        = `(?i)(?:(?P<prefix>^|[^A-Za-z0-9_])\.env(?:rc|[._-][A-Za-z0-9._-]+|[0-9]+)?\b|\.aws/credentials|id_rsa|id_ed25519|/etc/shadow|/etc/passwd)`
 	SensitiveFileContentsRegex = `(?m)(?:(?:^|[\n\r"']|\\[nr])root:(?:[^:\s]*:0:0:|\$[0-9a-z]+\$[^\s:"']+)|(?i)(?:^|[\n\r"']|\\[nr])(?:DATABASE_URL|JWT_SECRET|POSTGRES_PASSWORD|MYSQL_ROOT_PASSWORD|REDIS_PASSWORD|STRIPE_SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*(?:\\?["'])?[^\s"'\\]{8,})`
 	AWSCredentialsRegex        = `(?i)(?P<prefix>["']?(?:aws_secret_access_key|aws_access_key_id)["']?\s*[:=]?\s*["']?)[A-Za-z0-9/+=]{16,}`

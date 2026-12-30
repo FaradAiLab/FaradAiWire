@@ -825,6 +825,12 @@ paths:
                         risk_score: { type: number }
                         threat_domain: { type: string }
                         cwe: { type: string }
+                        matched_rules:
+                          type: array
+                          items: { type: string }
+                        matched_cwes:
+                          type: array
+                          items: { type: string }
                         decision_engine: { type: string }
                         created_at: { type: string, format: date-time }
                         expires_at: { type: string, format: date-time }
@@ -888,6 +894,27 @@ paths:
   # ============================================================================
   # Policy Packs & DLP Governance Endpoints (Port 19415)
   # ============================================================================
+  /admin/dlp/validators:
+    get:
+      summary: List Deterministic DLP Rule Validators
+      description: Returns the read-only catalog of registered pure-Go Rule Validators (core and regional_pii).
+      security:
+        - BearerAuth: []
+        - SessionCookieAuth: []
+      responses:
+        '200':
+          description: List of registered Rule Validators
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [validators]
+                properties:
+                  validators:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DlpValidatorMeta'
+
   /admin/dlp/rules:
     get:
       summary: List DLP Pattern Rules
@@ -900,10 +927,16 @@ paths:
           description: List of DLP rules
     post:
       summary: Create Custom DLP Rule
-      description: Creates a new regular expression pattern rule.
+      description: Creates a new regular expression pattern rule with optional deterministic validator and context keywords.
       security:
         - BearerAuth: []
         - SessionCookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DlpPatternRuleInput'
       responses:
         '201':
           description: Rule created successfully
@@ -2619,6 +2652,48 @@ components:
           items:
             $ref: '#/components/schemas/ExportWarning'
 
+    DlpValidatorMeta:
+      type: object
+      required: [id, label, category, description]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        category: { type: string, enum: [core, regional_pii] }
+        description: { type: string }
+
+    DlpPatternRuleInput:
+      type: object
+      required: [id, name, category, regex, default_action]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        category: { type: string }
+        regex: { type: string }
+        default_action: { type: string, enum: [mask, block, hitl, audit] }
+        direction: { type: string, enum: [request, response, both] }
+        cwe: { type: string }
+        severity: { type: string }
+        validator: { type: string }
+        context_keywords:
+          type: array
+          maxItems: 32
+          items: { type: string, maxLength: 64 }
+
+    DlpCustomPatternInput:
+      type: object
+      required: [name, regex, action]
+      properties:
+        name: { type: string }
+        regex: { type: string }
+        action: { type: string, enum: [mask, block, hitl, audit] }
+        direction: { type: string, enum: [request, response, both] }
+        validator: { type: string }
+        context_keywords:
+          type: array
+          maxItems: 32
+          items: { type: string, maxLength: 64 }
+
     PolicySimulateRequest:
       type: object
       required: [payload]
@@ -2643,6 +2718,7 @@ components:
         action: { type: string, enum: [mask, block, hitl, audit] }
         severity: { type: string }
         cwe: { type: string }
+        validator: { type: string }
         match_text: { type: string }
         index: { type: integer }
         end: { type: integer }

@@ -144,6 +144,14 @@ func (l skillAuditL2Labels) format() string {
 	return fmt.Sprintf(`status=%q`, l.status)
 }
 
+type dlpValidatorLabels struct {
+	validator string
+}
+
+func (l dlpValidatorLabels) format() string {
+	return fmt.Sprintf(`validator=%q`, l.validator)
+}
+
 type resultLabels struct {
 	result string
 }
@@ -310,28 +318,31 @@ func (m *histMap[K]) snapshot(formatKey func(K) string) []labeledHistogram {
 type Registry struct {
 	startedAt time.Time
 
-	requests       *counterMap[requestLabels]
-	filterDuration *histMap[filterDurLabels]
-	upstreamDur    *histMap[upstreamDurLabels]
-	guardDuration  *histMap[phaseLabels]
-	guardFallback  *counterMap[phaseLabels]
-	guardLoadShed  *counterMap[phaseLabels]
-	httpResponses  *counterMap[httpRespLabels]
-	rateLimitRej   *counterMap[portLabels]
-	authFailures   *counterMap[authFailLabels]
-	hitlDecisions   *counterMap[hitlDecisionLabels]
-	elicitationReq  *counterMap[outcomeLabels]
-	revisionOps     *counterMap[revisionOpLabels]
-	promotionGate   *histMap[promotionGateLabels]
-	contractL2Cache *counterMap[resultLabels]
-	schemaDriftBlk  *counterMap[scopeLabels]
-	cutoverDuration *histMap[outcomeLabels]
+	requests          *counterMap[requestLabels]
+	filterDuration    *histMap[filterDurLabels]
+	upstreamDur       *histMap[upstreamDurLabels]
+	guardDuration     *histMap[phaseLabels]
+	guardFallback     *counterMap[phaseLabels]
+	guardLoadShed     *counterMap[phaseLabels]
+	httpResponses     *counterMap[httpRespLabels]
+	rateLimitRej      *counterMap[portLabels]
+	authFailures      *counterMap[authFailLabels]
+	hitlDecisions     *counterMap[hitlDecisionLabels]
+	elicitationReq    *counterMap[outcomeLabels]
+	revisionOps       *counterMap[revisionOpLabels]
+	promotionGate     *histMap[promotionGateLabels]
+	contractL2Cache   *counterMap[resultLabels]
+	schemaDriftBlk    *counterMap[scopeLabels]
+	cutoverDuration   *histMap[outcomeLabels]
 	skillAuditTotal   *counterMap[skillAuditLabels]
 	skillAuditDur     *histMap[skillAuditInputLabels]
 	skillAuditL2Total *counterMap[skillAuditL2Labels]
 	skillAuditL2Dur   *histMap[skillAuditL2Labels]
 	skillAuditBusy    atomic.Uint64
-	wsDropped       atomic.Uint64
+	wsDropped         atomic.Uint64
+	dlpDupJSONKey     *counterMap[phaseLabels]
+	dlpValRejections  *counterMap[dlpValidatorLabels]
+	dlpUnknownValFall atomic.Uint64
 
 	droppedManualMu sync.RWMutex
 	droppedManual   map[string]*atomic.Uint64
@@ -347,29 +358,31 @@ type Registry struct {
 // NewRegistry creates an isolated OpenMetrics Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		startedAt:        time.Now(),
-		requests:         newCounterMap[requestLabels](),
-		filterDuration:   newHistMap[filterDurLabels](defaultDurationBuckets),
-		upstreamDur:      newHistMap[upstreamDurLabels](defaultDurationBuckets),
-		guardDuration:    newHistMap[phaseLabels](defaultDurationBuckets),
-		guardFallback:    newCounterMap[phaseLabels](),
-		guardLoadShed:    newCounterMap[phaseLabels](),
-		httpResponses:    newCounterMap[httpRespLabels](),
-		rateLimitRej:     newCounterMap[portLabels](),
-		authFailures:     newCounterMap[authFailLabels](),
-		hitlDecisions:    newCounterMap[hitlDecisionLabels](),
-		elicitationReq:   newCounterMap[outcomeLabels](),
-		revisionOps:      newCounterMap[revisionOpLabels](),
-		promotionGate:    newHistMap[promotionGateLabels](defaultDurationBuckets),
-		contractL2Cache:  newCounterMap[resultLabels](),
-		schemaDriftBlk:   newCounterMap[scopeLabels](),
-		cutoverDuration:  newHistMap[outcomeLabels](defaultDurationBuckets),
+		startedAt:         time.Now(),
+		requests:          newCounterMap[requestLabels](),
+		filterDuration:    newHistMap[filterDurLabels](defaultDurationBuckets),
+		upstreamDur:       newHistMap[upstreamDurLabels](defaultDurationBuckets),
+		guardDuration:     newHistMap[phaseLabels](defaultDurationBuckets),
+		guardFallback:     newCounterMap[phaseLabels](),
+		guardLoadShed:     newCounterMap[phaseLabels](),
+		httpResponses:     newCounterMap[httpRespLabels](),
+		rateLimitRej:      newCounterMap[portLabels](),
+		authFailures:      newCounterMap[authFailLabels](),
+		hitlDecisions:     newCounterMap[hitlDecisionLabels](),
+		elicitationReq:    newCounterMap[outcomeLabels](),
+		revisionOps:       newCounterMap[revisionOpLabels](),
+		promotionGate:     newHistMap[promotionGateLabels](defaultDurationBuckets),
+		contractL2Cache:   newCounterMap[resultLabels](),
+		schemaDriftBlk:    newCounterMap[scopeLabels](),
+		cutoverDuration:   newHistMap[outcomeLabels](defaultDurationBuckets),
 		skillAuditTotal:   newCounterMap[skillAuditLabels](),
 		skillAuditDur:     newHistMap[skillAuditInputLabels](defaultDurationBuckets),
 		skillAuditL2Total: newCounterMap[skillAuditL2Labels](),
 		skillAuditL2Dur:   newHistMap[skillAuditL2Labels](defaultDurationBuckets),
-		droppedManual:    make(map[string]*atomic.Uint64),
-		droppedProviders: make(map[string]func() uint64),
+		dlpDupJSONKey:     newCounterMap[phaseLabels](),
+		dlpValRejections:  newCounterMap[dlpValidatorLabels](),
+		droppedManual:     make(map[string]*atomic.Uint64),
+		droppedProviders:  make(map[string]func() uint64),
 	}
 }
 
@@ -629,6 +642,47 @@ func (r *Registry) IncSkillAuditBusy() {
 		return
 	}
 	r.skillAuditBusy.Add(1)
+}
+
+// IncDLPDuplicateJSONKey records a fail-closed duplicate JSON object key rejection.
+// PromQL: sum by (phase) (rate(faradaiwire_dlp_duplicate_json_key_total[5m]))
+func (r *Registry) IncDLPDuplicateJSONKey(phase string) {
+	if r == nil {
+		return
+	}
+	p := strings.ToLower(strings.TrimSpace(phase))
+	if p != "request" && p != "response" {
+		p = "other"
+	}
+	r.dlpDupJSONKey.add(phaseLabels{phase: p}, 1)
+}
+
+// IncDLPValidatorRejection records a candidate regex match filtered out by a deterministic Rule Validator.
+// PromQL: sum by (validator) (rate(faradaiwire_dlp_validator_rejections_total[5m]))
+func (r *Registry) IncDLPValidatorRejection(validator string) {
+	if r == nil {
+		return
+	}
+	r.dlpValRejections.add(dlpValidatorLabels{validator: normalizeDLPValidatorLabel(validator)}, 1)
+}
+
+// IncDLPUnknownValidatorFallback records a fail-closed runtime load of an unknown DLP validator ID.
+// PromQL: increase(faradaiwire_dlp_unknown_validator_fallback_total[1h]) > 0
+func (r *Registry) IncDLPUnknownValidatorFallback() {
+	if r == nil {
+		return
+	}
+	r.dlpUnknownValFall.Add(1)
+}
+
+func normalizeDLPValidatorLabel(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "luhn", "iban_mod97", "tr_tckn", "tr_vkn", "qa_qid", "us_ssn", "jwt_structure", "entropy_placeholder",
+		"br_cpf", "in_aadhaar_verhoeff", "uk_nhs_mod11", "de_steuer_id", "es_dni_nie", "it_codice_fiscale", "fr_insee", "au_tfn":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return "other"
+	}
 }
 
 func normalizeSkillAuditInputType(inputType string) string {
@@ -924,6 +978,24 @@ func (r *Registry) RenderPrometheus() string {
 	b.WriteString("# TYPE faradaiwire_skill_audit_busy_total counter\n")
 	b.WriteString("faradaiwire_skill_audit_busy_total ")
 	b.WriteString(strconv.FormatUint(r.skillAuditBusy.Load(), 10))
+	b.WriteByte('\n')
+
+	writeCounterMetric(&b,
+		"faradaiwire_dlp_duplicate_json_key_total",
+		"Total fail-closed DLP rejections caused by duplicate JSON object keys.",
+		r.dlpDupJSONKey.snapshot(phaseLabels.format),
+	)
+
+	writeCounterMetric(&b,
+		"faradaiwire_dlp_validator_rejections_total",
+		"Total candidate regex matches filtered out by deterministic DLP Rule Validators.",
+		r.dlpValRejections.snapshot(dlpValidatorLabels.format),
+	)
+
+	b.WriteString("# HELP faradaiwire_dlp_unknown_validator_fallback_total Total fail-closed fallbacks when loading an unknown DLP validator ID.\n")
+	b.WriteString("# TYPE faradaiwire_dlp_unknown_validator_fallback_total counter\n")
+	b.WriteString("faradaiwire_dlp_unknown_validator_fallback_total ")
+	b.WriteString(strconv.FormatUint(r.dlpUnknownValFall.Load(), 10))
 	b.WriteByte('\n')
 
 	b.WriteString("# HELP faradaiwire_ws_dropped_frames_total Total WebSocket frames dropped due to full client send buffers.\n")

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { PolicyPack, DlpRule } from '../../types'
+import { PolicyPack, DlpRule, DlpValidatorMeta } from '../../types'
 import { api } from '../../api'
 
 export interface PolicyCatalogCounts {
@@ -14,6 +14,7 @@ export interface UsePolicyCatalogOptions {
 export function usePolicyCatalog({ onCountsChange }: UsePolicyCatalogOptions = {}) {
   const [packs, setPacks] = useState<PolicyPack[]>([])
   const [rules, setRules] = useState<DlpRule[]>([])
+  const [validators, setValidators] = useState<DlpValidatorMeta[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [testRule, setTestRule] = useState<DlpRule | null>(null)
@@ -27,9 +28,10 @@ export function usePolicyCatalog({ onCountsChange }: UsePolicyCatalogOptions = {
     try {
       setIsLoading(true)
       setError(null)
-      const [packsRes, rulesRes] = await Promise.all([
+      const [packsRes, rulesRes, validatorsRes] = await Promise.all([
         api.getPolicyPacks(signal),
         api.getDlpRules(undefined, signal),
+        api.getDlpValidators(signal).catch(() => ({ validators: [] as DlpValidatorMeta[] })),
       ])
       if (signal?.aborted) return
 
@@ -37,6 +39,7 @@ export function usePolicyCatalog({ onCountsChange }: UsePolicyCatalogOptions = {
       const nextRules = rulesRes.rules || []
       setPacks(nextPacks)
       setRules(nextRules)
+      setValidators(validatorsRes.validators || [])
       setTestRule((prev) => (prev ? nextRules.find((r) => r.id === prev.id) ?? null : null))
       onCountsChangeRef.current?.({ packs: nextPacks.length, rules: nextRules.length })
     } catch (err: unknown) {
@@ -117,6 +120,7 @@ export function usePolicyCatalog({ onCountsChange }: UsePolicyCatalogOptions = {
   return {
     packs,
     rules,
+    validators,
     isLoading,
     error,
     testRule,

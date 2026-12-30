@@ -4,6 +4,7 @@ import { Badge } from '../ui/Badge'
 import { DirectionBadge } from '../ui/DirectionBadge'
 import { Button } from '../ui/Button'
 import { dlpActionBadgeVariant } from './actionStyles'
+import { ValidatorBadges } from './ValidatorBadges'
 import { Search, Lock, Edit3, Trash2, Plus, Copy, Check, Play } from 'lucide-react'
 
 export interface RulesCatalogListProps {
@@ -177,6 +178,10 @@ export const RulesCatalogList: React.FC<RulesCatalogListProps> = ({
                               {rule.cwe}
                             </span>
                           )}
+                          <ValidatorBadges
+                            validator={rule.validator}
+                            contextKeywords={rule.context_keywords}
+                          />
                           {rule.severity && (
                             <Badge
                               variant={

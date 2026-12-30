@@ -111,6 +111,9 @@ func (s *DuckDBApprovalStore) Migrate(ctx context.Context) error {
 			args_hash VARCHAR NOT NULL,
 			client_name VARCHAR,
 			threat_domain VARCHAR,
+			cwe VARCHAR DEFAULT '',
+			matched_rules_json VARCHAR DEFAULT '[]',
+			matched_cwes_json VARCHAR DEFAULT '[]',
 			risk_score DOUBLE DEFAULT 0,
 			decision_engine VARCHAR,
 			status VARCHAR NOT NULL,
@@ -127,6 +130,18 @@ func (s *DuckDBApprovalStore) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `ALTER TABLE hitl_approvals ADD COLUMN IF NOT EXISTS owner_api_key_id VARCHAR DEFAULT ''`); err != nil {
 		return fmt.Errorf("migrate hitl_approvals owner_api_key_id column: %w", err)
 	}
+	for _, stmt := range []struct {
+		col string
+		sql string
+	}{
+		{"cwe", `ALTER TABLE hitl_approvals ADD COLUMN IF NOT EXISTS cwe VARCHAR DEFAULT ''`},
+		{"matched_rules_json", `ALTER TABLE hitl_approvals ADD COLUMN IF NOT EXISTS matched_rules_json VARCHAR DEFAULT '[]'`},
+		{"matched_cwes_json", `ALTER TABLE hitl_approvals ADD COLUMN IF NOT EXISTS matched_cwes_json VARCHAR DEFAULT '[]'`},
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt.sql); err != nil {
+			return fmt.Errorf("migrate hitl_approvals %s column: %w", stmt.col, err)
+		}
+	}
 	return nil
 }
 
@@ -140,6 +155,7 @@ func (s *DuckDBApprovalStore) hydrate(ctx context.Context) error {
 		SELECT
 			approval_id, session_id, COALESCE(owner_api_key_id, ''), agent_name, tool_name, args_hash,
 			COALESCE(client_name, ''), COALESCE(threat_domain, ''),
+			COALESCE(cwe, ''), COALESCE(matched_rules_json, '[]'), COALESCE(matched_cwes_json, '[]'),
 			COALESCE(risk_score, 0), COALESCE(decision_engine, ''),
 			status, created_at, expires_at, resolved_at,
 			COALESCE(resolved_by, ''), COALESCE(resolution_channel, '')
@@ -175,9 +191,11 @@ func (s *DuckDBApprovalStore) hydrate(ctx context.Context) error {
 
 func scanApprovalRow(scanner interface{ Scan(dest ...any) error }) (*hitltypes.ApprovalRecord, error) {
 	var (
-		rec        hitltypes.ApprovalRecord
-		statusStr  string
-		resolvedAt sql.NullTime
+		rec              hitltypes.ApprovalRecord
+		matchedRulesJSON string
+		matchedCWEsJSON  string
+		statusStr        string
+		resolvedAt       sql.NullTime
 	)
 	if err := scanner.Scan(
 		&rec.ApprovalID,
@@ -188,6 +206,9 @@ func scanApprovalRow(scanner interface{ Scan(dest ...any) error }) (*hitltypes.A
 		&rec.ArgsHash,
 		&rec.ClientName,
 		&rec.ThreatDomain,
+		&rec.CWE,
+		&matchedRulesJSON,
+		&matchedCWEsJSON,
 		&rec.RiskScore,
 		&rec.DecisionEngine,
 		&statusStr,
@@ -199,6 +220,8 @@ func scanApprovalRow(scanner interface{ Scan(dest ...any) error }) (*hitltypes.A
 	); err != nil {
 		return nil, err
 	}
+	rec.MatchedRules = unmarshalStringSlice(matchedRulesJSON)
+	rec.MatchedCWEs = unmarshalStringSlice(matchedCWEsJSON)
 	rec.Status = hitltypes.ApprovalStatus(statusStr)
 	rec.CreatedAt = rec.CreatedAt.UTC()
 	rec.ExpiresAt = rec.ExpiresAt.UTC()
@@ -207,6 +230,28 @@ func scanApprovalRow(scanner interface{ Scan(dest ...any) error }) (*hitltypes.A
 		rec.ResolvedAt = &t
 	}
 	return &rec, nil
+}
+
+func marshalStringSlice(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func unmarshalStringSlice(raw string) []string {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func boundStoredArguments(args map[string]any) map[string]any {
@@ -372,9 +417,10 @@ func (s *DuckDBApprovalStore) GetOrCreatePending(ctx context.Context, req *hitlt
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO hitl_approvals (
 			approval_id, session_id, owner_api_key_id, agent_name, tool_name, args_hash,
-			client_name, threat_domain, risk_score, decision_engine,
+			client_name, threat_domain, cwe, matched_rules_json, matched_cwes_json,
+			risk_score, decision_engine,
 			status, created_at, expires_at, resolved_at, resolved_by, resolution_channel
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
 	`,
 		rec.ApprovalID,
 		rec.SessionID,
@@ -384,6 +430,9 @@ func (s *DuckDBApprovalStore) GetOrCreatePending(ctx context.Context, req *hitlt
 		rec.ArgsHash,
 		nullableText(rec.ClientName),
 		nullableText(rec.ThreatDomain),
+		nullableText(rec.CWE),
+		marshalStringSlice(rec.MatchedRules),
+		marshalStringSlice(rec.MatchedCWEs),
 		rec.RiskScore,
 		nullableText(rec.DecisionEngine),
 		string(rec.Status),
@@ -575,6 +624,7 @@ func (s *DuckDBApprovalStore) Resolve(ctx context.Context, approvalID string, ap
 			SELECT
 				approval_id, session_id, COALESCE(owner_api_key_id, ''), agent_name, tool_name, args_hash,
 				COALESCE(client_name, ''), COALESCE(threat_domain, ''),
+				COALESCE(cwe, ''), COALESCE(matched_rules_json, '[]'), COALESCE(matched_cwes_json, '[]'),
 				COALESCE(risk_score, 0), COALESCE(decision_engine, ''),
 				status, created_at, expires_at, resolved_at,
 				COALESCE(resolved_by, ''), COALESCE(resolution_channel, '')

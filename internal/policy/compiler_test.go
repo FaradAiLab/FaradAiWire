@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -448,5 +449,88 @@ func TestSeedAndCompiler_RuleDirectionality(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expected Command Substitution Syntax in emitted payload")
+	}
+}
+
+func TestCompiler_ValidatorAndContextKeywordsRoundTrip(t *testing.T) {
+	store := setupTestStore(t)
+	ctx := context.Background()
+
+	rule := &DlpPatternRule{
+		ID:              "rule:custom-vkn-validated",
+		Name:            "Custom Validated VKN",
+		Description:     "Test validator persistence and emission",
+		Category:        "custom",
+		Regex:           `\b[0-9]{10}\b`,
+		DefaultAction:   ActionMask,
+		Direction:       DirectionBoth,
+		Validator:       "tr_vkn",
+		ContextKeywords: []string{"vkn", "vergi", "tax"},
+	}
+	if err := store.CreateRule(ctx, rule); err != nil {
+		t.Fatalf("CreateRule failed: %v", err)
+	}
+
+	// Unknown validator must be rejected on write
+	badRule := *rule
+	badRule.ID = "rule:custom-bad-validator"
+	badRule.Validator = "does_not_exist"
+	if err := store.CreateRule(ctx, &badRule); !errors.Is(err, ErrInvalidValidator) {
+		t.Fatalf("expected ErrInvalidValidator, got %v", err)
+	}
+
+	got, err := store.GetRule(ctx, rule.ID)
+	if err != nil {
+		t.Fatalf("GetRule failed: %v", err)
+	}
+	if got.Validator != "tr_vkn" || len(got.ContextKeywords) != 3 {
+		t.Fatalf("unexpected persisted rule: validator=%q keywords=%v", got.Validator, got.ContextKeywords)
+	}
+
+	pack := &PolicyPack{
+		ID:       "pack:custom-validators",
+		Name:     "Custom Validators Pack",
+		Category: "custom",
+		RuleIDs:  []string{rule.ID},
+	}
+	if err := store.CreatePack(ctx, pack); err != nil {
+		t.Fatalf("CreatePack failed: %v", err)
+	}
+
+	comp := NewCompiler(store, WithAgentsDir(t.TempDir()))
+	cfg := &AgentPolicyConfig{
+		AgentName: "validator-agent",
+		PackIDs:   []string{pack.ID},
+		CustomPatterns: []CustomPattern{
+			{
+				Name:            "Custom Luhn Card",
+				Regex:           `\b\d{16}\b`,
+				Action:          ActionBlock,
+				Direction:       DirectionBoth,
+				Validator:       "luhn",
+				ContextKeywords: []string{"card"},
+			},
+		},
+	}
+	if err := ValidateAgentPolicyConfig(cfg); err != nil {
+		t.Fatalf("ValidateAgentPolicyConfig failed: %v", err)
+	}
+
+	compiled, err := comp.Compile(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	payload, err := comp.EmitPayload(compiled)
+	if err != nil {
+		t.Fatalf("EmitPayload failed: %v", err)
+	}
+	if len(payload.Patterns) != 2 {
+		t.Fatalf("expected 2 emitted patterns, got %d", len(payload.Patterns))
+	}
+	if payload.Patterns[0].RuleID != rule.ID || payload.Patterns[0].Validator != "tr_vkn" || len(payload.Patterns[0].ContextKeywords) != 3 {
+		t.Fatalf("unexpected emitted inherited pattern: %+v", payload.Patterns[0])
+	}
+	if payload.Patterns[1].Validator != "luhn" || len(payload.Patterns[1].ContextKeywords) != 1 {
+		t.Fatalf("unexpected emitted custom pattern: %+v", payload.Patterns[1])
 	}
 }

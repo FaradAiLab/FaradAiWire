@@ -176,3 +176,27 @@ func TestRegistry_RevisionAndSupplyChainMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistry_DLPHardeningMetrics(t *testing.T) {
+	reg := NewRegistry()
+	reg.IncDLPDuplicateJSONKey("request")
+	reg.IncDLPDuplicateJSONKey("response")
+	reg.IncDLPDuplicateJSONKey("weird")
+	reg.IncDLPValidatorRejection("tr_tckn")
+	reg.IncDLPValidatorRejection("arbitrary_unbounded_id")
+	reg.IncDLPUnknownValidatorFallback()
+
+	out := reg.RenderPrometheus()
+	for _, want := range []string{
+		`faradaiwire_dlp_duplicate_json_key_total{phase="request"} 1`,
+		`faradaiwire_dlp_duplicate_json_key_total{phase="response"} 1`,
+		`faradaiwire_dlp_duplicate_json_key_total{phase="other"} 1`,
+		`faradaiwire_dlp_validator_rejections_total{validator="tr_tckn"} 1`,
+		`faradaiwire_dlp_validator_rejections_total{validator="other"} 1`,
+		`faradaiwire_dlp_unknown_validator_fallback_total 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected metric %q in output:\n%s", want, out)
+		}
+	}
+}

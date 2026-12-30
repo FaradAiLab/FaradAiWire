@@ -19,10 +19,13 @@ import (
 
 // RawPatternJSON matches the JSON schema expected by internal/filter/dlp/provider.go.
 type RawPatternJSON struct {
-	Name      string `json:"name"`
-	Regex     string `json:"regex"`
-	Action    string `json:"action"`
-	Direction string `json:"direction,omitempty"`
+	RuleID          string   `json:"rule_id,omitempty"`
+	Name            string   `json:"name"`
+	Regex           string   `json:"regex"`
+	Action          string   `json:"action"`
+	Direction       string   `json:"direction,omitempty"`
+	Validator       string   `json:"validator,omitempty"`
+	ContextKeywords []string `json:"context_keywords,omitempty"`
 }
 
 // CompiledDLPPayload represents the JSON structure written to agents/<name>/current/dlp.json.
@@ -43,6 +46,8 @@ type EffectiveRule struct {
 	ResolvedAction  Action    `json:"resolved_action"`
 	EffectiveAction Action    `json:"effective_action"`
 	Direction       Direction `json:"direction,omitempty"`
+	Validator       string    `json:"validator,omitempty"`
+	ContextKeywords []string  `json:"context_keywords,omitempty"`
 	IsBypassed      bool      `json:"is_bypassed"`
 	IsOverridden    bool      `json:"is_overridden"`
 	SourcePackIDs   []string  `json:"source_pack_ids"`
@@ -168,6 +173,8 @@ func (c *Compiler) Compile(ctx context.Context, cfg *AgentPolicyConfig) (*Compil
 			ResolvedAction:  acc.winningAction,
 			EffectiveAction: acc.winningAction,
 			Direction:       acc.winningDirection,
+			Validator:       acc.rule.Validator,
+			ContextKeywords: acc.rule.ContextKeywords,
 			IsBypassed:      false,
 			IsOverridden:    false,
 			SourcePackIDs:   acc.sourcePacks,
@@ -232,10 +239,13 @@ func (c *Compiler) EmitPayload(compiled *CompiledAgentPolicy) (*CompiledDLPPaylo
 		}
 		dir, _ := dlp.NormalizeDirection(string(r.Direction))
 		patterns = append(patterns, RawPatternJSON{
-			Name:      r.Name,
-			Regex:     r.Regex,
-			Action:    string(r.EffectiveAction),
-			Direction: string(dir),
+			RuleID:          r.RuleID,
+			Name:            r.Name,
+			Regex:           r.Regex,
+			Action:          string(r.EffectiveAction),
+			Direction:       string(dir),
+			Validator:       r.Validator,
+			ContextKeywords: r.ContextKeywords,
 		})
 	}
 
@@ -243,10 +253,12 @@ func (c *Compiler) EmitPayload(compiled *CompiledAgentPolicy) (*CompiledDLPPaylo
 	for _, cp := range compiled.CustomPatterns {
 		dir, _ := dlp.NormalizeDirection(string(cp.Direction))
 		patterns = append(patterns, RawPatternJSON{
-			Name:      cp.Name,
-			Regex:     cp.Regex,
-			Action:    string(cp.Action),
-			Direction: string(dir),
+			Name:            cp.Name,
+			Regex:           cp.Regex,
+			Action:          string(cp.Action),
+			Direction:       string(dir),
+			Validator:       cp.Validator,
+			ContextKeywords: cp.ContextKeywords,
 		})
 	}
 

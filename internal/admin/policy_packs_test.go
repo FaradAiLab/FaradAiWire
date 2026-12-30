@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/agent"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard"
+	"github.com/FaradAiLab/FaradAiWire/internal/guard/hitltypes"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 )
 
@@ -471,6 +475,66 @@ func TestPolicyPackHandlers_AgentDLP_ReconcileFromDisk(t *testing.T) {
 	}
 }
 
+func TestPolicyPackHandlers_AgentDLP_ReconcileFromDisk_PreservesValidatorAndContext(t *testing.T) {
+	server, store, _, tempAgentsDir := setupTestAdminServerWithPolicy(t)
+	handler := server.Handler()
+
+	agentName := "reconcile-validator-agent"
+	currentDir := filepath.Join(tempAgentsDir, agentName, "current")
+	if err := os.MkdirAll(currentDir, 0755); err != nil {
+		t.Fatalf("failed to create agent current dir: %v", err)
+	}
+
+	existingDLP := `{
+		"enabled": true,
+		"patterns": [
+			{
+				"name": "Custom Vendor Tax ID",
+				"regex": "\\bVKN-[0-9]{10}\\b",
+				"action": "mask",
+				"direction": "request",
+				"validator": "tr_vkn",
+				"context_keywords": ["vkn", "vergi"]
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(currentDir, "dlp.json"), []byte(existingDLP), 0644); err != nil {
+		t.Fatalf("failed to write existing dlp.json: %v", err)
+	}
+
+	_, err := store.GetAgentConfig(context.Background(), agentName)
+	if !errors.Is(err, policy.ErrConfigNotFound) {
+		t.Fatalf("expected ErrConfigNotFound initially, got %v", err)
+	}
+
+	reqGet := httptest.NewRequest(http.MethodGet, "/admin/agents/"+agentName+"/dlp", nil)
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET agent dlp failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+
+	var getResp struct {
+		Config policy.AgentPolicyConfig `json:"config"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("decode agent dlp response failed: %v", err)
+	}
+	if len(getResp.Config.CustomPatterns) != 1 {
+		t.Fatalf("expected 1 custom pattern, got %+v", getResp.Config.CustomPatterns)
+	}
+	cp := getResp.Config.CustomPatterns[0]
+	if cp.Direction != policy.DirectionRequest {
+		t.Errorf("Direction = %q, want %q", cp.Direction, policy.DirectionRequest)
+	}
+	if cp.Validator != "tr_vkn" {
+		t.Errorf("Validator = %q, want %q", cp.Validator, "tr_vkn")
+	}
+	if len(cp.ContextKeywords) != 2 || cp.ContextKeywords[0] != "vkn" || cp.ContextKeywords[1] != "vergi" {
+		t.Errorf("ContextKeywords = %v, want [vkn vergi]", cp.ContextKeywords)
+	}
+}
+
 func TestPolicyPackHandlers_Recommend(t *testing.T) {
 	server, _, _, _ := setupTestAdminServerWithPolicy(t)
 	handler := server.Handler()
@@ -664,7 +728,7 @@ func TestPolicySimulateEndpoint(t *testing.T) {
 	})
 
 	t.Run("TurkishUTF16Offsets_And_Masking", func(t *testing.T) {
-		sample := "Müşteri Mehmet Yılmaz TC Kimlik No: 28472910384 ve telefon: 0532 555 1234"
+		sample := "Müşteri Mehmet Yılmaz TC Kimlik No: 10000000146 ve telefon: 0532 555 1234"
 		payload := PolicySimulateRequest{
 			Payload: sample,
 			PackIDs: []string{"pack:tr-kvkk"},
@@ -685,11 +749,11 @@ func TestPolicySimulateEndpoint(t *testing.T) {
 		if resp.Verdict != "mask" || !resp.Modified {
 			t.Fatalf("expected mask verdict, got %+v", resp)
 		}
-		if strings.Contains(resp.MaskedText, "28472910384") || !strings.Contains(resp.MaskedText, "[REDACTED:") {
+		if strings.Contains(resp.MaskedText, "10000000146") || !strings.Contains(resp.MaskedText, "[REDACTED:") {
 			t.Errorf("expected TCKN to be masked with semantic placeholder, got %q", resp.MaskedText)
 		}
 
-		// Verify UTF-16 indices slice the exact JS code-unit range for "28472910384"
+		// Verify UTF-16 indices slice the exact JS code-unit range for "10000000146"
 		sampleU16 := utf16.Encode([]rune(sample))
 		var foundTCKN bool
 		for _, m := range resp.Matches {
@@ -699,8 +763,8 @@ func TestPolicySimulateEndpoint(t *testing.T) {
 					t.Fatalf("invalid UTF-16 range [%d,%d) for len %d", m.Index, m.End, len(sampleU16))
 				}
 				sliced := string(utf16.Decode(sampleU16[m.Index:m.End]))
-				if sliced != "28472910384" {
-					t.Errorf("UTF-16 slice mismatch: got %q, want %q", sliced, "28472910384")
+				if sliced != "10000000146" {
+					t.Errorf("UTF-16 slice mismatch: got %q, want %q", sliced, "10000000146")
 				}
 			}
 		}
@@ -803,7 +867,7 @@ func TestPolicySimulateEndpoint(t *testing.T) {
 
 	t.Run("RuleIDsAndPackIDs_UnionAndMissingPack404", func(t *testing.T) {
 		body, _ := json.Marshal(PolicySimulateRequest{
-			Payload: "TC 28472910384 and rm -rf /tmp/x",
+			Payload: "TC 10000000146 and rm -rf /tmp/x",
 			RuleIDs: []string{"rule:custom-hitl-rm"},
 			PackIDs: []string{"pack:tr-kvkk"},
 		})
@@ -978,4 +1042,336 @@ func TestPolicySimulateEndpoint(t *testing.T) {
 			t.Errorf("expected allow verdict with 0 matches, got %+v", respAllow)
 		}
 	})
+}
+
+func TestAdminServer_DlpValidatorsAndSimulateFiltering(t *testing.T) {
+	srv, store, _, _ := setupTestAdminServerWithPolicy(t)
+	handler := srv.Handler()
+	ctx := context.Background()
+
+	// 1. GET /admin/dlp/validators
+	req := httptest.NewRequest(http.MethodGet, "/admin/dlp/validators", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/dlp/validators failed with %d: %s", rec.Code, rec.Body.String())
+	}
+	var valResp struct {
+		Validators []dlp.ValidatorMeta `json:"validators"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &valResp); err != nil {
+		t.Fatalf("unmarshal validators failed: %v", err)
+	}
+	if len(valResp.Validators) != 16 {
+		t.Fatalf("expected 16 validators, got %d", len(valResp.Validators))
+	}
+
+	// 2. POST /admin/dlp/rules with unknown validator -> 400 VALIDATION_FAILED
+	badRule := []byte(`{"id":"rule:bad-val","name":"Bad Val","category":"custom","regex":"[0-9]{11}","default_action":"mask","validator":"unknown_v"}`)
+	reqBad := httptest.NewRequest(http.MethodPost, "/admin/dlp/rules", bytes.NewReader(badRule))
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown validator, got %d: %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 3. Create valid TCKN validator rule and verify simulate filters invalid lookalike numbers
+	if err := store.CreateRule(ctx, &policy.DlpPatternRule{
+		ID:            "rule:sim-tckn",
+		Name:          "Sim TCKN",
+		Category:      "custom",
+		Regex:         `\b[1-9][0-9]{10}\b`,
+		DefaultAction: policy.ActionMask,
+		Direction:     policy.DirectionBoth,
+		Validator:     "tr_tckn",
+	}); err != nil {
+		t.Fatalf("CreateRule sim-tckn failed: %v", err)
+	}
+
+	simBody, _ := json.Marshal(PolicySimulateRequest{
+		Payload: "valid=10000000146 invalid=12345678901",
+		RuleIDs: []string{"rule:sim-tckn"},
+	})
+	reqSim := httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(simBody))
+	recSim := httptest.NewRecorder()
+	handler.ServeHTTP(recSim, reqSim)
+	if recSim.Code != http.StatusOK {
+		t.Fatalf("simulate failed with %d: %s", recSim.Code, recSim.Body.String())
+	}
+	var simResp PolicySimulateResponse
+	if err := json.Unmarshal(recSim.Body.Bytes(), &simResp); err != nil {
+		t.Fatalf("unmarshal simulate failed: %v", err)
+	}
+	if len(simResp.Matches) != 1 || simResp.Matches[0].MatchText != "10000000146" || simResp.Matches[0].Validator != "tr_tckn" {
+		t.Fatalf("expected exactly 1 validated match, got %+v", simResp.Matches)
+	}
+	if !strings.Contains(simResp.MaskedText, "12345678901") || strings.Contains(simResp.MaskedText, "10000000146") {
+		t.Fatalf("expected only valid TCKN to be masked, got %q", simResp.MaskedText)
+	}
+}
+
+func TestAdminServer_DlpValidatorWritePreviewSimulateAndHITLPending(t *testing.T) {
+	store, err := policy.OpenDuckDBStore(":memory:")
+	if err != nil {
+		t.Fatalf("failed to open duckdb store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate failed: %v", err)
+	}
+	if err := policy.Seed(ctx, store); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	tempAgentsDir := t.TempDir()
+	compiler := policy.NewCompiler(store, policy.WithAgentsDir(tempAgentsDir))
+	agentRepo := agent.NewFSRepository(tempAgentsDir)
+	hitl := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
+		Timeout:       2 * time.Second,
+		AllowRESTOnly: true,
+	})
+	srv := NewAdminServer(AdminDependencies{
+		AgentRepo:      agentRepo,
+		PolicyStore:    store,
+		PolicyCompiler: compiler,
+		GuardHITL:      hitl,
+	})
+	handler := srv.Handler()
+
+	// 1. PUT /admin/dlp/rules/{id}: reject unknown validator (400) & accept valid validator + context_keywords.
+	if err := store.CreateRule(ctx, &policy.DlpPatternRule{
+		ID:            "rule:edit-val",
+		Name:          "Editable Validator Rule",
+		Category:      "custom",
+		Regex:         `\b[0-9]{10}\b`,
+		DefaultAction: policy.ActionMask,
+		Direction:     policy.DirectionBoth,
+	}); err != nil {
+		t.Fatalf("CreateRule failed: %v", err)
+	}
+
+	badPut := []byte(`{"name":"Editable Validator Rule","category":"custom","regex":"\\b[0-9]{10}\\b","default_action":"mask","direction":"both","validator":"bogus"}`)
+	recBadPut := httptest.NewRecorder()
+	handler.ServeHTTP(recBadPut, httptest.NewRequest(http.MethodPut, "/admin/dlp/rules/rule:edit-val", bytes.NewReader(badPut)))
+	if recBadPut.Code != http.StatusBadRequest || !strings.Contains(recBadPut.Body.String(), "VALIDATION_FAILED") {
+		t.Fatalf("expected 400 VALIDATION_FAILED on PUT rule, got %d: %s", recBadPut.Code, recBadPut.Body.String())
+	}
+
+	okPut := []byte(`{"name":"Editable Validator Rule","category":"custom","regex":"\\b[0-9]{10}\\b","default_action":"mask","direction":"both","validator":"tr_vkn","context_keywords":["vkn","vergi"]}`)
+	recOkPut := httptest.NewRecorder()
+	handler.ServeHTTP(recOkPut, httptest.NewRequest(http.MethodPut, "/admin/dlp/rules/rule:edit-val", bytes.NewReader(okPut)))
+	if recOkPut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PUT rule, got %d: %s", recOkPut.Code, recOkPut.Body.String())
+	}
+	recGetRule := httptest.NewRecorder()
+	handler.ServeHTTP(recGetRule, httptest.NewRequest(http.MethodGet, "/admin/dlp/rules/rule:edit-val", nil))
+	var gotRuleResp struct {
+		Rule policy.DlpPatternRule `json:"rule"`
+	}
+	if err := json.Unmarshal(recGetRule.Body.Bytes(), &gotRuleResp); err != nil {
+		t.Fatalf("unmarshal GET rule failed: %v", err)
+	}
+	if gotRuleResp.Rule.Validator != "tr_vkn" || len(gotRuleResp.Rule.ContextKeywords) != 2 {
+		t.Fatalf("expected persisted validator & context_keywords, got %+v", gotRuleResp.Rule)
+	}
+
+	// 2. PUT /admin/agents/{name}/dlp: custom_patterns validation, dlp.json emission & preview.
+	badAgent := []byte(`{"pack_ids":[],"overrides":[],"custom_patterns":[{"name":"Bad","regex":"\\d{10}","action":"mask","validator":"nope"}]}`)
+	recBadAgent := httptest.NewRecorder()
+	handler.ServeHTTP(recBadAgent, httptest.NewRequest(http.MethodPut, "/admin/agents/val-agent/dlp", bytes.NewReader(badAgent)))
+	if recBadAgent.Code != http.StatusBadRequest || !strings.Contains(recBadAgent.Body.String(), "VALIDATION_FAILED") {
+		t.Fatalf("expected 400 VALIDATION_FAILED on PUT agent dlp, got %d: %s", recBadAgent.Code, recBadAgent.Body.String())
+	}
+
+	okAgent := []byte(`{"pack_ids":[],"overrides":[],"custom_patterns":[{"name":"Vendor VKN","regex":"\\b[0-9]{10}\\b","action":"mask","direction":"request","validator":"tr_vkn","context_keywords":["vkn","vergi"]}]}`)
+	recOkAgent := httptest.NewRecorder()
+	handler.ServeHTTP(recOkAgent, httptest.NewRequest(http.MethodPut, "/admin/agents/val-agent/dlp", bytes.NewReader(okAgent)))
+	if recOkAgent.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT agent dlp, got %d: %s", recOkAgent.Code, recOkAgent.Body.String())
+	}
+	dlpBytes, err := os.ReadFile(filepath.Join(tempAgentsDir, "val-agent", "current", "dlp.json"))
+	if err != nil {
+		t.Fatalf("read compiled dlp.json failed: %v", err)
+	}
+	if !strings.Contains(string(dlpBytes), `"validator": "tr_vkn"`) && !strings.Contains(string(dlpBytes), `"validator":"tr_vkn"`) {
+		t.Fatalf("expected validator in compiled dlp.json, got %s", string(dlpBytes))
+	}
+	recPrev := httptest.NewRecorder()
+	handler.ServeHTTP(recPrev, httptest.NewRequest(http.MethodPost, "/admin/policies/preview", bytes.NewReader(okAgent)))
+	if recPrev.Code != http.StatusOK || !strings.Contains(recPrev.Body.String(), `"tr_vkn"`) {
+		t.Fatalf("expected preview to include validator metadata, got %d: %s", recPrev.Code, recPrev.Body.String())
+	}
+
+	// 3. POST /admin/policies/simulate honors context_keywords (±50 runes) + tr_vkn checksum.
+	first9 := "123456789"
+	sum := 0
+	for i := 0; i < 9; i++ {
+		di := int(first9[i] - '0')
+		v1 := (di + 9 - i) % 10
+		v2 := (v1 * (1 << (9 - i))) % 9
+		if v1 != 0 && v2 == 0 {
+			v2 = 9
+		}
+		sum += v2
+	}
+	validVKN := first9 + string(rune('0'+((10-(sum%10))%10)))
+
+	simWithCtx, _ := json.Marshal(PolicySimulateRequest{Payload: "vergi no: " + validVKN, RuleIDs: []string{"rule:edit-val"}})
+	recSimWith := httptest.NewRecorder()
+	handler.ServeHTTP(recSimWith, httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(simWithCtx)))
+	var respWith PolicySimulateResponse
+	if err := json.Unmarshal(recSimWith.Body.Bytes(), &respWith); err != nil {
+		t.Fatalf("unmarshal simulate with ctx failed: %v", err)
+	}
+	if len(respWith.Matches) != 1 || respWith.Matches[0].Validator != "tr_vkn" {
+		t.Fatalf("expected 1 match with context keyword, got %+v", respWith.Matches)
+	}
+
+	simNoCtx, _ := json.Marshal(PolicySimulateRequest{Payload: "order id " + validVKN, RuleIDs: []string{"rule:edit-val"}})
+	recSimNo := httptest.NewRecorder()
+	handler.ServeHTTP(recSimNo, httptest.NewRequest(http.MethodPost, "/admin/policies/simulate", bytes.NewReader(simNoCtx)))
+	var respNo PolicySimulateResponse
+	if err := json.Unmarshal(recSimNo.Body.Bytes(), &respNo); err != nil {
+		t.Fatalf("unmarshal simulate without ctx failed: %v", err)
+	}
+	if len(respNo.Matches) != 0 {
+		t.Fatalf("expected 0 matches without context keyword, got %+v", respNo.Matches)
+	}
+
+	// 4. GET /admin/guards/hitl/pending returns matched_rules and matched_cwes for live consolidated HITL.
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_, _ = hitl.RequestApproval(context.Background(), &guard.HITLRequest{
+			CallID:       "live-multi-1",
+			ToolName:     "deploy",
+			Arguments:    map[string]any{"x": 1},
+			RiskScore:    1.0,
+			ThreatDomain: "DLP_POLICY",
+			CWE:          "CWE-200",
+			MatchedRules: []string{"rule:hitl-a", "rule:hitl-b"},
+			MatchedCWEs:  []string{"CWE-200", "CWE-359"},
+		})
+	}()
+	deadline := time.Now().Add(1 * time.Second)
+	for len(hitl.ListPending()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	recPend := httptest.NewRecorder()
+	handler.ServeHTTP(recPend, httptest.NewRequest(http.MethodGet, "/admin/guards/hitl/pending", nil))
+	if recPend.Code != http.StatusOK {
+		t.Fatalf("GET /admin/guards/hitl/pending failed: %d %s", recPend.Code, recPend.Body.String())
+	}
+	if !strings.Contains(recPend.Body.String(), `"rule:hitl-a"`) || !strings.Contains(recPend.Body.String(), `"CWE-359"`) {
+		t.Fatalf("expected matched_rules and matched_cwes in pending response, got %s", recPend.Body.String())
+	}
+	hitl.Resolve("live-multi-1", true)
+	<-doneCh
+}
+
+type fakeDeferredPendingStore struct {
+	recs []*hitltypes.ApprovalRecord
+}
+
+func (f *fakeDeferredPendingStore) GetOrCreatePending(_ context.Context, req *hitltypes.ApprovalRecord, _ time.Duration) (*hitltypes.ApprovalRecord, bool, error) {
+	return req.Clone(), false, nil
+}
+func (f *fakeDeferredPendingStore) ConsumeGrant(_ context.Context, _ hitltypes.GrantKey) (*hitltypes.ApprovalRecord, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeDeferredPendingStore) CheckDenied(_ context.Context, _ hitltypes.GrantKey) (*hitltypes.ApprovalRecord, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeDeferredPendingStore) ListPending(_ context.Context) ([]*hitltypes.ApprovalRecord, error) {
+	return f.recs, nil
+}
+func (f *fakeDeferredPendingStore) Resolve(_ context.Context, _ string, _ bool, _, _ string) (*hitltypes.ApprovalRecord, error) {
+	return nil, nil
+}
+func (f *fakeDeferredPendingStore) Close() error { return nil }
+
+func TestAdminServer_DeferredHITLPendingAndReconcileSanitizesCorruptValidator(t *testing.T) {
+	store, err := policy.OpenDuckDBStore(":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := policy.Seed(ctx, store); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tempAgentsDir := t.TempDir()
+	defStore := &fakeDeferredPendingStore{
+		recs: []*hitltypes.ApprovalRecord{
+			{
+				ApprovalID:     "apr_deferred_multi",
+				SessionID:      "sess_def_1",
+				AgentName:      "agent_1",
+				ToolName:       "deploy",
+				ThreatDomain:   "DLP_POLICY",
+				CWE:            "CWE-200",
+				MatchedRules:   []string{"rule:def-a", "rule:def-b"},
+				MatchedCWEs:    []string{"CWE-200", "CWE-798"},
+				RiskScore:      1.0,
+				DecisionEngine: "DLP_HITL_GATE",
+				Status:         hitltypes.ApprovalStatusPending,
+				CreatedAt:      time.Now().UTC(),
+				ExpiresAt:      time.Now().UTC().Add(5 * time.Minute),
+			},
+		},
+	}
+	hitl := guard.NewHITLDispatcher(guard.HITLDispatcherConfig{
+		ApprovalStore: defStore,
+	})
+	srv := NewAdminServer(AdminDependencies{
+		AgentRepo:      agent.NewFSRepository(tempAgentsDir),
+		PolicyStore:    store,
+		PolicyCompiler: policy.NewCompiler(store, policy.WithAgentsDir(tempAgentsDir)),
+		GuardHITL:      hitl,
+	})
+	handler := srv.Handler()
+
+	// 1. Deferred pending HITL returns matched_rules and matched_cwes.
+	recPend := httptest.NewRecorder()
+	handler.ServeHTTP(recPend, httptest.NewRequest(http.MethodGet, "/admin/guards/hitl/pending", nil))
+	if recPend.Code != http.StatusOK {
+		t.Fatalf("GET /admin/guards/hitl/pending failed: %d %s", recPend.Code, recPend.Body.String())
+	}
+	body := recPend.Body.String()
+	if !strings.Contains(body, `"rule:def-a"`) || !strings.Contains(body, `"rule:def-b"`) || !strings.Contains(body, `"CWE-798"`) {
+		t.Fatalf("expected deferred matched_rules and matched_cwes in pending response, got %s", body)
+	}
+
+	// 2. reconcileAgentDLPFromDisk clears unknown validator (keeps fail-closed regex) and skips invalid regex.
+	agentDir := filepath.Join(tempAgentsDir, "corrupt-rec-agent", "current")
+	if err := os.MkdirAll(agentDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	diskDLP := `{
+		"enabled": true,
+		"patterns": [
+			{"name": "Bad Regex", "regex": "[unclosed", "action": "block"},
+			{"name": "Unknown Validator Rule", "regex": "UNK_[A-Z0-9]{6}", "action": "mask", "direction": "request", "validator": "future_v999"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(agentDir, "dlp.json"), []byte(diskDLP), 0644); err != nil {
+		t.Fatalf("write dlp.json: %v", err)
+	}
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/admin/agents/corrupt-rec-agent/dlp", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET agent dlp failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+	saved, err := store.GetAgentConfig(ctx, "corrupt-rec-agent")
+	if err != nil {
+		t.Fatalf("expected sanitized config saved to DuckDB, got err=%v", err)
+	}
+	if len(saved.CustomPatterns) != 1 || saved.CustomPatterns[0].Name != "Unknown Validator Rule" || saved.CustomPatterns[0].Validator != "" {
+		t.Fatalf("expected invalid regex skipped & unknown validator cleared, got %+v", saved.CustomPatterns)
+	}
 }

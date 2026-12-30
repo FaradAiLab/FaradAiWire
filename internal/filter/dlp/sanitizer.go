@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/filter/contract"
+	"github.com/FaradAiLab/FaradAiWire/internal/metrics"
 )
 
 // ReplaceLiteralPreservingPrefix replaces regex matches with a literal placeholder string
@@ -22,6 +23,31 @@ func ReplaceLiteralPreservingPrefix(re *regexp.Regexp, input, placeholder string
 // whether any replacement occurred. It never performs RE2 '$' template expansion and preserves a
 // named "prefix" capture group when present.
 func ReplaceLiteralPreservingPrefixChanged(re *regexp.Regexp, input, placeholder string) (string, bool) {
+	return ReplaceLiteralPreservingPrefixFuncChanged(re, input, placeholder, nil)
+}
+
+// ReplaceLiteralPreservingPrefixFuncChanged replaces regex matches for which predicate (if non-nil)
+// returns true, passing (fullStart, valueStart, fullEnd) byte offsets where valueStart excludes a
+// named "prefix" capture group when present.
+func ReplaceLiteralPreservingPrefixFuncChanged(
+	re *regexp.Regexp,
+	input string,
+	placeholder string,
+	predicate func(fullStart, valueStart, fullEnd int) bool,
+) (string, bool) {
+	if re == nil || input == "" {
+		return input, false
+	}
+	return replaceLiteralPreservingPrefixIndexed(re, re.SubexpIndex("prefix"), input, placeholder, predicate)
+}
+
+func replaceLiteralPreservingPrefixIndexed(
+	re *regexp.Regexp,
+	prefixIdx int,
+	input string,
+	placeholder string,
+	predicate func(fullStart, valueStart, fullEnd int) bool,
+) (string, bool) {
 	if re == nil || input == "" {
 		return input, false
 	}
@@ -29,11 +55,11 @@ func ReplaceLiteralPreservingPrefixChanged(re *regexp.Regexp, input, placeholder
 	if len(matches) == 0 {
 		return input, false
 	}
-	prefixIdx := re.SubexpIndex("prefix")
 
 	var b strings.Builder
 	b.Grow(len(input))
 	last := 0
+	changed := false
 	for _, m := range matches {
 		fullStart, fullEnd := m[0], m[1]
 		if fullStart < last {
@@ -43,12 +69,64 @@ func ReplaceLiteralPreservingPrefixChanged(re *regexp.Regexp, input, placeholder
 		if prefixIdx > 0 && 2*prefixIdx+1 < len(m) && m[2*prefixIdx] >= 0 {
 			replaceStart = m[2*prefixIdx+1]
 		}
+		if predicate != nil && !predicate(fullStart, replaceStart, fullEnd) {
+			continue
+		}
 		b.WriteString(input[last:replaceStart])
 		b.WriteString(placeholder)
 		last = fullEnd
+		changed = true
+	}
+	if !changed {
+		return input, false
 	}
 	b.WriteString(input[last:])
 	return b.String(), true
+}
+
+// MatchPassesPattern evaluates a candidate match span text[valueStart:fullEnd] against the
+// pattern's optional Rule Validator and ±50 rune Context-Window Rule Guard (plus enclosing fieldKey).
+func MatchPassesPattern(p *CompiledPattern, text string, valueStart, fullEnd int, fieldKey string) bool {
+	if p == nil || valueStart < 0 || fullEnd > len(text) || valueStart >= fullEnd {
+		return false
+	}
+	if p.ValidatorFn != nil && !p.ValidatorFn(text[valueStart:fullEnd]) {
+		metrics.Default().IncDLPValidatorRejection(p.Validator)
+		return false
+	}
+	if len(p.ContextKeywords) > 0 && !hasContextKeywordLower(text, valueStart, fullEnd, p.contextKeywordsLower(), fieldKey) {
+		return false
+	}
+	return true
+}
+
+// firstValidMatch returns the first match substring satisfying p's validator and context guard.
+func firstValidMatch(p *CompiledPattern, text, fieldKey string) (string, bool) {
+	if p == nil || p.Regex == nil || text == "" {
+		return "", false
+	}
+	if p.ValidatorFn == nil && len(p.ContextKeywords) == 0 {
+		if loc := p.Regex.FindString(text); loc != "" {
+			return loc, true
+		}
+		return "", false
+	}
+	matches := p.Regex.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return "", false
+	}
+	prefixIdx := p.prefixIndex()
+	for _, m := range matches {
+		fullStart, fullEnd := m[0], m[1]
+		valueStart := fullStart
+		if prefixIdx > 0 && 2*prefixIdx+1 < len(m) && m[2*prefixIdx] >= 0 {
+			valueStart = m[2*prefixIdx+1]
+		}
+		if MatchPassesPattern(p, text, valueStart, fullEnd, fieldKey) {
+			return text[valueStart:fullEnd], true
+		}
+	}
+	return "", false
 }
 
 // Match represents a single non-mutating DLP rule detection without modifying input or triggering HITL.
@@ -94,7 +172,7 @@ func EvaluateAll(text string, patterns []CompiledPattern) []Match {
 			continue
 		}
 		for _, target := range targets {
-			if loc := p.Regex.FindString(target); loc != "" {
+			if loc, ok := firstValidMatch(p, target, ""); ok {
 				matchedRules[p.Name] = struct{}{}
 				evidence := loc
 				if len(evidence) > 64 {
@@ -140,16 +218,18 @@ const RedactedPlaceholder = "[REDACTED]"
 // SanitizeResult encapsulates the outcome of DLP inspection and sanitization.
 // Fields are ordered by alignment to eliminate internal struct padding.
 type SanitizeResult struct {
-	HITLRuleDetail *CompiledPattern
-	BlockingRule   string
-	HITLRule       string
-	Output         string
-	MaskedRules    []string
-	AuditedRules   []string
-	Blocked        bool
-	RequiresHITL   bool
-	Modified       bool
-	Audited        bool
+	HITLRuleDetail  *CompiledPattern
+	BlockingRule    string
+	HITLRule        string
+	Output          string
+	HITLRules       []string
+	HITLRuleDetails []CompiledPattern
+	MaskedRules     []string
+	AuditedRules    []string
+	Blocked         bool
+	RequiresHITL    bool
+	Modified        bool
+	Audited         bool
 }
 
 // CanonicalizePayload generates normalized variants of input to defeat single and double
@@ -204,6 +284,19 @@ func CanonicalizePayload(input string) []string {
 	return targets
 }
 
+// canonicalizeExtraVariants returns only decoded percent-encoding variants, returning nil with
+// zero allocations when '%' is absent from input.
+func canonicalizeExtraVariants(input string) []string {
+	if strings.IndexByte(input, '%') == -1 {
+		return nil
+	}
+	targets := CanonicalizePayload(input)
+	if len(targets) <= 1 {
+		return nil
+	}
+	return targets[1:]
+}
+
 // FormatPlaceholder returns a standardized semantic placeholder for a DLP pattern.
 // If custom is provided and not empty, it is used verbatim.
 // If custom is empty and name is provided, it generates "[REDACTED:NORMALIZED_NAME]".
@@ -252,16 +345,23 @@ func SanitizeForDirection(input string, patterns []CompiledPattern, dir RuleDire
 		return SanitizeResult{Output: input}
 	}
 
-	targets := CanonicalizePayload(input)
+	extraVariants := canonicalizeExtraVariants(input)
 
-	// Pass 1: Block rules take absolute precedence across all canonicalized variants
-	for _, target := range targets {
-		for i := range patterns {
-			p := &patterns[i]
-			if !p.Direction.AppliesTo(dir) {
-				continue
+	// Pass 1: Block rules take absolute precedence across input and canonicalized variants
+	for i := range patterns {
+		p := &patterns[i]
+		if !p.Direction.AppliesTo(dir) || p.Action != ActionBlock {
+			continue
+		}
+		if _, ok := firstValidMatch(p, input, ""); ok {
+			return SanitizeResult{
+				Blocked:      true,
+				BlockingRule: p.Name,
+				Output:       input,
 			}
-			if p.Action == ActionBlock && p.Regex != nil && p.Regex.MatchString(target) {
+		}
+		for _, target := range extraVariants {
+			if _, ok := firstValidMatch(p, target, ""); ok {
 				return SanitizeResult{
 					Blocked:      true,
 					BlockingRule: p.Name,
@@ -271,25 +371,54 @@ func SanitizeForDirection(input string, patterns []CompiledPattern, dir RuleDire
 		}
 	}
 
-	// Pass 1.5: HITL rules take precedence over mask and audit across all canonicalized variants
-	for _, target := range targets {
-		for i := range patterns {
-			p := &patterns[i]
-			if !p.Direction.AppliesTo(dir) {
-				continue
-			}
-			if p.Action == ActionHITL && p.Regex != nil && p.Regex.MatchString(target) {
-				return SanitizeResult{
-					RequiresHITL:   true,
-					HITLRule:       p.Name,
-					HITLRuleDetail: p,
-					Output:         input,
+	// Pass 1.5: Consolidated HITL escalation — collect all unique matching HITL rules
+	// so multi-rule payloads trigger exactly one Approval Grant (ADR-0067 / ADR-0075).
+	var hitlRules []string
+	var hitlDetails []CompiledPattern
+	var hitlSeen map[string]struct{}
+	for i := range patterns {
+		p := &patterns[i]
+		if !p.Direction.AppliesTo(dir) || p.Action != ActionHITL {
+			continue
+		}
+		matched := false
+		if _, ok := firstValidMatch(p, input, ""); ok {
+			matched = true
+		} else {
+			for _, target := range extraVariants {
+				if _, ok := firstValidMatch(p, target, ""); ok {
+					matched = true
+					break
 				}
 			}
 		}
+		if matched {
+			if hitlSeen == nil {
+				hitlSeen = make(map[string]struct{})
+			}
+			if _, dup := hitlSeen[p.Name]; !dup {
+				hitlSeen[p.Name] = struct{}{}
+				hitlRules = append(hitlRules, p.Name)
+				hitlDetails = append(hitlDetails, *p)
+			}
+		}
+	}
+	if len(hitlRules) > 0 {
+		first := hitlDetails[0]
+		return SanitizeResult{
+			RequiresHITL:    true,
+			HITLRule:        hitlRules[0],
+			HITLRuleDetail:  &first,
+			HITLRules:       hitlRules,
+			HITLRuleDetails: hitlDetails,
+			Output:          input,
+		}
 	}
 
-	return applyAuditAndMaskForDirection(input, targets, patterns, dir)
+	if len(extraVariants) == 0 {
+		return applyAuditAndMaskForDirection(input, nil, patterns, dir)
+	}
+	return applyAuditAndMaskForDirection(input, append([]string{input}, extraVariants...), patterns, dir)
 }
 
 // MaskForPreview redacts every non-audit rule match (mask, hitl, block) in input using semantic
@@ -308,12 +437,19 @@ func MaskForPreview(input string, patterns []CompiledPattern) string {
 			continue
 		}
 		placeholder := FormatPlaceholder(p.Name, p.Placeholder)
-		if updated, changed := ReplaceLiteralPreservingPrefixChanged(p.Regex, result, placeholder); changed {
+		var pred func(fullStart, valueStart, fullEnd int) bool
+		if p.ValidatorFn != nil || len(p.ContextKeywords) > 0 {
+			pat := p
+			pred = func(_, valueStart, fullEnd int) bool {
+				return MatchPassesPattern(pat, result, valueStart, fullEnd, "")
+			}
+		}
+		if updated, changed := ReplaceLiteralPreservingPrefixFuncChanged(p.Regex, result, placeholder, pred); changed {
 			result = updated
 			continue
 		}
 		for _, decoded := range targets[1:] {
-			if p.Regex.MatchString(decoded) {
+			if _, ok := firstValidMatch(p, decoded, ""); ok {
 				return placeholder
 			}
 		}
@@ -332,27 +468,39 @@ func applyAuditAndMaskForDirection(input string, targets []string, patterns []Co
 	if len(patterns) == 0 || input == "" {
 		return SanitizeResult{Output: input}
 	}
-	if len(targets) == 0 {
-		targets = CanonicalizePayload(input)
+	var extraVariants []string
+	if len(targets) > 1 {
+		extraVariants = targets[1:]
+	} else if len(targets) == 0 {
+		extraVariants = canonicalizeExtraVariants(input)
 	}
 
 	// Pass 2: Audit rules (monitor only, zero payload modification)
 	var auditedRules []string
 	var auditedSet map[string]struct{}
-	for _, target := range targets {
-		for i := range patterns {
-			p := &patterns[i]
-			if !p.Direction.AppliesTo(dir) {
-				continue
+	for i := range patterns {
+		p := &patterns[i]
+		if !p.Direction.AppliesTo(dir) || p.Action != ActionAudit {
+			continue
+		}
+		matched := false
+		if _, ok := firstValidMatch(p, input, ""); ok {
+			matched = true
+		} else {
+			for _, target := range extraVariants {
+				if _, ok := firstValidMatch(p, target, ""); ok {
+					matched = true
+					break
+				}
 			}
-			if p.Action == ActionAudit && p.Regex != nil && p.Regex.MatchString(target) {
-				if auditedSet == nil {
-					auditedSet = make(map[string]struct{})
-				}
-				if _, seen := auditedSet[p.Name]; !seen {
-					auditedSet[p.Name] = struct{}{}
-					auditedRules = append(auditedRules, p.Name)
-				}
+		}
+		if matched {
+			if auditedSet == nil {
+				auditedSet = make(map[string]struct{})
+			}
+			if _, seen := auditedSet[p.Name]; !seen {
+				auditedSet[p.Name] = struct{}{}
+				auditedRules = append(auditedRules, p.Name)
 			}
 		}
 	}
@@ -368,8 +516,15 @@ func applyAuditAndMaskForDirection(input string, targets []string, patterns []Co
 			continue
 		}
 		if p.Action != ActionBlock && p.Action != ActionHITL && p.Action != ActionAudit && p.Regex != nil {
-			placeholder := FormatPlaceholder(p.Name, p.Placeholder)
-			if updated, changed := ReplaceLiteralPreservingPrefixChanged(p.Regex, result, placeholder); changed {
+			placeholder := p.resolvedPlaceholder()
+			var pred func(fullStart, valueStart, fullEnd int) bool
+			if p.ValidatorFn != nil || len(p.ContextKeywords) > 0 {
+				pat := p
+				pred = func(_, valueStart, fullEnd int) bool {
+					return MatchPassesPattern(pat, result, valueStart, fullEnd, "")
+				}
+			}
+			if updated, changed := replaceLiteralPreservingPrefixIndexed(p.Regex, p.prefixIndex(), result, placeholder, pred); changed {
 				result = updated
 				modified = true
 				maskedRules = append(maskedRules, p.Name)

@@ -338,3 +338,56 @@ func TestApprovalStore_OwnerBinding_TTLRefresh_TOCTOU_AndCap(t *testing.T) {
 		t.Fatalf("expected ErrApprovalStoreFull at cap=2, got %v", err)
 	}
 }
+
+func TestDuckDBApprovalStore_MatchedRulesAndCWEs_HydrateAfterReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hitl_multi.duckdb")
+	db1, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	store1, err := NewApprovalStore(db1)
+	if err != nil {
+		_ = db1.Close()
+		t.Fatalf("store1: %v", err)
+	}
+	hash, _ := hitltypes.CanonicalArgsHash(map[string]any{"x": 1})
+	created, _, err := store1.GetOrCreatePending(context.Background(), &hitltypes.ApprovalRecord{
+		SessionID:    "sess_multi",
+		AgentName:    "agent_multi",
+		ToolName:     "deploy",
+		ArgsHash:     hash,
+		ThreatDomain: "DLP_POLICY",
+		CWE:          "CWE-200",
+		MatchedRules: []string{"rule:h1", "rule:h2", "rule:h3"},
+		MatchedCWEs:  []string{"CWE-200", "CWE-359"},
+	}, 5*time.Minute)
+	if err != nil {
+		_ = db1.Close()
+		t.Fatalf("GetOrCreatePending failed: %v", err)
+	}
+	_ = db1.Close()
+
+	db2, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+	store2, err := NewApprovalStore(db2)
+	if err != nil {
+		t.Fatalf("store2: %v", err)
+	}
+	pending, err := store2.ListPending(context.Background())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 hydrated pending approval, got len=%d err=%v", len(pending), err)
+	}
+	got := pending[0]
+	if got.ApprovalID != created.ApprovalID || got.CWE != "CWE-200" {
+		t.Fatalf("unexpected hydrated record: %+v", got)
+	}
+	if len(got.MatchedRules) != 3 || got.MatchedRules[2] != "rule:h3" {
+		t.Fatalf("expected MatchedRules hydrated, got %v", got.MatchedRules)
+	}
+	if len(got.MatchedCWEs) != 2 || got.MatchedCWEs[1] != "CWE-359" {
+		t.Fatalf("expected MatchedCWEs hydrated, got %v", got.MatchedCWEs)
+	}
+}

@@ -25,6 +25,8 @@ type pendingHITLItem struct {
 	RiskScore      float64        `json:"risk_score"`
 	ThreatDomain   string         `json:"threat_domain"`
 	CWE            string         `json:"cwe"`
+	MatchedRules   []string       `json:"matched_rules,omitempty"`
+	MatchedCWEs    []string       `json:"matched_cwes,omitempty"`
 	DecisionEngine string         `json:"decision_engine"`
 	CreatedAt      time.Time      `json:"created_at"`
 	ExpiresAt      time.Time      `json:"expires_at"`
@@ -206,21 +208,35 @@ func (a *AdminServer) handleHITLPending(w http.ResponseWriter, r *http.Request) 
 		if live == nil {
 			continue
 		}
-		items = append(items, buildPendingHITLItem(
+		item := buildPendingHITLItem(
 			"live", live.CallID, "", live.SessionID, live.AgentName, live.ClientName, live.ToolName,
 			live.Arguments, live.RiskScore, live.ThreatDomain, live.CWE, live.DecisionEngine,
 			live.CreatedAt, live.ExpiresAt,
-		))
+		)
+		if len(live.MatchedRules) > 0 {
+			item.MatchedRules = append([]string(nil), live.MatchedRules...)
+		}
+		if len(live.MatchedCWEs) > 0 {
+			item.MatchedCWEs = append([]string(nil), live.MatchedCWEs...)
+		}
+		items = append(items, item)
 	}
 	for _, rec := range deferred {
 		if rec == nil {
 			continue
 		}
-		items = append(items, buildPendingHITLItem(
+		item := buildPendingHITLItem(
 			"deferred", rec.ApprovalID, rec.ApprovalID, rec.SessionID, rec.AgentName, rec.ClientName, rec.ToolName,
 			rec.Arguments, rec.RiskScore, rec.ThreatDomain, rec.CWE, rec.DecisionEngine,
 			rec.CreatedAt, rec.ExpiresAt,
-		))
+		)
+		if len(rec.MatchedRules) > 0 {
+			item.MatchedRules = append([]string(nil), rec.MatchedRules...)
+		}
+		if len(rec.MatchedCWEs) > 0 {
+			item.MatchedCWEs = append([]string(nil), rec.MatchedCWEs...)
+		}
+		items = append(items, item)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

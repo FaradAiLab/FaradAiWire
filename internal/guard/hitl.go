@@ -294,6 +294,8 @@ func (d *HITLDispatcher) escalateToDeferred(
 		ClientName:     req.ClientName,
 		ThreatDomain:   req.ThreatDomain,
 		CWE:            req.CWE,
+		MatchedRules:   append([]string(nil), req.MatchedRules...),
+		MatchedCWEs:    append([]string(nil), req.MatchedCWEs...),
 		RiskScore:      req.RiskScore,
 		DecisionEngine: req.DecisionEngine,
 		Arguments:      req.Arguments,
@@ -572,7 +574,7 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 
 	// Broadcast to Web Console WebSocket channel
 	if wsHub != nil {
-		wsHub.Broadcast(map[string]interface{}{
+		payload := map[string]interface{}{
 			"type":            "HITL_APPROVAL_REQUIRED",
 			"call_id":         req.CallID,
 			"session_id":      req.SessionID,
@@ -585,7 +587,14 @@ func (d *HITLDispatcher) RequestApproval(ctx context.Context, req *HITLRequest) 
 			"decision_engine": req.DecisionEngine,
 			"created_at":      req.CreatedAt.Format(time.RFC3339),
 			"expires_at":      req.ExpiresAt.Format(time.RFC3339),
-		})
+		}
+		if len(req.MatchedRules) > 0 {
+			payload["matched_rules"] = append([]string(nil), req.MatchedRules...)
+		}
+		if len(req.MatchedCWEs) > 0 {
+			payload["matched_cwes"] = append([]string(nil), req.MatchedCWEs...)
+		}
+		wsHub.Broadcast(payload)
 	}
 
 	timer := time.NewTimer(timeout)
@@ -822,6 +831,12 @@ func cloneHITLRequest(req *HITLRequest) *HITLRequest {
 			argsCopy[k] = v
 		}
 		cp.Arguments = argsCopy
+	}
+	if req.MatchedRules != nil {
+		cp.MatchedRules = append([]string(nil), req.MatchedRules...)
+	}
+	if req.MatchedCWEs != nil {
+		cp.MatchedCWEs = append([]string(nil), req.MatchedCWEs...)
 	}
 	return &cp
 }

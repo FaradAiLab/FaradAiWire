@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/FaradAiLab/FaradAiWire/internal/config"
+	"github.com/FaradAiLab/FaradAiWire/internal/filter/dlp"
 	"github.com/FaradAiLab/FaradAiWire/internal/pathguard"
 	"github.com/FaradAiLab/FaradAiWire/internal/policy"
 )
@@ -141,9 +143,12 @@ func (a *AdminServer) reconcileAgentDLPFromDisk(ctx context.Context, agentName s
 	var diskPayload struct {
 		Enabled  bool `json:"enabled"`
 		Patterns []struct {
-			Name   string `json:"name"`
-			Regex  string `json:"regex"`
-			Action string `json:"action"`
+			Name            string   `json:"name"`
+			Regex           string   `json:"regex"`
+			Action          string   `json:"action"`
+			Direction       string   `json:"direction,omitempty"`
+			Validator       string   `json:"validator,omitempty"`
+			ContextKeywords []string `json:"context_keywords,omitempty"`
 		} `json:"patterns"`
 		ToolExemptions map[string]policy.ToolExemption `json:"tool_exemptions"`
 	}
@@ -169,12 +174,15 @@ func (a *AdminServer) reconcileAgentDLPFromDisk(ctx context.Context, agentName s
 	if err != nil {
 		for _, p := range diskPayload.Patterns {
 			cfg.CustomPatterns = append(cfg.CustomPatterns, policy.CustomPattern{
-				Name:   p.Name,
-				Regex:  p.Regex,
-				Action: policy.Action(p.Action),
+				Name:            p.Name,
+				Regex:           p.Regex,
+				Action:          policy.Action(p.Action),
+				Direction:       policy.Direction(p.Direction),
+				Validator:       p.Validator,
+				ContextKeywords: append([]string(nil), p.ContextKeywords...),
 			})
 		}
-		_ = store.SaveAgentConfig(ctx, cfg)
+		a.persistReconciledAgentDLP(ctx, agentName, store, cfg)
 		return cfg
 	}
 
@@ -188,17 +196,23 @@ func (a *AdminServer) reconcileAgentDLPFromDisk(ctx context.Context, agentName s
 	}
 
 	type patTracker struct {
-		name   string
-		regex  string
-		action string
-		used   bool
+		name            string
+		regex           string
+		action          string
+		direction       string
+		validator       string
+		contextKeywords []string
+		used            bool
 	}
 	trackers := make([]*patTracker, len(diskPayload.Patterns))
 	for i, p := range diskPayload.Patterns {
 		trackers[i] = &patTracker{
-			name:   p.Name,
-			regex:  p.Regex,
-			action: p.Action,
+			name:            p.Name,
+			regex:           p.Regex,
+			action:          p.Action,
+			direction:       p.Direction,
+			validator:       p.Validator,
+			contextKeywords: append([]string(nil), p.ContextKeywords...),
 		}
 	}
 
@@ -241,13 +255,63 @@ func (a *AdminServer) reconcileAgentDLPFromDisk(ctx context.Context, agentName s
 	for _, t := range trackers {
 		if !t.used {
 			cfg.CustomPatterns = append(cfg.CustomPatterns, policy.CustomPattern{
-				Name:   t.name,
-				Regex:  t.regex,
-				Action: policy.Action(t.action),
+				Name:            t.name,
+				Regex:           t.regex,
+				Action:          policy.Action(t.action),
+				Direction:       policy.Direction(t.direction),
+				Validator:       t.validator,
+				ContextKeywords: append([]string(nil), t.contextKeywords...),
 			})
 		}
 	}
 
-	_ = store.SaveAgentConfig(ctx, cfg)
+	a.persistReconciledAgentDLP(ctx, agentName, store, cfg)
 	return cfg
+}
+
+// persistReconciledAgentDLP validates and sanitizes disk-reconciled custom patterns before persisting.
+// Unknown validators are cleared (fail-closed unvalidated regex) and invalid regex entries are skipped.
+func (a *AdminServer) persistReconciledAgentDLP(ctx context.Context, agentName string, store policy.Store, cfg *policy.AgentPolicyConfig) {
+	if len(cfg.CustomPatterns) > 0 {
+		clean := make([]policy.CustomPattern, 0, len(cfg.CustomPatterns))
+		for _, cp := range cfg.CustomPatterns {
+			if cp.Regex == "" {
+				continue
+			}
+			if _, err := regexp.Compile(cp.Regex); err != nil {
+				slog.WarnContext(ctx, "Skipping invalid regex during disk DLP reconciliation",
+					slog.String("agent", agentName),
+					slog.String("pattern", cp.Name),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+			if cp.Validator != "" {
+				if _, _, ok := dlp.LookupValidator(cp.Validator); !ok {
+					slog.WarnContext(ctx, "Clearing unknown validator during disk DLP reconciliation (fail-closed regex retained)",
+						slog.String("agent", agentName),
+						slog.String("pattern", cp.Name),
+						slog.String("validator", cp.Validator),
+					)
+					cp.Validator = ""
+				}
+			}
+			clean = append(clean, cp)
+		}
+		cfg.CustomPatterns = clean
+	}
+
+	if err := policy.ValidateAgentPolicyConfig(cfg); err != nil {
+		slog.WarnContext(ctx, "Skipping DuckDB persistence of invalid reconciled DLP config",
+			slog.String("agent", agentName),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+	if err := store.SaveAgentConfig(ctx, cfg); err != nil {
+		slog.WarnContext(ctx, "Failed to persist reconciled DLP config to DuckDB",
+			slog.String("agent", agentName),
+			slog.String("error", err.Error()),
+		)
+	}
 }

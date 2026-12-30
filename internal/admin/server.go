@@ -216,7 +216,7 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 		hitl := s.getGuardHITL()
 		if hitl != nil {
 			for _, req := range hitl.ListPending() {
-				hub.SendDirect(client, map[string]interface{}{
+				payload := map[string]interface{}{
 					"type":            "HITL_APPROVAL_REQUIRED",
 					"call_id":         req.CallID,
 					"tool_name":       req.ToolName,
@@ -227,7 +227,14 @@ func NewAdminServer(deps AdminDependencies) *AdminServer {
 					"decision_engine": req.DecisionEngine,
 					"created_at":      req.CreatedAt.Format(time.RFC3339),
 					"expires_at":      req.ExpiresAt.Format(time.RFC3339),
-				})
+				}
+				if len(req.MatchedRules) > 0 {
+					payload["matched_rules"] = append([]string(nil), req.MatchedRules...)
+				}
+				if len(req.MatchedCWEs) > 0 {
+					payload["matched_cwes"] = append([]string(nil), req.MatchedCWEs...)
+				}
+				hub.SendDirect(client, payload)
 			}
 		}
 	})
@@ -511,7 +518,8 @@ func (a *AdminServer) Handler() http.Handler {
 	registerExactMethods(apiMux, "/admin/guards/models/{id}/install", a.handleGuardInstall, http.MethodPost)
 	registerExactMethods(apiMux, "/admin/guards/models/{id}/progress", a.handleGuardInstallProgress, http.MethodGet)
 
-	// DLP pattern rules, policy packs, recommendation & dry-run preview routes
+	// DLP pattern rules, validators, policy packs, recommendation & dry-run preview routes
+	apiMux.HandleFunc("GET /admin/dlp/validators", a.handleListDlpValidators)
 	apiMux.HandleFunc("GET /admin/dlp/rules", a.handleListDlpRules)
 	apiMux.HandleFunc("POST /admin/dlp/rules", a.handleCreateDlpRule)
 	apiMux.HandleFunc("GET /admin/dlp/rules/{id}", a.handleGetDlpRule)
