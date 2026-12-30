@@ -1,0 +1,7 @@
+User Notification Recorded: 2026-12-30T20:56:38+03:00
+Skill: literature-search-openalex
+
+The user has been notified to review the OpenAlex documentation and Terms of Use at:
+https://help.openalex.org/
+
+Always check the license of individual papers retrieved by this skill for any usage, redistribution, or modification restrictions.

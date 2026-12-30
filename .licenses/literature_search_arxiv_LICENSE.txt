@@ -1,0 +1,7 @@
+User Notification Recorded: 2026-12-30T20:56:38+03:00
+Skill: literature-search-arxiv
+
+The user has been notified to review the arXiv API Terms of Use at:
+https://info.arxiv.org/help/api/index.html
+
+Always check the license of individual papers retrieved by this skill for any usage, redistribution, or modification restrictions.
