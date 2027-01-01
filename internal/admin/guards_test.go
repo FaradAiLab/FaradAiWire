@@ -890,7 +890,7 @@ func TestGuardEndpoints_ConnectModel_ValidationAndOllamaSuccess(t *testing.T) {
 	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/tags" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"models":[{"name":"hf.co/faradailab/guard-qwen3guard:latest"}]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"hf.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF:Q8_0"}]}`))
 			return
 		}
 		http.NotFound(w, r)

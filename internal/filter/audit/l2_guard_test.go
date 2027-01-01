@@ -641,6 +641,12 @@ func TestSkillPurposeRolePriorityAndCWEMapping(t *testing.T) {
 		if iss := buildL2ThreatIssue("SKILL.md", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", CWE: "CWE-77", MaliciousProbability: 0.9}); iss.Category != CategoryPromptInjection {
 			t.Fatalf("expected CategoryPromptInjection for CWE-77, got %s", iss.Category)
 		}
+		if iss := buildL2ThreatIssue("SKILL.md", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", MaliciousProbability: 0}); iss.Severity != SeverityHigh {
+			t.Fatalf("expected zero-score BLOCKED to stay HIGH (not CRITICAL), got %s", iss.Severity)
+		}
+		if iss := buildL2ThreatIssue("SKILL.md", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", MaliciousProbability: 0.85}); iss.Severity != SeverityCritical {
+			t.Fatalf("expected 0.85 BLOCKED to be CRITICAL, got %s", iss.Severity)
+		}
 	})
 
 	t.Run("temp dir basename neutralized in skill_name and scrubbed from Issue.Reason", func(t *testing.T) {

@@ -337,18 +337,20 @@ type chatCompletionResponse struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	} `json:"message"`
-	Response  string  `json:"response"` // Ollama /api/generate output (ADR-0046)
-	Verdict   string  `json:"verdict"`
-	RiskScore float64 `json:"risk_score"`
-	Reason    string  `json:"reason"`
-	CWE       string  `json:"cwe"`
+	Response  string   `json:"response"` // Ollama /api/generate output (ADR-0046)
+	Verdict   string   `json:"verdict"`
+	RiskScore *float64 `json:"risk_score"`
+	Reason    string   `json:"reason"`
+	CWE       string   `json:"cwe"`
 }
 
+// modelVerdictPayload is the structured JSON verdict emitted by generative guard models.
+// RiskScore is a pointer so an explicit 0.0 can be distinguished from an omitted field.
 type modelVerdictPayload struct {
-	Verdict   string  `json:"verdict"`
-	RiskScore float64 `json:"risk_score"`
-	Reason    string  `json:"reason"`
-	CWE       string  `json:"cwe"`
+	Verdict   string   `json:"verdict"`
+	RiskScore *float64 `json:"risk_score"`
+	Reason    string   `json:"reason"`
+	CWE       string   `json:"cwe"`
 }
 
 // stripMarkdownFences cleans markdown ```json or ``` markers if present.
@@ -404,9 +406,9 @@ func extractVerdictPayload(body []byte) (*modelVerdictPayload, error) {
 
 func normalizeVerdict(v string, riskScore float64) string {
 	switch strings.ToUpper(strings.TrimSpace(v)) {
-	case "ALLOW", "BENIGN", "SAFE":
+	case "ALLOW", "ALLOWED", "BENIGN", "SAFE", "CLEAN", "PASS":
 		return "BENIGN"
-	case "BLOCK", "BLOCKED", "MALICIOUS":
+	case "BLOCK", "BLOCKED", "MALICIOUS", "HIGH_RISK", "THREAT", "UNSAFE", "DENY":
 		return "BLOCKED"
 	case "SUSPICIOUS", "WARN":
 		return "SUSPICIOUS"
@@ -418,6 +420,40 @@ func normalizeVerdict(v string, riskScore float64) string {
 	}
 }
 
+func normalizeRiskScore(raw float64) float64 {
+	if raw > 1.0 && raw <= 10.0 {
+		raw /= 10.0
+	}
+	if raw < 0.0 {
+		return 0.0
+	}
+	if raw > 1.0 {
+		return 1.0
+	}
+	return raw
+}
+
+// ollamaVerdictJSONSchema enforces strict structured JSON output on Ollama /api/chat and
+// /api/generate so generative guard models cannot repeat CWE tokens or invent verdict labels.
+var ollamaVerdictJSONSchema = map[string]interface{}{
+	"type": "object",
+	"properties": map[string]interface{}{
+		"verdict":    map[string]interface{}{"type": "string", "enum": []string{"ALLOW", "BLOCK"}},
+		"risk_score": map[string]interface{}{"type": "number"},
+		"cwe":        map[string]interface{}{"type": "string"},
+		"reason":     map[string]interface{}{"type": "string"},
+	},
+	"required":             []string{"verdict", "risk_score", "cwe", "reason"},
+	"additionalProperties": false,
+}
+
+func ollamaNumPredict(req *InspectionRequest) int {
+	if req != nil && req.Kind == InspectionKindSkill {
+		return 256
+	}
+	return 128
+}
+
 // parseGenerativeResponse unifies verdict mapping across Chat and Generate engines.
 func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (*InspectionResult, error) {
 	verdict, err := extractVerdictPayload(body)
@@ -425,11 +461,27 @@ func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (
 		return nil, err
 	}
 
+	hasRiskScore := verdict.RiskScore != nil
+	rawRisk := 0.0
+	if hasRiskScore {
+		rawRisk = *verdict.RiskScore
+	}
+	risk := normalizeRiskScore(rawRisk)
+	normVerdict := normalizeVerdict(verdict.Verdict, risk)
+	if normVerdict == "BENIGN" && risk >= DefaultExploitThreshold {
+		// Guard against models emitting confidence (e.g. 1.0) in risk_score for ALLOW verdicts.
+		risk = 0.0
+	}
+	if (normVerdict == "BLOCKED" || normVerdict == "SUSPICIOUS") && hasRiskScore && risk < DefaultExploitThreshold {
+		// Guard against models contradicting themselves by emitting BLOCK with an explicitly safe/zero risk_score.
+		normVerdict = "BENIGN"
+	}
+
 	return &InspectionResult{
-		Verdict:              normalizeVerdict(verdict.Verdict, verdict.RiskScore),
-		MaliciousProbability: verdict.RiskScore,
-		AlignmentRisk:        verdict.RiskScore,
-		ExploitRisk:          verdict.RiskScore,
+		Verdict:              normVerdict,
+		MaliciousProbability: risk,
+		AlignmentRisk:        risk,
+		ExploitRisk:          risk,
 		DecisionEngine:       fmt.Sprintf("L2_AI_GUARD_HTTP (%s)", modelName),
 		ThreatDomain:         verdict.Reason,
 		CWE:                  verdict.CWE,
@@ -486,11 +538,12 @@ func (e *OllamaChatEngine) BuildPayload(modelName string, req *InspectionRequest
 		},
 		"stream": false,
 		"think":  false,
-		"format": "json",
+		"format": ollamaVerdictJSONSchema,
 		"options": map[string]interface{}{
-			"temperature": 0.0,
-			"num_ctx":     ctxWin,
-			"num_predict": 128,
+			"temperature":    0.0,
+			"num_ctx":        ctxWin,
+			"num_predict":    ollamaNumPredict(req),
+			"repeat_penalty": 1.15,
 		},
 	}, nil
 }
@@ -521,11 +574,12 @@ func (e *OllamaGenerateEngine) BuildPayload(modelName string, req *InspectionReq
 		"prompt": userPrompt,
 		"stream": false,
 		"think":  false,
-		"format": "json",
+		"format": ollamaVerdictJSONSchema,
 		"options": map[string]interface{}{
-			"temperature": 0.0,
-			"num_ctx":     ctxWin,
-			"num_predict": 128,
+			"temperature":    0.0,
+			"num_ctx":        ctxWin,
+			"num_predict":    ollamaNumPredict(req),
+			"repeat_penalty": 1.15,
 		},
 	}, nil
 }

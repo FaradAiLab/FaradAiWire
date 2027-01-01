@@ -341,7 +341,7 @@ func buildL2ThreatIssue(filePath string, lineNum, endLineNum int, chunkIdx, tota
 	verdictUpper := strings.ToUpper(strings.TrimSpace(res.Verdict))
 	severity := SeverityHigh
 	if (verdictUpper == "BLOCKED" || verdictUpper == "THREAT" || verdictUpper == "MALICIOUS") &&
-		(res.MaliciousProbability >= 0.80 || res.MaliciousProbability == 0) {
+		res.MaliciousProbability >= 0.80 {
 		severity = SeverityCritical
 	}
 

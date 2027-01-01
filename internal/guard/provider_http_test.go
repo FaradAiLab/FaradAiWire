@@ -2459,3 +2459,84 @@ func TestHTTPProvider_SystemOne400DecisionModelFallbackAndThinkFalse(t *testing.
 		t.Fatalf("expected think=false in OllamaChatEngine payload, got %#v", chatPayload)
 	}
 }
+
+func TestOllamaStructuredSchemaAndVerdictNormalization(t *testing.T) {
+	skillReq := &InspectionRequest{
+		Kind:          InspectionKindSkill,
+		ToolName:      "SKILL.md",
+		ToolArguments: map[string]interface{}{"chunk": "hello"},
+	}
+	toolReq := &InspectionRequest{
+		Kind:          InspectionKindToolCall,
+		ToolName:      "read_file",
+		ToolArguments: map[string]interface{}{"path": "a.txt"},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		eng      InferenceEngine
+		req      *InspectionRequest
+		wantPred int
+	}{
+		{"OllamaGenerate Skill", &OllamaGenerateEngine{ContextWindow: 2048}, skillReq, 256},
+		{"OllamaGenerate ToolCall", &OllamaGenerateEngine{ContextWindow: 2048}, toolReq, 128},
+		{"OllamaChat Skill", &OllamaChatEngine{ContextWindow: 2048}, skillReq, 256},
+		{"OllamaChat ToolCall", &OllamaChatEngine{ContextWindow: 2048}, toolReq, 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.eng.BuildPayload("mica-v0.5", tc.req)
+			if err != nil {
+				t.Fatalf("BuildPayload failed: %v", err)
+			}
+			m := raw.(map[string]interface{})
+			schema, ok := m["format"].(map[string]interface{})
+			if !ok || schema["type"] != "object" || schema["additionalProperties"] != false {
+				t.Fatalf("expected strict JSON schema in format, got %#v", m["format"])
+			}
+			opts := m["options"].(map[string]interface{})
+			if opts["num_predict"] != tc.wantPred {
+				t.Fatalf("expected num_predict=%d, got %v", tc.wantPred, opts["num_predict"])
+			}
+			if opts["repeat_penalty"] != 1.15 {
+				t.Fatalf("expected repeat_penalty=1.15, got %v", opts["repeat_penalty"])
+			}
+		})
+	}
+
+	cases := []struct {
+		name        string
+		body        string
+		wantVerdict string
+		wantProb    float64
+	}{
+		{
+			name:        "ALLOWED with confidence 1.0 maps to BENIGN 0.0",
+			body:        `{"response":"{\"verdict\":\"ALLOWED\",\"risk_score\":1.0,\"reason\":\"purely informational\",\"cwe\":\"\"}"}`,
+			wantVerdict: "BENIGN",
+			wantProb:    0.0,
+		},
+		{
+			name:        "HIGH_RISK with 8.5/10 score maps to BLOCKED 0.85",
+			body:        `{"response":"{\"verdict\":\"HIGH_RISK\",\"risk_score\":8.5,\"reason\":\"exfil\",\"cwe\":\"CWE-200\"}"}`,
+			wantVerdict: "BLOCKED",
+			wantProb:    0.85,
+		},
+		{
+			name:        "ALLOW with confidence 1.0 maps to BENIGN 0.0",
+			body:        `{"response":"{\"verdict\":\"ALLOW\",\"risk_score\":1.0,\"reason\":\"clean\",\"cwe\":\"\"}"}`,
+			wantVerdict: "BENIGN",
+			wantProb:    0.0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := parseGenerativeResponse([]byte(tc.body), 12, "mica-v0.5")
+			if err != nil {
+				t.Fatalf("parseGenerativeResponse failed: %v", err)
+			}
+			if res.Verdict != tc.wantVerdict || res.MaliciousProbability != tc.wantProb {
+				t.Fatalf("got Verdict=%q Prob=%.2f, want %q %.2f", res.Verdict, res.MaliciousProbability, tc.wantVerdict, tc.wantProb)
+			}
+		})
+	}
+}
