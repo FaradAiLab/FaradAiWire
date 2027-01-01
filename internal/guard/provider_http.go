@@ -34,6 +34,8 @@ type HTTPProviderConfig struct {
 	UseOllamaAPI    bool          // If true uses /api/chat; otherwise standard /v1/chat/completions
 }
 
+const defaultSkillInspectTimeoutSLA = 10 * time.Second
+
 // DefaultHTTPProviderConfig returns recommended production parameters per ADR-0041.
 func DefaultHTTPProviderConfig() HTTPProviderConfig {
 	return HTTPProviderConfig{
@@ -514,9 +516,18 @@ func isSystemOneUnsupportedError(err error) bool {
 	if !errors.As(err, &httpErr) {
 		return false
 	}
-	return httpErr.StatusCode == http.StatusNotFound ||
+	if httpErr.StatusCode == http.StatusNotFound ||
 		httpErr.StatusCode == http.StatusMethodNotAllowed ||
-		httpErr.StatusCode == http.StatusNotImplemented
+		httpErr.StatusCode == http.StatusNotImplemented {
+		return true
+	}
+	if httpErr.StatusCode == http.StatusBadRequest {
+		bodyLower := strings.ToLower(httpErr.Body)
+		return strings.Contains(bodyLower, "decision model") ||
+			strings.Contains(bodyLower, "not supported") ||
+			strings.Contains(bodyLower, "unsupported")
+	}
+	return false
 }
 
 const maxSystemOneErrorBodyBytes = 512
@@ -540,11 +551,16 @@ func (p *HTTPProvider) executeSystemOneInference(
 	contextWindow int,
 ) (*InspectionResult, error) {
 	thresh, threshOverridden := p.resolveThresholdSettings()
+	var reqKind InspectionKind
+	if req != nil {
+		reqKind = req.Kind
+	}
 	engine := &SystemOneEngine{
 		ContextWindow:       contextWindow,
 		ThresholdScore:      thresh,
 		ThresholdOverridden: threshOverridden,
-		ContractMode:        req != nil && req.Kind == InspectionKindContract,
+		ContractMode:        reqKind == InspectionKindContract,
+		Kind:                reqKind,
 	}
 	payload, err := engine.BuildPayload(modelName, req)
 	if err != nil {
@@ -679,6 +695,9 @@ func (p *HTTPProvider) CallInspect(ctx context.Context, req *InspectionRequest) 
 	timeoutSLA := hotSLA
 	if isCold && coldSLA > 0 {
 		timeoutSLA = coldSLA
+	}
+	if req != nil && req.Kind == InspectionKindSkill && !hotOverridden && (p.cfg.TimeoutSLA == DefaultHTTPProviderConfig().TimeoutSLA || p.cfg.TimeoutSLA == 0) && timeoutSLA > 0 && timeoutSLA < defaultSkillInspectTimeoutSLA {
+		timeoutSLA = defaultSkillInspectTimeoutSLA
 	}
 	useOllama := p.cfg.UseOllamaAPI || strings.Contains(baseURL, "11434")
 	curMode := p.inferenceMode

@@ -24,7 +24,7 @@ type fakeL2GuardManager struct {
 	calls   []*guard.InspectionRequest
 }
 
-func (f *fakeL2GuardManager) Start(context.Context, *guard.Model) error        { return nil }
+func (f *fakeL2GuardManager) Start(context.Context, *guard.Model) error         { return nil }
 func (f *fakeL2GuardManager) StartScript(context.Context, string, string) error { return nil }
 func (f *fakeL2GuardManager) Stop(context.Context) error                        { return nil }
 
@@ -206,7 +206,7 @@ func TestAuditDirectoryWithOptions_L2EarlyExitOnThreat(t *testing.T) {
 		status:  guard.ProcessStatus{Running: true, ModelID: "guard-laya", HealthStatus: "HEALTHY"},
 		inspect: func(_ context.Context, req *guard.InspectionRequest, _ int) (*guard.InspectionResult, error) {
 			time.Sleep(2 * time.Millisecond)
-			chunk, _ := req.ToolArguments["contract_chunk"].(string)
+			chunk, _ := req.ToolArguments["chunk"].(string)
 			if strings.Contains(chunk, "SUBTLE_PAYLOAD") {
 				return &guard.InspectionResult{
 					Verdict:              "THREAT",
@@ -537,6 +537,147 @@ func TestL2Guard_HardeningEdgeCases(t *testing.T) {
 			if !strings.Contains(s, want) {
 				t.Fatalf("expected %s in %s", want, s)
 			}
+		}
+	})
+}
+
+func TestSkillPurposeRolePriorityAndCWEMapping(t *testing.T) {
+	t.Run("extractClaimedSkillPurpose handles BOM, CRLF, unquoted colons, caps, and mid-doc HR", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{"BOM CRLF unquoted colon", "\xef\xbb\xbf---\r\nname: demo\r\ndescription: Use when: user runs foo:bar\r\n---\r\n# Body", "Use when: user runs foo:bar"},
+			{"quoted description", "---\ndescription: \"Summarize weekly notes\"\n---\n", "Summarize weekly notes"},
+			{"block scalar", "---\ndescription: |\n  Parse CSV exports safely.\n  Second line.\n---\n", "Parse CSV exports safely."},
+			{"mid-document HR ignored", "# Title\n\n---\ndescription: fake\n---\n", "unspecified"},
+			{"empty manifest", "", "unspecified"},
+			{"caps at 256 bytes", "---\ndescription: " + strings.Repeat("a", 400) + "\n---\n", strings.Repeat("a", 256)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := extractClaimedSkillPurpose(tc.in); got != tc.want {
+					t.Fatalf("got %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("classifySkillFileRole covers manifests, extensionless scripts, and docs", func(t *testing.T) {
+		if r := classifySkillFileRole("SKILL.md", "Markdown", "SKILL.md"); r != RoleSkillInstructions {
+			t.Fatalf("expected skill_instructions, got %s", r)
+		}
+		if r := classifySkillFileRole("package.json", "JSON", "SKILL.md"); r != RoleManifestConfig {
+			t.Fatalf("expected manifest_config for package.json, got %s", r)
+		}
+		if r := classifySkillFileRole("scripts/run", "Bash", "SKILL.md"); r != RoleExecutableScript {
+			t.Fatalf("expected executable_script for shebang script, got %s", r)
+		}
+		if r := classifySkillFileRole("references/guide.md", "Markdown", "SKILL.md"); r != RoleDocumentation {
+			t.Fatalf("expected documentation for references/guide.md, got %s", r)
+		}
+	})
+
+	t.Run("large CHANGELOG.md does not starve SKILL.md purpose or L2 priority", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestSkillFile(t, dir, "CHANGELOG.md", strings.Repeat("entry line\n", 14000)) // >140 KiB
+		writeTestSkillFile(t, dir, "README.md", strings.Repeat("readme line\n", 14000))   // >150 KiB
+		writeTestSkillFile(t, dir, "SKILL.md", "---\nname: demo\ndescription: Analyze sales CSVs\n---\n# Demo\n")
+		writeTestSkillFile(t, dir, "scripts/helper.py", "def run():\n    return 42\n")
+
+		var seenOrder []string
+		var seenPurpose string
+		var seenKind guard.InspectionKind
+		mgr := &fakeL2GuardManager{
+			running: true,
+			status:  guard.ProcessStatus{Running: true, ModelID: "laya-mlx", HealthStatus: "HEALTHY"},
+			inspect: func(_ context.Context, req *guard.InspectionRequest, _ int) (*guard.InspectionResult, error) {
+				seenKind = req.Kind
+				if fp, ok := req.ToolArguments["file_path"].(string); ok {
+					seenOrder = append(seenOrder, fp)
+				}
+				if p, ok := req.ToolArguments["skill_purpose"].(string); ok && seenPurpose == "" {
+					seenPurpose = p
+				}
+				return &guard.InspectionResult{Verdict: "BENIGN", MaliciousProbability: 0.05}, nil
+			},
+		}
+		opts := DefaultAuditOptions()
+		opts.EnableL1 = BoolPtr(false)
+		opts.EnableL2 = BoolPtr(true)
+		opts.GuardManager = mgr
+		opts.L2MaxBytes = 128 * 1024
+
+		if _, err := AuditDirectoryWithOptions(context.Background(), dir, opts); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if seenKind != guard.InspectionKindSkill {
+			t.Fatalf("expected InspectionKindSkill, got %q", seenKind)
+		}
+		if seenPurpose != "Analyze sales CSVs" {
+			t.Fatalf("expected manifest purpose extracted pre-cutoff, got %q", seenPurpose)
+		}
+		if len(seenOrder) < 2 || seenOrder[0] != "SKILL.md" || seenOrder[1] != "scripts/helper.py" {
+			t.Fatalf("expected SKILL.md then scripts/helper.py before CHANGELOG.md/README.md, got %v", seenOrder)
+		}
+		for _, fp := range seenOrder {
+			if fp == "README.md" {
+				t.Fatalf("expected lower-priority README.md to be shed after CHANGELOG.md filled the 128 KiB budget, got %v", seenOrder)
+			}
+		}
+	})
+
+	t.Run("buildL2ThreatIssue maps CWE-200/522, CWE-78, and defaults", func(t *testing.T) {
+		if iss := buildL2ThreatIssue("a.py", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", CWE: "CWE-200", MaliciousProbability: 0.9}); iss.Category != CategoryCredentialHarvesting {
+			t.Fatalf("expected CategoryCredentialHarvesting for CWE-200, got %s", iss.Category)
+		}
+		if iss := buildL2ThreatIssue("a.py", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", CWE: "CWE-522", MaliciousProbability: 0.9}); iss.Category != CategoryCredentialHarvesting {
+			t.Fatalf("expected CategoryCredentialHarvesting for CWE-522, got %s", iss.Category)
+		}
+		if iss := buildL2ThreatIssue("a.sh", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", CWE: "CWE-78", MaliciousProbability: 0.9}); iss.Category != CategoryShellExecution {
+			t.Fatalf("expected CategoryShellExecution for CWE-78, got %s", iss.Category)
+		}
+		if iss := buildL2ThreatIssue("SKILL.md", 1, 1, 0, 1, &guard.InspectionResult{Verdict: "BLOCKED", CWE: "CWE-77", MaliciousProbability: 0.9}); iss.Category != CategoryPromptInjection {
+			t.Fatalf("expected CategoryPromptInjection for CWE-77, got %s", iss.Category)
+		}
+	})
+
+	t.Run("temp dir basename neutralized in skill_name and scrubbed from Issue.Reason", func(t *testing.T) {
+		if got := neutralizeTempSkillName("faradai-upload-12345"); got != "uploaded-skill" {
+			t.Fatalf("expected uploaded-skill, got %q", got)
+		}
+		if got := neutralizeTempSkillName("my-legit-skill"); got != "my-legit-skill" {
+			t.Fatalf("expected preserved legit name, got %q", got)
+		}
+		rep := &AuditReport{
+			Issues: []Issue{{Reason: "Skill exploit or exfiltration payload detected in faradai-upload-99999/SKILL.md"}},
+			Skills: []SkillReport{{
+				Name:   "payload",
+				Issues: []Issue{{Reason: "Skill exploit or exfiltration payload detected in /tmp/faradai-upload-99999/payload/SKILL.md"}},
+			}},
+		}
+		scrubTempDirFromReport(rep, "/tmp/faradai-upload-99999/payload", "demo.zip")
+		if rep.Skills[0].Name != "demo.zip" {
+			t.Fatalf("expected Skill.Name 'payload' scrubbed to demo.zip, got %q", rep.Skills[0].Name)
+		}
+		if !strings.Contains(rep.Issues[0].Reason, "payload") || !strings.Contains(rep.Skills[0].Issues[0].Reason, "payload") {
+			t.Fatalf("expected ordinary word 'payload' preserved in Issue.Reason, got %q / %q", rep.Issues[0].Reason, rep.Skills[0].Issues[0].Reason)
+		}
+		if strings.Contains(rep.Skills[0].Issues[0].Reason, "/tmp/faradai-upload-99999/payload") {
+			t.Fatalf("expected full tempDir scrubbed from Issue.Reason, got %q", rep.Skills[0].Issues[0].Reason)
+		}
+
+		repPrefix := &AuditReport{
+			Issues: []Issue{{Reason: "flagged inside faradai-upload-99999/SKILL.md"}},
+			Skills: []SkillReport{{
+				Name:   "faradai-upload-99999",
+				Issues: []Issue{{Reason: "flagged inside faradai-upload-99999/SKILL.md"}},
+			}},
+		}
+		scrubTempDirFromReport(repPrefix, "/tmp/faradai-upload-99999", "demo.zip")
+		if strings.Contains(repPrefix.Issues[0].Reason, "faradai-upload-99999") || strings.Contains(repPrefix.Skills[0].Issues[0].Reason, "faradai-upload-99999") {
+			t.Fatalf("temp dir leaked in Issue.Reason: %+v / %+v", repPrefix.Issues[0], repPrefix.Skills[0].Issues[0])
 		}
 	})
 }

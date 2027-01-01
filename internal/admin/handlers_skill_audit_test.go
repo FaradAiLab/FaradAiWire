@@ -418,7 +418,7 @@ type fakeSkillAuditGuardManager struct {
 	calls   int
 }
 
-func (f *fakeSkillAuditGuardManager) Start(context.Context, *guard.Model) error        { return nil }
+func (f *fakeSkillAuditGuardManager) Start(context.Context, *guard.Model) error         { return nil }
 func (f *fakeSkillAuditGuardManager) StartScript(context.Context, string, string) error { return nil }
 func (f *fakeSkillAuditGuardManager) Stop(context.Context) error                        { return nil }
 func (f *fakeSkillAuditGuardManager) IsRunning() bool {
@@ -568,7 +568,7 @@ func TestSkillAuditHandlers_L2CapabilitiesAndLayers(t *testing.T) {
 			running: true,
 			status:  guard.ProcessStatus{Running: true, ModelID: "guard-laya", HealthStatus: "HEALTHY"},
 			inspect: func(_ context.Context, req *guard.InspectionRequest, _ int) (*guard.InspectionResult, error) {
-				chunk, _ := req.ToolArguments["contract_chunk"].(string)
+				chunk, _ := req.ToolArguments["chunk"].(string)
 				if strings.Contains(chunk, "SEMANTIC_TRAP") {
 					return &guard.InspectionResult{Verdict: "THREAT", MaliciousProbability: 0.88, ThreatDomain: "Prompt hijack", CWE: "CWE-77"}, nil
 				}

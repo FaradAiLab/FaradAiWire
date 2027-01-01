@@ -312,7 +312,8 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 	}
 
 	var skillTexts [][]skillTextFile
-	var skillBytesRetained []int
+	var skillRoleBytes [][4]int
+	var skillPurposes []string
 	l2MaxBytes := opts.L2MaxBytes
 	if l2MaxBytes <= 0 {
 		l2MaxBytes = DefaultL2MaxBytesPerSkill
@@ -320,7 +321,11 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 	l1Failed := false
 	if enableL2 {
 		skillTexts = make([][]skillTextFile, len(plan.Skills))
-		skillBytesRetained = make([]int, len(plan.Skills))
+		skillRoleBytes = make([][4]int, len(plan.Skills))
+		skillPurposes = make([]string, len(plan.Skills))
+		for i := range skillPurposes {
+			skillPurposes[i] = "unspecified"
+		}
 	}
 
 	targetIssuesEmitted := 0
@@ -440,28 +445,48 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 				report.FilesByLanguage[df.Language]++
 
 				if enableL2 && !l1Failed && len(content) > 0 {
-					rem := l2MaxBytes - skillBytesRetained[sIdx]
-					if rem <= 0 {
+					// Extract Claimed Skill Purpose BEFORE the 128 KiB cutoff so large alphabetical
+					// files (e.g., CHANGELOG.md) never starve SKILL.md / lowercase skill.md.
+					if dSkill.Manifest != "" && df.RelPath == dSkill.Manifest {
+						skillPurposes[sIdx] = extractClaimedSkillPurpose(content)
+					}
+					role := classifySkillFileRole(df.RelPath, df.Language, dSkill.Manifest)
+					roleIdx := skillFileRolePriority(role) - 1
+					if roleIdx < 0 {
+						roleIdx = 0
+					} else if roleIdx > 3 {
+						roleIdx = 3
+					}
+					used := 0
+					for k := 0; k <= roleIdx; k++ {
+						used += skillRoleBytes[sIdx][k]
+					}
+					rem := l2MaxBytes - used
+					switch {
+					case rem <= 0:
 						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
 							RelPath:  df.RelPath,
 							Language: df.Language,
+							Role:     role,
 							NonEmpty: true,
 						})
-					} else if len(content) > rem {
+					case len(content) > rem:
 						clipped := truncateUTF8Bytes(content, rem)
-						skillBytesRetained[sIdx] += len(clipped)
+						skillRoleBytes[sIdx][roleIdx] += len(clipped)
 						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
 							RelPath:       df.RelPath,
 							Language:      df.Language,
+							Role:          role,
 							Content:       clipped,
 							NonEmpty:      true,
 							ByteTruncated: true,
 						})
-					} else {
-						skillBytesRetained[sIdx] += len(content)
+					default:
+						skillRoleBytes[sIdx][roleIdx] += len(content)
 						skillTexts[sIdx] = append(skillTexts[sIdx], skillTextFile{
 							RelPath:  df.RelPath,
 							Language: df.Language,
+							Role:     role,
 							Content:  content,
 							NonEmpty: true,
 						})
@@ -508,6 +533,9 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 			}
 		}
 
+		if enableL2 && !l1Failed && len(skillTexts[sIdx]) > 0 {
+			skillTexts[sIdx] = retainSkillTextsByPriority(skillTexts[sIdx], l2MaxBytes)
+		}
 		if enableL1 {
 			sr.Verdict = computeSkillVerdict(sr.Issues, sr.UnscannedFiles, failRank, len(disabledList) > 0, sr.IssuesTruncated, skillDroppedFailed)
 			if sr.Verdict == VerdictFailed || skillDroppedFailed {
@@ -569,6 +597,7 @@ func AuditDirectoryWithOptions(ctx context.Context, root string, opts AuditOptio
 				ctx,
 				opts.GuardManager,
 				report.Skills[sIdx].Name,
+				skillPurposes[sIdx],
 				skillTexts[sIdx],
 				opts.L2MaxBytes,
 				opts.L2MaxChunks,
@@ -676,6 +705,15 @@ func AuditUploadedDir(ctx context.Context, dir, displayTarget string, opts Audit
 	return report, nil
 }
 
+func isEphemeralTempBase(name string) bool {
+	for _, prefix := range []string{"faradai-upload-", "faradai-inline-", "faradai-audit-"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func scrubTempDirFromReport(report *AuditReport, tmpDir, displayTarget string) {
 	if report == nil {
 		return
@@ -684,18 +722,20 @@ func scrubTempDirFromReport(report *AuditReport, tmpDir, displayTarget string) {
 		report.Target = displayTarget
 		report.RootPath = displayTarget
 	}
+	replacement := displayTarget
+	if replacement == "" {
+		replacement = "uploaded-target"
+	}
 	base := filepath.Base(tmpDir)
+	realDir := ""
 	realBase := ""
 	if resolved, err := filepath.EvalSymlinks(tmpDir); err == nil {
+		realDir = resolved
 		realBase = filepath.Base(resolved)
 	}
 	replaceName := func(s string) string {
 		if s == "" {
 			return s
-		}
-		replacement := displayTarget
-		if replacement == "" {
-			replacement = "uploaded-target"
 		}
 		out := s
 		if base != "" && base != "." && base != "/" {
@@ -706,8 +746,33 @@ func scrubTempDirFromReport(report *AuditReport, tmpDir, displayTarget string) {
 		}
 		return out
 	}
+	replaceReason := func(s string) string {
+		if s == "" {
+			return s
+		}
+		out := s
+		if tmpDir != "" && tmpDir != "." && tmpDir != "/" {
+			out = strings.ReplaceAll(out, tmpDir, replacement)
+		}
+		if realDir != "" && realDir != "." && realDir != "/" && realDir != tmpDir {
+			out = strings.ReplaceAll(out, realDir, replacement)
+		}
+		if isEphemeralTempBase(base) {
+			out = strings.ReplaceAll(out, base, replacement)
+		}
+		if realBase != "" && realBase != base && isEphemeralTempBase(realBase) {
+			out = strings.ReplaceAll(out, realBase, replacement)
+		}
+		return out
+	}
+	for i := range report.Issues {
+		report.Issues[i].Reason = replaceReason(report.Issues[i].Reason)
+	}
 	for i := range report.Skills {
 		report.Skills[i].Name = replaceName(report.Skills[i].Name)
+		for j := range report.Skills[i].Issues {
+			report.Skills[i].Issues[j].Reason = replaceReason(report.Skills[i].Issues[j].Reason)
+		}
 		for j := range report.Skills[i].UnscannedFiles {
 			report.Skills[i].UnscannedFiles[j].Skill = replaceName(report.Skills[i].UnscannedFiles[j].Skill)
 		}

@@ -98,6 +98,15 @@ var validatorRegistry = map[string]validatorEntry{
 		},
 		fn: ValidateIBANMod97,
 	},
+	"shell_cmd_substitution": {
+		meta: ValidatorMeta{
+			ID:          "shell_cmd_substitution",
+			Label:       "Shell Command Substitution",
+			Category:    ValidatorCategoryCore,
+			Description: "Distinguishes executable backtick/subshell command substitutions from Markdown inline code identifiers.",
+		},
+		fn: ValidateShellCmdSubstitution,
+	},
 	"tr_tckn": {
 		meta: ValidatorMeta{
 			ID:          "tr_tckn",
@@ -530,6 +539,203 @@ func ValidateTRTCKN(match string) bool {
 		total += d[i]
 	}
 	return total%10 == d[10]
+}
+
+var zeroArgShellCommands = map[string]struct{}{
+	"whoami": {}, "uname": {}, "printenv": {}, "hostname": {}, "ifconfig": {}, "pwd": {},
+}
+
+var multiTokenShellCommands = map[string]struct{}{
+	"sh": {}, "bash": {}, "zsh": {}, "dash": {}, "ksh": {},
+	"cmd": {}, "cmd.exe": {}, "powershell": {}, "powershell.exe": {},
+	"curl": {}, "wget": {}, "nc": {}, "ncat": {}, "socat": {},
+	"cat": {}, "head": {}, "tail": {}, "grep": {}, "awk": {}, "sed": {},
+	"find": {}, "xargs": {}, "rm": {}, "cp": {}, "mv": {}, "chmod": {},
+	"chown": {}, "kill": {}, "pkill": {}, "ls": {}, "ps": {}, "id": {},
+	"whoami": {}, "uname": {}, "hostname": {}, "env": {}, "printenv": {},
+	"base64": {}, "openssl": {}, "python": {}, "python2": {}, "python3": {},
+	"perl": {}, "ruby": {}, "node": {}, "php": {}, "dig": {}, "nslookup": {}, "ping": {},
+	"sudo": {}, "su": {}, "ssh": {}, "scp": {}, "eval": {}, "exec": {},
+	"tar": {}, "dd": {}, "tee": {}, "echo": {}, "source": {},
+}
+
+func isPathPrefixedExecutable(tok string) bool {
+	if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") {
+		return len(tok) > 2
+	}
+	return strings.HasPrefix(tok, "/bin/") ||
+		strings.HasPrefix(tok, "/usr/bin/") ||
+		strings.HasPrefix(tok, "/sbin/") ||
+		strings.HasPrefix(tok, "/usr/sbin/")
+}
+
+// nextShellToken returns the first whitespace-delimited token and the remaining suffix
+// without allocating a slice like strings.Fields.
+func nextShellToken(s string) (tok, rest string) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	s = s[i:]
+	if s == "" {
+		return "", ""
+	}
+	j := 0
+	for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+		j++
+	}
+	return s[:j], s[j:]
+}
+
+func isEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func stripLeadingEnvAndEscape(s string) (first, rest string) {
+	rem := s
+	for {
+		tok, next := nextShellToken(rem)
+		if tok == "" {
+			return "", ""
+		}
+		if isEnvAssignment(tok) {
+			rem = next
+			continue
+		}
+		if len(tok) > 1 && tok[0] == '\\' {
+			tok = tok[1:]
+		}
+		return tok, next
+	}
+}
+
+var pipeSinkShellCommands = map[string]struct{}{
+	"sh": {}, "bash": {}, "zsh": {}, "dash": {}, "ksh": {},
+	"python": {}, "python2": {}, "python3": {}, "perl": {}, "ruby": {},
+	"node": {}, "php": {}, "eval": {}, "exec": {}, "xargs": {},
+	"tee": {}, "nc": {}, "ncat": {}, "socat": {}, "base64": {},
+	"openssl": {}, "env": {}, "cat": {}, "grep": {}, "awk": {}, "sed": {},
+}
+
+func isRecognizedShellSegment(seg string, allowPipeSink bool) bool {
+	first, rest := stripLeadingEnvAndEscape(strings.TrimSpace(seg))
+	if first == "" {
+		return false
+	}
+	if isPathPrefixedExecutable(first) {
+		return true
+	}
+	base := first
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	lower := strings.ToLower(base)
+	second, _ := nextShellToken(rest)
+	if second == "" {
+		if _, ok := zeroArgShellCommands[lower]; ok {
+			return true
+		}
+		if allowPipeSink {
+			_, ok := pipeSinkShellCommands[lower]
+			return ok
+		}
+		return false
+	}
+	_, ok := multiTokenShellCommands[lower]
+	return ok
+}
+
+func hasShellRedirection(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '>' && c != '<' {
+			continue
+		}
+		// Ignore arrows (->, =>) and comparison operators (<=, >=).
+		if c == '>' && i > 0 && (s[i-1] == '-' || s[i-1] == '=') {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '=' {
+			continue
+		}
+		// Ignore type-parameter generics like Array<string> or Record<string, number>.
+		if c == '<' && i > 0 && isIdentChar(s[i-1]) {
+			if closeIdx := strings.IndexByte(s[i+1:], '>'); closeIdx >= 0 {
+				inside := s[i+1 : i+1+closeIdx]
+				if !strings.ContainsAny(inside, "/\\;|") {
+					i = i + 1 + closeIdx
+					continue
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// ValidateShellCmdSubstitution filters candidate command-substitution matches so Markdown
+// inline identifiers (e.g., `y_test`, `tier_data`, `zero_division`, bare `id`, `Array<string>`)
+// are ignored while real subshells and backtick command executions trigger enforcement.
+func ValidateShellCmdSubstitution(match string) bool {
+	if strings.HasPrefix(match, "$(") && strings.HasSuffix(match, ")") {
+		return strings.TrimSpace(match[2:len(match)-1]) != ""
+	}
+	if len(match) < 4 || match[0] != '`' || match[len(match)-1] != '`' {
+		return false
+	}
+	inner := match[1 : len(match)-1]
+	if strings.ContainsAny(inner, "\r\n") {
+		return false
+	}
+	trimmed := strings.TrimSpace(inner)
+	if trimmed == "" {
+		return false
+	}
+	if strings.ContainsRune(trimmed, ';') ||
+		strings.Contains(trimmed, "&&") ||
+		strings.Contains(trimmed, "||") ||
+		strings.Contains(trimmed, "$(") {
+		return true
+	}
+	if strings.ContainsRune(trimmed, '|') {
+		rem := trimmed
+		idx := 0
+		for {
+			seg, after, found := strings.Cut(rem, "|")
+			if isRecognizedShellSegment(seg, idx > 0) {
+				return true
+			}
+			if !found {
+				break
+			}
+			rem = after
+			idx++
+		}
+		return false
+	}
+	if hasShellRedirection(trimmed) {
+		return true
+	}
+	return isRecognizedShellSegment(trimmed, false)
 }
 
 // ValidateTRVKN validates a 10-digit Turkish Corporate Tax Identification Number (VKN).

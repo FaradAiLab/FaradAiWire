@@ -524,7 +524,7 @@ func excludedPolicyCategories() []ExcludedCategoryInfo {
 		},
 		{
 			ID:     "pack:eu-gdpr",
-			Name:   "EU GDPR Privacy Pack (Email, Payment Cards, Passport, E.164)",
+			Name:   "EU GDPR Privacy Pack (Email, Payment Cards, Passport, E.164, European IBAN)",
 			Reason: "Regional PII pack for runtime proxy DLP; excluded because author emails and sample data belong in legitimate skill manifests.",
 		},
 		{

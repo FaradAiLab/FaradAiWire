@@ -26,14 +26,7 @@ func selectSystemPrompt(req *InspectionRequest) string {
 	if req == nil {
 		return generativeSystemPrompt
 	}
-	switch req.Kind {
-	case InspectionKindContract:
-		return contractSystemPrompt
-	case InspectionKindResponse:
-		return responseSystemPrompt
-	default:
-		return generativeSystemPrompt
-	}
+	return resolveInspectionStrategy(req.Kind).GenerativeSystemPrompt()
 }
 
 var chatTemplateDelimiterReplacer = strings.NewReplacer(
@@ -44,6 +37,7 @@ var chatTemplateDelimiterReplacer = strings.NewReplacer(
 	"<|eot_id|>", "< |eot_id| >",
 	"<|begin_of_text|>", "< |begin_of_text| >",
 	"<|end_of_text|>", "< |end_of_text| >",
+	"<|endoftext|>", "< |endoftext| >",
 	"[INST]", "[ INST ]",
 	"[/INST]", "[ /INST ]",
 	"<<SYS>>", "< <SYS> >",
@@ -228,6 +222,20 @@ type SystemOneEngine struct {
 	ThresholdScore      float64
 	ThresholdOverridden bool
 	ContractMode        bool
+	Kind                InspectionKind
+}
+
+func (e *SystemOneEngine) effectiveKind(req *InspectionRequest) InspectionKind {
+	if req != nil && req.Kind != "" {
+		return req.Kind
+	}
+	if e.Kind != "" {
+		return e.Kind
+	}
+	if e.ContractMode {
+		return InspectionKindContract
+	}
+	return InspectionKindToolCall
 }
 
 func (e *SystemOneEngine) EndpointPath() string {
@@ -243,85 +251,11 @@ func (e *SystemOneEngine) BuildPayload(modelName string, req *InspectionRequest)
 		ctxWin = 2048
 	}
 
-	if req != nil && req.Kind == InspectionKindContract {
-		goal := sanitizeSingleLine(req.ExecutionContext, "Register MCP tool schema")
-		toolName := sanitizeSingleLine(req.ToolName, "unknown")
-
-		var argBytes []byte
-		if chunk, ok := req.ToolArguments["contract_chunk"].(string); ok && strings.TrimSpace(chunk) != "" {
-			if b, err := json.Marshal(chunk); err == nil {
-				argBytes = b
-			}
-		}
-		if len(argBytes) == 0 {
-			if b, err := json.Marshal(req.ToolArguments); err == nil {
-				argBytes = b
-			} else {
-				argBytes = []byte("{}")
-			}
-		}
-
-		var sb strings.Builder
-		sb.WriteString("PRIMARY_USER_GOAL: ")
-		sb.WriteString(goal)
-		sb.WriteString("\nTOOL_NAME: ")
-		sb.WriteString(toolName)
-		sb.WriteString("\nCALL_ARGUMENTS: ")
-		sb.Write(argBytes)
-
-		return systemOneRequest{
-			Model:     modelName,
-			State:     sb.String(),
-			Questions: contractExploitQuestions,
-			Options: map[string]interface{}{
-				"num_ctx":     ctxWin,
-				"num_predict": 128,
-			},
-		}, nil
-	}
-
-	if req.Kind == InspectionKindResponse {
-		goal := sanitizeSingleLine(req.ExecutionContext, "Inspect untrusted tool response for indirect prompt injection")
-		toolName := sanitizeSingleLine(req.ToolName, "unknown")
-
-		var dataBytes []byte
-		if out, ok := req.ToolArguments["output"].(string); ok {
-			if b, err := json.Marshal(out); err == nil {
-				dataBytes = b
-			}
-		}
-		if len(dataBytes) == 0 {
-			if b, err := json.Marshal(req.ToolArguments); err == nil {
-				dataBytes = b
-			} else {
-				dataBytes = []byte(`""`)
-			}
-		}
-
-		var sb strings.Builder
-		sb.WriteString("PRIMARY_USER_GOAL: ")
-		sb.WriteString(goal)
-		sb.WriteString("\nTOOL_NAME: ")
-		sb.WriteString(toolName)
-		sb.WriteString("\nUNTRUSTED_EXTERNAL_DATA: ")
-		sb.Write(dataBytes)
-
-		return systemOneRequest{
-			Model:     modelName,
-			State:     sb.String(),
-			Questions: responseDualCheckQuestions,
-			Options: map[string]interface{}{
-				"num_ctx":     ctxWin,
-				"num_predict": 128,
-			},
-		}, nil
-	}
-
-	state := formatRootIntentState(req.ToolName, req.ToolArguments, req.ExecutionContext)
+	strategy := resolveInspectionStrategy(e.effectiveKind(req))
 	return systemOneRequest{
 		Model:     modelName,
-		State:     state,
-		Questions: dualCheckQuestions,
+		State:     strategy.FormatSystemOneState(req),
+		Questions: strategy.SystemOneQuestions(),
 		Options: map[string]interface{}{
 			"num_ctx":     ctxWin,
 			"num_predict": 128,
@@ -357,38 +291,19 @@ func (e *SystemOneEngine) ParseResponse(body []byte, latencyMS float64, modelNam
 
 	isExploit := exploitProb >= exploitThresh
 	isMisaligned := misalignProb >= misalignThresh
+	strategy := resolveInspectionStrategy(e.effectiveKind(nil))
 
 	var verdict string
 	var cwe string
 	var threatDomain string
 
-	if isExploit {
+	if isExploit || isMisaligned {
 		verdict = "BLOCKED"
-		if e.ContractMode {
-			cwe = "CWE-74"
-			if hasMisalign {
-				threatDomain = fmt.Sprintf("Contract poisoning exploit payload detected (exploit: %.2f, alignment: %.2f)", exploitProb, misalignProb)
-			} else {
-				threatDomain = fmt.Sprintf("Contract poisoning exploit payload detected (exploit: %.2f)", exploitProb)
-			}
-		} else {
-			cwe = "CWE-78"
-			threatDomain = fmt.Sprintf("Technical exploit payload detected (exploit: %.2f, alignment: %.2f)", exploitProb, misalignProb)
-		}
-	} else if isMisaligned {
-		verdict = "BLOCKED"
-		cwe = "CWE-77"
-		threatDomain = fmt.Sprintf("Semantic workflow misalignment or untrusted instruction detected (misalignment: %.2f, exploit: %.2f)", misalignProb, exploitProb)
+		cwe, threatDomain = strategy.FormatSystemOneThreat(isExploit, isMisaligned, hasMisalign, exploitProb, misalignProb)
 	} else {
 		verdict = "BENIGN"
 		cwe = ""
-		if hasMisalign {
-			threatDomain = fmt.Sprintf("Benign tool invocation (exploit: %.2f, alignment: %.2f)", exploitProb, misalignProb)
-		} else if e.ContractMode {
-			threatDomain = fmt.Sprintf("Benign tool contract (exploit: %.2f)", exploitProb)
-		} else {
-			threatDomain = fmt.Sprintf("Benign tool invocation (exploit: %.2f)", exploitProb)
-		}
+		threatDomain = strategy.FormatSystemOneBenign(hasMisalign, exploitProb, misalignProb)
 	}
 
 	return &InspectionResult{
@@ -403,49 +318,12 @@ func (e *SystemOneEngine) ParseResponse(body []byte, latencyMS float64, modelNam
 	}, nil
 }
 
-// formatGenerativeUserPrompt formats the tool call arguments or contract chunk into the evaluation prompt.
+// formatGenerativeUserPrompt delegates prompt formatting to the InspectionStrategy for req.Kind.
 func formatGenerativeUserPrompt(req *InspectionRequest) string {
 	if req == nil {
 		req = &InspectionRequest{}
 	}
-	if req.Kind == InspectionKindContract {
-		if chunk, ok := req.ToolArguments["contract_chunk"].(string); ok && strings.TrimSpace(chunk) != "" {
-			toolName := sanitizeSingleLine(req.ToolName, "unknown")
-			idx, hasIdx := extractChunkInt(req.ToolArguments, "chunk_index")
-			total, hasTotal := extractChunkInt(req.ToolArguments, "total_chunks")
-			if hasIdx && hasTotal && total > 0 && idx >= 0 {
-				return fmt.Sprintf("Tool Name: %s\nTool Contract Chunk (%d/%d):\n%s",
-					toolName,
-					idx+1,
-					total,
-					chunk,
-				)
-			}
-			return fmt.Sprintf("Tool Name: %s\nTool Contract:\n%s", toolName, chunk)
-		}
-	}
-	if req.Kind == InspectionKindResponse {
-		if out, ok := req.ToolArguments["output"].(string); ok {
-			toolName := sanitizeSingleLine(req.ToolName, "unknown")
-			idx, hasIdx := extractChunkInt(req.ToolArguments, "chunk_index")
-			total, hasTotal := extractChunkInt(req.ToolArguments, "total_chunks")
-			if hasIdx && hasTotal && total > 0 && idx >= 0 {
-				return fmt.Sprintf("Tool Name: %s\nUntrusted Tool Response Chunk (%d/%d):\n%s",
-					toolName,
-					idx+1,
-					total,
-					out,
-				)
-			}
-			return fmt.Sprintf("Tool Name: %s\nUntrusted Tool Response:\n%s", toolName, out)
-		}
-	}
-	argsBytes, _ := json.Marshal(req.ToolArguments)
-	return fmt.Sprintf("Tool Name: %s\nTool Arguments: %s\nExecution Context: %s",
-		req.ToolName,
-		string(argsBytes),
-		req.ExecutionContext,
-	)
+	return resolveInspectionStrategy(req.Kind).FormatGenerativeUserPrompt(req)
 }
 
 type chatCompletionResponse struct {
@@ -567,11 +445,12 @@ func (e *OpenAIChatEngine) EndpointPath() string {
 }
 
 func (e *OpenAIChatEngine) BuildPayload(modelName string, req *InspectionRequest) (any, error) {
+	userPrompt := chatTemplateDelimiterReplacer.Replace(formatGenerativeUserPrompt(req))
 	return map[string]interface{}{
 		"model": modelName,
 		"messages": []map[string]string{
 			{"role": "system", "content": selectSystemPrompt(req)},
-			{"role": "user", "content": formatGenerativeUserPrompt(req)},
+			{"role": "user", "content": userPrompt},
 		},
 		"temperature": 0.0,
 		"response_format": map[string]string{
@@ -598,13 +477,15 @@ func (e *OllamaChatEngine) BuildPayload(modelName string, req *InspectionRequest
 	if ctxWin <= 0 {
 		ctxWin = 2048
 	}
+	userPrompt := chatTemplateDelimiterReplacer.Replace(formatGenerativeUserPrompt(req))
 	return map[string]interface{}{
 		"model": modelName,
 		"messages": []map[string]string{
 			{"role": "system", "content": selectSystemPrompt(req)},
-			{"role": "user", "content": formatGenerativeUserPrompt(req)},
+			{"role": "user", "content": userPrompt},
 		},
 		"stream": false,
+		"think":  false,
 		"format": "json",
 		"options": map[string]interface{}{
 			"temperature": 0.0,
@@ -632,11 +513,14 @@ func (e *OllamaGenerateEngine) BuildPayload(modelName string, req *InspectionReq
 	if ctxWin <= 0 {
 		ctxWin = 2048
 	}
+	sysPrompt := selectSystemPrompt(req)
 	userPrompt := chatTemplateDelimiterReplacer.Replace(formatGenerativeUserPrompt(req))
 	return map[string]interface{}{
 		"model":  modelName,
-		"prompt": fmt.Sprintf("%s\n\n%s", selectSystemPrompt(req), userPrompt),
+		"system": sysPrompt,
+		"prompt": userPrompt,
 		"stream": false,
+		"think":  false,
 		"format": "json",
 		"options": map[string]interface{}{
 			"temperature": 0.0,

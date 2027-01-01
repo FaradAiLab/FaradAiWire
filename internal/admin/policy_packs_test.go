@@ -1062,8 +1062,8 @@ func TestAdminServer_DlpValidatorsAndSimulateFiltering(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &valResp); err != nil {
 		t.Fatalf("unmarshal validators failed: %v", err)
 	}
-	if len(valResp.Validators) != 16 {
-		t.Fatalf("expected 16 validators, got %d", len(valResp.Validators))
+	if len(valResp.Validators) != 17 {
+		t.Fatalf("expected 17 validators, got %d", len(valResp.Validators))
 	}
 
 	// 2. POST /admin/dlp/rules with unknown validator -> 400 VALIDATION_FAILED

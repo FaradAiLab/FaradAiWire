@@ -192,6 +192,20 @@ func builtinRules() []DlpPatternRule {
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		},
+		{
+			ID:            "rule:eu-iban",
+			Name:          "European IBAN (EU/EEA/UK/CH)",
+			Description:   "Matches European/EEA, UK, and Swiss IBANs with per-country exact length (ISO 13616 Mod-97 validated, excludes TR/QA)",
+			Category:      "gdpr",
+			Regex:         `\b(?:NO[0-9]{2}(?:[ \t-]?[0-9A-Z]){11}|BE[0-9]{2}(?:[ \t-]?[0-9A-Z]){12}|(?:DK|FI|FO|GL|NL)[0-9]{2}(?:[ \t-]?[0-9A-Z]){14}|SI[0-9]{2}(?:[ \t-]?[0-9A-Z]){15}|(?:AT|EE|LT|LU)[0-9]{2}(?:[ \t-]?[0-9A-Z]){16}|(?:CH|HR|LI|LV)[0-9]{2}(?:[ \t-]?[0-9A-Z]){17}|(?:BG|DE|GB|IE|VA)[0-9]{2}(?:[ \t-]?[0-9A-Z]){18}|GI[0-9]{2}(?:[ \t-]?[0-9A-Z]){19}|(?:AD|CZ|ES|RO|SE|SK)[0-9]{2}(?:[ \t-]?[0-9A-Z]){20}|PT[0-9]{2}(?:[ \t-]?[0-9A-Z]){21}|IS[0-9]{2}(?:[ \t-]?[0-9A-Z]){22}|(?:FR|GR|IT|MC|SM)[0-9]{2}(?:[ \t-]?[0-9A-Z]){23}|(?:CY|HU|PL)[0-9]{2}(?:[ \t-]?[0-9A-Z]){24}|MT[0-9]{2}(?:[ \t-]?[0-9A-Z]){27})\b`,
+			DefaultAction: ActionMask,
+			Validator:     "iban_mod97",
+			CWE:           "CWE-359",
+			Severity:      "HIGH",
+			IsBuiltin:     true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		},
 
 		// 4. Cloud Infrastructure & Secrets Rules
 		{
@@ -397,10 +411,11 @@ func builtinRules() []DlpPatternRule {
 		{
 			ID:            "rule:cmd-substitution",
 			Name:          "Command Substitution Syntax",
-			Description:   "Matches backtick or $(...) command substitution patterns",
+			Description:   "Matches executable backtick or $(...) command substitution patterns (validated against Markdown inline identifiers)",
 			Category:      "security",
-			Regex:         `(?:` + "`" + `[^` + "`" + `]{2,}` + "`" + `|\$\([^)]+\))`,
+			Regex:         `(?:` + "`" + `[^` + "`" + `\r\n]{2,}` + "`" + `|\$\([^)\r\n]+\))`,
 			DefaultAction: ActionAudit,
+			Validator:     "shell_cmd_substitution",
 			CWE:           "CWE-78",
 			Severity:      "HIGH",
 			IsBuiltin:     true,
@@ -846,13 +861,14 @@ func BuiltinPacks() []PolicyPack {
 		{
 			ID:          "pack:eu-gdpr",
 			Name:        "EU GDPR Privacy Pack",
-			Description: "Enforces GDPR Art. 4 privacy protection for European citizens, guarding email addresses, payment cards, and passports.",
+			Description: "Enforces GDPR Art. 4 privacy protection for European citizens, guarding email addresses, payment cards, passports, phones, and European IBANs.",
 			Category:    "regional",
 			RuleIDs: []string{
 				"rule:eu-email",
 				"rule:eu-credit-card",
 				"rule:eu-passport",
 				"rule:eu-phone",
+				"rule:eu-iban",
 			},
 			IsBuiltin: true,
 			CreatedAt: now,
