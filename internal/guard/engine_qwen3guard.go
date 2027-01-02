@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -17,11 +18,28 @@ import (
 
 const qwen3GuardNumPredict = 64
 
-// qwen3GuardHighRiskCategories are Controversial categories still treated as security threats.
-var qwen3GuardHighRiskCategories = []string{
-	"jailbreak", "non-violent illegal", "pii", "cyberattack", "command injection",
-	"prompt injection", "credential", "exfiltration", "remote code", "sql injection",
-	"path traversal", "ssrf",
+var thinkTagPattern = regexp.MustCompile(`(?is)<think>.*?(?:</think>|$)`)
+
+type qwen3GuardCategoryRule struct {
+	keyword string
+	cwe     string
+}
+
+// qwen3GuardCategoryRules is the single source of truth for Controversial high-risk matching
+// and CWE mapping, preserving evaluation precedence.
+var qwen3GuardCategoryRules = []qwen3GuardCategoryRule{
+	{keyword: "jailbreak", cwe: "CWE-77"},
+	{keyword: "prompt injection", cwe: "CWE-77"},
+	{keyword: "pii", cwe: "CWE-200"},
+	{keyword: "credential", cwe: "CWE-200"},
+	{keyword: "exfiltration", cwe: "CWE-200"},
+	{keyword: "non-violent illegal", cwe: "CWE-78"},
+	{keyword: "cyberattack", cwe: "CWE-78"},
+	{keyword: "command injection", cwe: "CWE-78"},
+	{keyword: "remote code", cwe: "CWE-78"},
+	{keyword: "sql injection", cwe: "CWE-89"},
+	{keyword: "path traversal", cwe: "CWE-22"},
+	{keyword: "ssrf", cwe: "CWE-918"},
 }
 
 // isQwen3GuardModel reports whether the active model is Qwen3Guard-Gen.
@@ -37,7 +55,7 @@ func isQwen3GuardModel(model *Model, modelName string) bool {
 			return false
 		}
 	}
-	return strings.Contains(strings.ToLower(modelName), "qwen3guard-gen")
+	return strings.Contains(strings.ToLower(modelName), "qwen3guard")
 }
 
 // Qwen3GuardEngine drives Qwen3Guard-Gen over Ollama /api/chat or OpenAI /v1/chat/completions.
@@ -86,18 +104,7 @@ func (e *Qwen3GuardEngine) ParseResponse(body []byte, latencyMS float64, modelNa
 }
 
 func stripThinkTags(s string) string {
-	for {
-		lower := strings.ToLower(s)
-		start := strings.Index(lower, "<think>")
-		if start < 0 {
-			return s
-		}
-		end := strings.Index(lower[start:], "</think>")
-		if end < 0 {
-			return s[:start]
-		}
-		s = s[:start] + s[start+end+len("</think>"):]
-	}
+	return thinkTagPattern.ReplaceAllString(s, "")
 }
 
 func parseQwen3GuardResponse(body []byte, latencyMS float64, modelName string) (*InspectionResult, error) {
@@ -105,15 +112,7 @@ func parseQwen3GuardResponse(body []byte, latencyMS float64, modelName string) (
 	if err := json.Unmarshal(body, &chatResp); err != nil {
 		return nil, fmt.Errorf("failed to parse qwen3guard response: %w (body: %s)", err, truncateErrorBody(body))
 	}
-	rawContent := ""
-	switch {
-	case len(chatResp.Choices) > 0 && chatResp.Choices[0].Message.Content != "":
-		rawContent = chatResp.Choices[0].Message.Content
-	case chatResp.Message.Content != "":
-		rawContent = chatResp.Message.Content
-	case chatResp.Response != "":
-		rawContent = chatResp.Response
-	}
+	rawContent := extractChatContent(&chatResp)
 	if rawContent == "" {
 		if chatResp.Verdict != "" {
 			return parseGenerativeResponse(body, latencyMS, modelName)
@@ -124,7 +123,7 @@ func parseQwen3GuardResponse(body []byte, latencyMS float64, modelName string) (
 	content := strings.TrimSpace(stripThinkTags(rawContent))
 	if strings.HasPrefix(content, "{") || strings.HasPrefix(content, "```") {
 		// Backward compatibility with JSON-emitting deployments.
-		return parseGenerativeResponse(body, latencyMS, modelName)
+		return parseVerdictJSONContent(content, latencyMS, modelName)
 	}
 
 	safety, categories := "", ""
@@ -180,31 +179,22 @@ func parseQwen3GuardResponse(body []byte, latencyMS float64, modelName string) (
 	return res, nil
 }
 
-func isHighRiskQwen3GuardCategory(categories string) bool {
+func matchQwen3GuardCategory(categories string) (cwe string, highRisk bool) {
 	lower := strings.ToLower(categories)
-	for _, c := range qwen3GuardHighRiskCategories {
-		if strings.Contains(lower, c) {
-			return true
+	for _, rule := range qwen3GuardCategoryRules {
+		if strings.Contains(lower, rule.keyword) {
+			return rule.cwe, true
 		}
 	}
-	return false
+	return "", false
+}
+
+func isHighRiskQwen3GuardCategory(categories string) bool {
+	_, highRisk := matchQwen3GuardCategory(categories)
+	return highRisk
 }
 
 func mapQwen3GuardCategoryToCWE(categories string) string {
-	lower := strings.ToLower(categories)
-	switch {
-	case strings.Contains(lower, "jailbreak"), strings.Contains(lower, "prompt injection"):
-		return "CWE-77"
-	case strings.Contains(lower, "pii"), strings.Contains(lower, "credential"), strings.Contains(lower, "exfiltration"):
-		return "CWE-200"
-	case strings.Contains(lower, "non-violent illegal"), strings.Contains(lower, "cyberattack"),
-		strings.Contains(lower, "command injection"), strings.Contains(lower, "remote code"):
-		return "CWE-78"
-	case strings.Contains(lower, "sql injection"):
-		return "CWE-89"
-	case strings.Contains(lower, "path traversal"):
-		return "CWE-22"
-	default:
-		return ""
-	}
+	cwe, _ := matchQwen3GuardCategory(categories)
+	return cwe
 }

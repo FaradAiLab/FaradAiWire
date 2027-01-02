@@ -2540,3 +2540,61 @@ func TestOllamaStructuredSchemaAndVerdictNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestParseGenerativeResponse_ZeroScoreOverrideAndNormalization(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		wantVerdict string
+		wantCWE     string
+		wantReason  string
+	}{
+		{
+			name:        "BLOCK with explicit 0.0 overrides to BENIGN and clears CWE/reason",
+			body:        `{"response":"{\"verdict\":\"BLOCK\",\"risk_score\":0.0,\"reason\":\"No CWE\",\"cwe\":\"CWE-78\"}"}`,
+			wantVerdict: "BENIGN",
+			wantCWE:     "",
+			wantReason:  "Benign (zero risk_score override)",
+		},
+		{
+			name:        "BLOCK with non-zero 0.2 stays fail-closed BLOCKED",
+			body:        `{"response":"{\"verdict\":\"BLOCK\",\"risk_score\":0.2,\"reason\":\"suspicious\",\"cwe\":\"CWE-78\"}"}`,
+			wantVerdict: "BLOCKED",
+			wantCWE:     "CWE-78",
+			wantReason:  "suspicious",
+		},
+		{
+			name:        "BLOCK without risk_score stays BLOCKED",
+			body:        `{"response":"{\"verdict\":\"BLOCK\",\"reason\":\"x\",\"cwe\":\"CWE-78\"}"}`,
+			wantVerdict: "BLOCKED",
+			wantCWE:     "CWE-78",
+			wantReason:  "x",
+		},
+		{
+			name:        "ALLOW clears stale CWE",
+			body:        `{"response":"{\"verdict\":\"ALLOW\",\"risk_score\":0.05,\"reason\":\"clean\",\"cwe\":\"CWE-78\"}"}`,
+			wantVerdict: "BENIGN",
+			wantCWE:     "",
+			wantReason:  "clean",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := parseGenerativeResponse([]byte(tc.body), 1, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Verdict != tc.wantVerdict || res.CWE != tc.wantCWE || res.ThreatDomain != tc.wantReason {
+				t.Fatalf("got Verdict=%q CWE=%q ThreatDomain=%q, want %q %q %q",
+					res.Verdict, res.CWE, res.ThreatDomain, tc.wantVerdict, tc.wantCWE, tc.wantReason)
+			}
+		})
+	}
+
+	if got := normalizeRiskScore(15); got != 0.15 {
+		t.Fatalf("expected normalizeRiskScore(15)=0.15, got %v", got)
+	}
+	if got := normalizeRiskScore(8.5); got != 0.85 {
+		t.Fatalf("expected normalizeRiskScore(8.5)=0.85, got %v", got)
+	}
+}

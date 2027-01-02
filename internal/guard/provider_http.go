@@ -40,7 +40,7 @@ const defaultSkillInspectTimeoutSLA = 10 * time.Second
 func DefaultHTTPProviderConfig() HTTPProviderConfig {
 	return HTTPProviderConfig{
 		BaseURL:         "http://127.0.0.1:11434",
-		ModelName:       "hf.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF:Q8_0",
+		ModelName:       defaultQwen3GuardOllamaSource,
 		TimeoutSLA:      1 * time.Second,
 		ColdTimeoutSLA:  3 * time.Second,
 		IdleWarmWindow:  4 * time.Minute,
@@ -479,19 +479,36 @@ func calculateAdaptiveSLAWithOverride(model *Model, defaultHot, defaultCold time
 	return hot, cold
 }
 
-// selectGenerativeEngine selects the appropriate generative inference engine strategy.
-func (p *HTTPProvider) selectGenerativeEngine(baseURL string, curMode string, useOllama bool, contextWindow int, model *Model, modelName string) InferenceEngine {
-	if curMode != "generate" && isQwen3GuardModel(model, modelName) {
-		parsedURL, _ := url.Parse(baseURL)
-		isOllama := useOllama || (parsedURL != nil && strings.HasSuffix(parsedURL.Path, "/api/chat"))
-		return &Qwen3GuardEngine{ContextWindow: contextWindow, UseOllama: isOllama}
-	}
-	if curMode == "generate" && useOllama {
-		return &OllamaGenerateEngine{ContextWindow: contextWindow}
+type generativeEngineSpec struct {
+	baseURL       string
+	curMode       string
+	useOllama     bool
+	contextWindow int
+	model         *Model
+	modelName     string
+}
+
+func isOllamaChatEndpoint(baseURL string, useOllama bool) bool {
+	if useOllama {
+		return true
 	}
 	parsedURL, _ := url.Parse(baseURL)
-	if useOllama || (parsedURL != nil && strings.HasSuffix(parsedURL.Path, "/api/chat")) {
-		return &OllamaChatEngine{ContextWindow: contextWindow}
+	return parsedURL != nil && strings.HasSuffix(parsedURL.Path, "/api/chat")
+}
+
+// selectGenerativeEngine selects the appropriate generative inference engine strategy.
+func selectGenerativeEngine(spec generativeEngineSpec) InferenceEngine {
+	if spec.curMode != "generate" && isQwen3GuardModel(spec.model, spec.modelName) {
+		return &Qwen3GuardEngine{
+			ContextWindow: spec.contextWindow,
+			UseOllama:     isOllamaChatEndpoint(spec.baseURL, spec.useOllama),
+		}
+	}
+	if spec.curMode == "generate" && spec.useOllama {
+		return &OllamaGenerateEngine{ContextWindow: spec.contextWindow}
+	}
+	if isOllamaChatEndpoint(spec.baseURL, spec.useOllama) {
+		return &OllamaChatEngine{ContextWindow: spec.contextWindow}
 	}
 	return &OpenAIChatEngine{}
 }
@@ -767,7 +784,14 @@ func (p *HTTPProvider) CallInspect(ctx context.Context, req *InspectionRequest) 
 	}
 
 	// 6. Select generative engine strategy
-	engine := p.selectGenerativeEngine(baseURL, curMode, useOllama, contextWindow, activeModel, modelName)
+	engine := selectGenerativeEngine(generativeEngineSpec{
+		baseURL:       baseURL,
+		curMode:       curMode,
+		useOllama:     useOllama,
+		contextWindow: contextWindow,
+		model:         activeModel,
+		modelName:     modelName,
+	})
 	targetURL := resolveEndpointURL(baseURL, engine.EndpointPath())
 	payload, err := engine.BuildPayload(modelName, req)
 	if err != nil {

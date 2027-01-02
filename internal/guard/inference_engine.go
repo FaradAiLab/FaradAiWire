@@ -368,20 +368,29 @@ func stripMarkdownFences(s string) string {
 	return strings.TrimSpace(trimmed)
 }
 
+func extractChatContent(chatResp *chatCompletionResponse) string {
+	if chatResp == nil {
+		return ""
+	}
+	switch {
+	case len(chatResp.Choices) > 0 && chatResp.Choices[0].Message.Content != "":
+		return chatResp.Choices[0].Message.Content
+	case chatResp.Message.Content != "":
+		return chatResp.Message.Content
+	case chatResp.Response != "":
+		return chatResp.Response
+	default:
+		return ""
+	}
+}
+
 func extractVerdictPayload(body []byte) (*modelVerdictPayload, error) {
 	var chatResp chatCompletionResponse
 	if err := json.Unmarshal(body, &chatResp); err != nil {
 		return nil, fmt.Errorf("failed to parse chat response: %w (body: %s)", err, string(body))
 	}
 
-	rawContent := ""
-	if len(chatResp.Choices) > 0 && chatResp.Choices[0].Message.Content != "" {
-		rawContent = chatResp.Choices[0].Message.Content
-	} else if chatResp.Message.Content != "" {
-		rawContent = chatResp.Message.Content
-	} else if chatResp.Response != "" {
-		rawContent = chatResp.Response
-	}
+	rawContent := extractChatContent(&chatResp)
 
 	if rawContent != "" {
 		cleanContent := stripMarkdownFences(rawContent)
@@ -423,6 +432,8 @@ func normalizeVerdict(v string, riskScore float64) string {
 func normalizeRiskScore(raw float64) float64 {
 	if raw > 1.0 && raw <= 10.0 {
 		raw /= 10.0
+	} else if raw > 10.0 && raw <= 100.0 {
+		raw /= 100.0
 	}
 	if raw < 0.0 {
 		return 0.0
@@ -454,13 +465,19 @@ func ollamaNumPredict(req *InspectionRequest) int {
 	return 128
 }
 
-// parseGenerativeResponse unifies verdict mapping across Chat and Generate engines.
-func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (*InspectionResult, error) {
-	verdict, err := extractVerdictPayload(body)
-	if err != nil {
-		return nil, err
+func ollamaStructuredOptions(ctxWin int, req *InspectionRequest) map[string]interface{} {
+	if ctxWin <= 0 {
+		ctxWin = 2048
 	}
+	return map[string]interface{}{
+		"temperature":    0.0,
+		"num_ctx":        ctxWin,
+		"num_predict":    ollamaNumPredict(req),
+		"repeat_penalty": 1.15,
+	}
+}
 
+func parseVerdictPayload(verdict *modelVerdictPayload, latencyMS float64, modelName string) *InspectionResult {
 	hasRiskScore := verdict.RiskScore != nil
 	rawRisk := 0.0
 	if hasRiskScore {
@@ -468,13 +485,20 @@ func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (
 	}
 	risk := normalizeRiskScore(rawRisk)
 	normVerdict := normalizeVerdict(verdict.Verdict, risk)
+	reason := verdict.Reason
+	cwe := verdict.CWE
 	if normVerdict == "BENIGN" && risk >= DefaultExploitThreshold {
 		// Guard against models emitting confidence (e.g. 1.0) in risk_score for ALLOW verdicts.
 		risk = 0.0
 	}
-	if (normVerdict == "BLOCKED" || normVerdict == "SUSPICIOUS") && hasRiskScore && risk < DefaultExploitThreshold {
-		// Guard against models contradicting themselves by emitting BLOCK with an explicitly safe/zero risk_score.
+	if (normVerdict == "BLOCKED" || normVerdict == "SUSPICIOUS") && hasRiskScore && risk == 0.0 {
+		// Only override to BENIGN on an explicit 0.0 risk_score; non-zero low scores stay fail-closed.
 		normVerdict = "BENIGN"
+		reason = "Benign (zero risk_score override)"
+		cwe = ""
+	}
+	if normVerdict == "BENIGN" {
+		cwe = ""
 	}
 
 	return &InspectionResult{
@@ -483,10 +507,28 @@ func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (
 		AlignmentRisk:        risk,
 		ExploitRisk:          risk,
 		DecisionEngine:       fmt.Sprintf("L2_AI_GUARD_HTTP (%s)", modelName),
-		ThreatDomain:         verdict.Reason,
-		CWE:                  verdict.CWE,
+		ThreatDomain:         reason,
+		CWE:                  cwe,
 		LatencyMS:            latencyMS,
-	}, nil
+	}
+}
+
+func parseVerdictJSONContent(rawContent string, latencyMS float64, modelName string) (*InspectionResult, error) {
+	cleanContent := stripMarkdownFences(rawContent)
+	var verdict modelVerdictPayload
+	if err := json.Unmarshal([]byte(cleanContent), &verdict); err != nil {
+		return nil, fmt.Errorf("failed to parse verdict JSON: %w (content: %s)", err, rawContent)
+	}
+	return parseVerdictPayload(&verdict, latencyMS, modelName), nil
+}
+
+// parseGenerativeResponse unifies verdict mapping across Chat and Generate engines.
+func parseGenerativeResponse(body []byte, latencyMS float64, modelName string) (*InspectionResult, error) {
+	verdict, err := extractVerdictPayload(body)
+	if err != nil {
+		return nil, err
+	}
+	return parseVerdictPayload(verdict, latencyMS, modelName), nil
 }
 
 // OpenAIChatEngine formats requests according to standard OpenAI /v1/chat/completions API.
@@ -525,10 +567,6 @@ func (e *OllamaChatEngine) EndpointPath() string {
 }
 
 func (e *OllamaChatEngine) BuildPayload(modelName string, req *InspectionRequest) (any, error) {
-	ctxWin := e.ContextWindow
-	if ctxWin <= 0 {
-		ctxWin = 2048
-	}
 	userPrompt := chatTemplateDelimiterReplacer.Replace(formatGenerativeUserPrompt(req))
 	return map[string]interface{}{
 		"model": modelName,
@@ -536,15 +574,10 @@ func (e *OllamaChatEngine) BuildPayload(modelName string, req *InspectionRequest
 			{"role": "system", "content": selectSystemPrompt(req)},
 			{"role": "user", "content": userPrompt},
 		},
-		"stream": false,
-		"think":  false,
-		"format": ollamaVerdictJSONSchema,
-		"options": map[string]interface{}{
-			"temperature":    0.0,
-			"num_ctx":        ctxWin,
-			"num_predict":    ollamaNumPredict(req),
-			"repeat_penalty": 1.15,
-		},
+		"stream":  false,
+		"think":   false,
+		"format":  ollamaVerdictJSONSchema,
+		"options": ollamaStructuredOptions(e.ContextWindow, req),
 	}, nil
 }
 
@@ -562,25 +595,16 @@ func (e *OllamaGenerateEngine) EndpointPath() string {
 }
 
 func (e *OllamaGenerateEngine) BuildPayload(modelName string, req *InspectionRequest) (any, error) {
-	ctxWin := e.ContextWindow
-	if ctxWin <= 0 {
-		ctxWin = 2048
-	}
 	sysPrompt := selectSystemPrompt(req)
 	userPrompt := chatTemplateDelimiterReplacer.Replace(formatGenerativeUserPrompt(req))
 	return map[string]interface{}{
-		"model":  modelName,
-		"system": sysPrompt,
-		"prompt": userPrompt,
-		"stream": false,
-		"think":  false,
-		"format": ollamaVerdictJSONSchema,
-		"options": map[string]interface{}{
-			"temperature":    0.0,
-			"num_ctx":        ctxWin,
-			"num_predict":    ollamaNumPredict(req),
-			"repeat_penalty": 1.15,
-		},
+		"model":   modelName,
+		"system":  sysPrompt,
+		"prompt":  userPrompt,
+		"stream":  false,
+		"think":   false,
+		"format":  ollamaVerdictJSONSchema,
+		"options": ollamaStructuredOptions(e.ContextWindow, req),
 	}, nil
 }
 

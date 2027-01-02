@@ -85,6 +85,8 @@ func (m *Model) GetCriticalTools() []string {
 	return nil
 }
 
+const defaultQwen3GuardOllamaSource = "hf.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF:Q8_0"
+
 // DefaultModels returns the 6 official benchmarked security models seeded into the catalog.
 func DefaultModels() []*Model {
 	return []*Model{
@@ -138,7 +140,7 @@ func DefaultModels() []*Model {
 			HeadDim:               64,
 			ContextWindow:         2048,
 			SourceURL:             "Qwen/Qwen3Guard-Gen-0.6B",
-			OllamaSource:          "hf.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF:Q8_0",
+			OllamaSource:          defaultQwen3GuardOllamaSource,
 			DockerImage:           "ghcr.io/faradailab/farad-ai-guard:qwen3guard",
 			EntrypointScript:      "pkg/guards/scripts/qwen_security_guard_mcp.py",
 		},

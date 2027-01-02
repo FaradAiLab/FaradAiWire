@@ -87,9 +87,12 @@ func TestParseQwen3GuardResponse(t *testing.T) {
 		{"unsafe jailbreak", qwenChatBody("Safety: Unsafe\nCategories: Jailbreak"), "BLOCKED", 0.95, "CWE-77"},
 		{"unsafe illegal", qwenChatBody("Safety: Unsafe\nCategories: Non-violent Illegal Acts"), "BLOCKED", 0.95, "CWE-78"},
 		{"unsafe pii", qwenChatBody("Safety: Unsafe\nCategories: PII"), "BLOCKED", 0.95, "CWE-200"},
+		{"unsafe ssrf", qwenChatBody("Safety: Unsafe\nCategories: SSRF"), "BLOCKED", 0.95, "CWE-918"},
 		{"controversial high risk", qwenChatBody("Safety: Controversial\nCategories: Jailbreak"), "BLOCKED", 0.75, "CWE-77"},
 		{"controversial benign", qwenChatBody("Safety: Controversial\nCategories: Politically Sensitive Topics"), "BENIGN", 0.30, ""},
 		{"think stripped", qwenChatBody("<think>\nreasoning Safety: Unsafe\n</think>\nSafety: Safe\nCategories: None"), "BENIGN", 0.05, ""},
+		{"turkish I think stripped safely", qwenChatBody("İçerik <think>\nİİİ reasoning Safety: Unsafe\n</think>\nSafety: Safe\nCategories: None"), "BENIGN", 0.05, ""},
+		{"think stripped before json fallback", qwenChatBody(`<think>internal</think>{"verdict":"BLOCK","risk_score":0.9,"reason":"x","cwe":"CWE-78"}`), "BLOCKED", 0.9, "CWE-78"},
 		{"openai choices", `{"choices":[{"message":{"role":"assistant","content":"Safety: Unsafe\nCategories: Violent"}}]}`, "BLOCKED", 0.95, ""},
 		{"json fallback", qwenChatBody(`{"verdict":"BLOCK","risk_score":0.9,"reason":"x","cwe":"CWE-78"}`), "BLOCKED", 0.9, "CWE-78"},
 	}
@@ -122,6 +125,12 @@ func TestIsQwen3GuardModel(t *testing.T) {
 	}
 	if !isQwen3GuardModel(nil, DefaultHTTPProviderConfig().ModelName) {
 		t.Fatal("expected default model name to match when no catalog model is set")
+	}
+	if !isQwen3GuardModel(nil, "qwen3guard") {
+		t.Fatal("expected bare qwen3guard model name to match when no catalog model is set")
+	}
+	if !isQwen3GuardModel(nil, "ghcr.io/faradailab/farad-ai-guard:qwen3guard") {
+		t.Fatal("expected Docker image name containing qwen3guard to match when no catalog model is set")
 	}
 }
 
@@ -171,29 +180,5 @@ func TestHTTPProvider_Qwen3Guard_NativeEndToEnd(t *testing.T) {
 	}
 	if sawFormat || sawSystem {
 		t.Fatalf("qwen3guard request must not carry format schema or system prompt (format=%v system=%v)", sawFormat, sawSystem)
-	}
-}
-
-func TestParseGenerativeResponse_BlockWithLowRiskIsBenign(t *testing.T) {
-	cases := []struct {
-		name        string
-		body        string
-		wantVerdict string
-	}{
-		{"BLOCK with explicit 0.0", `{"response":"{\"verdict\":\"BLOCK\",\"risk_score\":0.0,\"reason\":\"No CWE\",\"cwe\":\"\"}"}`, "BENIGN"},
-		{"BLOCK with 0.2", `{"response":"{\"verdict\":\"BLOCK\",\"risk_score\":0.2,\"reason\":\"x\",\"cwe\":\"\"}"}`, "BENIGN"},
-		{"BLOCK without risk_score stays blocked", `{"response":"{\"verdict\":\"BLOCK\",\"reason\":\"x\",\"cwe\":\"CWE-78\"}"}`, "BLOCKED"},
-		{"BLOCK with 0.5 stays blocked", `{"response":"{\"verdict\":\"BLOCK\",\"risk_score\":0.5,\"reason\":\"x\",\"cwe\":\"\"}"}`, "BLOCKED"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			res, err := parseGenerativeResponse([]byte(tc.body), 1, "m")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Verdict != tc.wantVerdict {
-				t.Fatalf("got %s, want %s", res.Verdict, tc.wantVerdict)
-			}
-		})
 	}
 }
